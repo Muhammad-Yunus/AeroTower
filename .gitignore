@@ -8,3 +8,5 @@ coverage/
 !.env.example
 public/assets/aistudio/
 .playwright-cli/
+__pycache__/
+*.pyc

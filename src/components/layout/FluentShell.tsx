@@ -176,10 +176,10 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
             type="button"
             onClick={() => navigate('dashboard')}
             className="pointer-events-auto text-left group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0078D4] rounded-lg px-1"
-            title="AeroTower. Home"
+            title="Aero Tower Home"
           >
             <span className="text-[22px] sm:text-[24px] font-bold tracking-tight text-slate-900 leading-none select-none">
-              AeroTower<span className="text-[#0078D4]">.</span>
+              Aero <span className="text-[#0078D4]">Tower</span>
             </span>
           </button>
 

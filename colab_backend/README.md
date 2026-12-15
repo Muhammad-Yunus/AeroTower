@@ -1,4 +1,4 @@
-# AeroTower. — Google Colab GPU Backend
+# Aero Tower — Google Colab GPU Backend
 
 Backend Python (**FastAPI + OpenCV + PyTorch + SciPy**) siap pakai untuk dideploy di **Google Colab (T4 / L4 / A100 GPU)**.
 
@@ -23,4 +23,4 @@ Backend Python (**FastAPI + OpenCV + PyTorch + SciPy**) siap pakai untuk dideplo
    ```bash
    !cd /content/colab_backend && python colab_launch.py
    ```
-5. Salin URL publik `https://xxxx.trycloudflare.com` yang tercetak, lalu buka `<URL>/docs` untuk Swagger UI atau masukkan ke mode **Colab GPU Backend** di halaman **Sync & 3DGS Fusion Pipeline** pada AeroTower.
+5. Salin URL publik `https://xxxx.trycloudflare.com` yang tercetak, lalu buka `<URL>/docs` untuk Swagger UI atau masukkan ke mode **Colab GPU Backend** di pengaturan/halaman **Sync & 3DGS Fusion Pipeline** pada Aero Tower.

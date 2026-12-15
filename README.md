@@ -1,6 +1,6 @@
 <div align="center">
 
-# AeroTower.
+# Aero Tower
 
 **Airborne Drone 3D Gaussian Splatting, SAM 3.1 Auto-Segmentation & Multi-Operator RF Asset Intelligence Platform**
 
@@ -21,7 +21,7 @@
 
 ---
 
-**AeroTower.** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM`), flight subtitle telemetry (`.SRT`), and airborne handheld RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
+**Aero Tower** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM`), flight subtitle telemetry (`.SRT`), and airborne handheld RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
 
 It runs both **100% in-browser** (WebGL GLSL Gaussian Splats + Sobel/parallax optical flow + IndexedDB cloud persistence) and optionally offloads heavy compute to a **Google Colab T4/L4/A100 GPU FastAPI backend**.
 
@@ -118,7 +118,7 @@ flowchart LR
         R["Airborne RF Scanner (.CSV/.JSON)"]
     end
 
-    subgraph Browser["AeroTower SPA (React 19 + Vite)"]
+    subgraph Browser["Aero Tower SPA (React 19 + Vite)"]
         UI["5-Page Fluent UI & Global Context"]
         FE["Browser Fusion Engine\n(Sobel + Parallax 3DGS)"]
         IDB[("IndexedDB\n3DGS Clouds & Previews")]
@@ -243,4 +243,4 @@ python colab_launch.py
 ```
 
 4. Copy the generated public HTTPS URL (`https://xxxx.trycloudflare.com`), verify `<URL>/health`, or open `<URL>/docs` for interactive Swagger API documentation.
-5. Paste the Colab URL into the **Colab GPU Backend** option inside AeroTower's **RF Sync & Data-Fusion Pipeline** page (or submit directly via `POST /api/fusion/process`).
+5. Paste the Colab URL into the **Colab GPU Backend** option inside Aero Tower's **Settings** or **RF Sync & Data-Fusion Pipeline** page (or submit directly via `POST /api/fusion/process`).
