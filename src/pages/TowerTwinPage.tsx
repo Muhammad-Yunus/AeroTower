@@ -1,0 +1,763 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Eye,
+  Focus,
+  Layers,
+  Orbit,
+  Pause,
+  Play,
+  Radio,
+  RotateCcw,
+  Scan,
+  Upload,
+} from 'lucide-react';
+import { TowerThreeViewport } from '../components/twin/TowerThreeViewport';
+import { useAeroTower } from '../context/AeroTowerContext';
+import { AuditStatus, RatType } from '../types/aerotower';
+import { parsePointCloudFile } from '../utils/fusionEngine';
+
+export const TowerTwinPage: React.FC = () => {
+  const {
+    towers,
+    selectedTower,
+    setSelectedTowerId,
+    operators,
+    bands,
+    updateTowerAsset,
+    towerMedia,
+    saveTowerSplat,
+    navigate,
+  } = useAeroTower();
+
+  const [selectedAssetId, setSelectedAssetId] = useState<string>(
+    selectedTower?.assets[0]?.id || ''
+  );
+  const [samEnabled, setSamEnabled] = useState(true);
+  const [splatVisible, setSplatVisible] = useState(true);
+  const [orbitVisible, setOrbitVisible] = useState(true);
+  const [frameIndex, setFrameIndex] = useState(14);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [tableCollapsed, setTableCollapsed] = useState(false);
+  const [presetSeq, setPresetSeq] = useState<{
+    mode: 'overview' | 'top' | 'focus' | 'drone';
+    seq: number;
+  }>({ mode: 'overview', seq: 0 });
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const activeMedia = selectedTower ? towerMedia[selectedTower.id] : undefined;
+
+  // Sync selected asset when switching tower
+  useEffect(() => {
+    if (!selectedTower) {
+      setSelectedAssetId('');
+      setFrameIndex(0);
+      setIsPlaying(false);
+      return;
+    }
+    setSelectedAssetId(selectedTower.assets[0]?.id || '');
+    setFrameIndex(Math.min(14, Math.max(0, selectedTower.flightFrames.length - 1)));
+    setIsPlaying(false);
+  }, [selectedTower]);
+
+  // 4D Flight Playback loop
+  useEffect(() => {
+    if (!isPlaying || !selectedTower || selectedTower.flightFrames.length === 0) return;
+    const timer = window.setInterval(() => {
+      setFrameIndex((prev) => (prev + 1) % (selectedTower.flightFrames.length || 1));
+    }, 180);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, selectedTower]);
+
+  const activeAsset = useMemo(
+    () =>
+      selectedTower?.assets.find((a) => a.id === selectedAssetId) ||
+      selectedTower?.assets[0],
+    [selectedTower, selectedAssetId]
+  );
+
+  const activeOperator = useMemo(
+    () => operators.find((o) => o.id === activeAsset?.operatorId) || operators[0],
+    [operators, activeAsset]
+  );
+
+  const activeOpBands = useMemo(
+    () => bands.filter((b) => b.operatorId === activeAsset?.operatorId),
+    [bands, activeAsset]
+  );
+
+  if (!selectedTower) {
+    return (
+      <div className="w-full h-full bg-[#F4F6F9] flex items-center justify-center p-6 pl-24">
+        <div className="max-w-md w-full rounded-2xl bg-white border border-black/[0.08] shadow-lg p-7 text-center space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-[#D9F99D]/70 text-slate-900 flex items-center justify-center">
+            <Scan className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold text-slate-900">No Tower Twin Selected</h1>
+            <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+              Upload Drone Video (.MP4/.MOV), flight metadata (.SRT), and RF scanner (.CSV) to generate a real 3D Gaussian Splatting Digital Twin and SAM 3.1 segmentation.
+            </p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => navigate('sync-pipeline', { pipelineTab: 'pipeline' })}
+              className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white text-xs font-semibold cursor-pointer"
+            >
+              Open Scan & 3DGS Fusion Pipeline
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('towers')}
+              className="w-full py-2 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium cursor-pointer"
+            >
+              Register Tower Site
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const currentFrame =
+    selectedTower.flightFrames[frameIndex] || selectedTower.flightFrames[0];
+  const currentFramePreview =
+    activeMedia?.framePreviews?.[frameIndex] || currentFrame?.framePreviewUrl;
+
+  const handleSplatUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const buffer = await file.arrayBuffer();
+    const parsed = parsePointCloudFile(buffer, file.name, selectedTower.heightMeters);
+    if (parsed) {
+      await saveTowerSplat(selectedTower.id, {
+        positions: parsed.positions,
+        colors: parsed.colors,
+        pointCount: parsed.positions.length / 3,
+        source: 'uploaded-file',
+        sourceName: file.name,
+        generatedAt: new Date().toISOString(),
+      });
+      setSplatVisible(true);
+    }
+    e.target.value = '';
+  };
+
+  const handleSelectAssetAndFocus = (assetId: string) => {
+    setSelectedAssetId(assetId);
+    // Sync timeline frame closest to that asset
+    const idx = selectedTower.flightFrames.findIndex((f) => f.targetAssetId === assetId);
+    if (idx !== -1) setFrameIndex(idx);
+    setPresetSeq((p) => ({ mode: 'focus', seq: p.seq + 1 }));
+  };
+
+  return (
+    <div className="w-full h-full flex flex-col bg-[#F4F6F9] overflow-hidden">
+      {/* UPPER 3D VIEWPORT + RIGHT INSPECTOR SPLIT */}
+      <div className="relative flex-1 min-h-0 flex">
+        {/* 3D VIEWPORT STAGE */}
+        <div className="relative flex-1 min-w-0 h-full">
+          <TowerThreeViewport
+            tower={selectedTower}
+            operators={operators}
+            selectedAssetId={selectedAssetId}
+            onSelectAsset={handleSelectAssetAndFocus}
+            samEnabled={samEnabled}
+            splatVisible={splatVisible}
+            orbitVisible={orbitVisible}
+            frameIndex={frameIndex}
+            onSelectFrame={(idx) => {
+              setFrameIndex(idx);
+              const targetId = selectedTower.flightFrames[idx]?.targetAssetId;
+              if (targetId) setSelectedAssetId(targetId);
+            }}
+            uploadedSplatPoints={
+              activeMedia?.splat
+                ? {
+                    positions: activeMedia.splat.positions,
+                    colors: activeMedia.splat.colors,
+                  }
+                : null
+            }
+            splatPreviewUrl={activeMedia?.splatPreviewUrl || selectedTower.splatPreviewUrl}
+            cameraPresetTrigger={presetSeq}
+          />
+
+          {/* TOP TOWER SELECTOR & 3D LAYER TOOLBAR (Safe offset from top-left brand & top-right cutout) */}
+          <div className="absolute top-4 left-44 right-64 z-20 flex flex-wrap items-center gap-2 pointer-events-none">
+            <div className="pointer-events-auto fluent-webgl-panel rounded-2xl px-3 py-1.5 flex items-center gap-2">
+              <select
+                aria-label="Select Tower Site"
+                value={selectedTower.id}
+                onChange={(e) => setSelectedTowerId(e.target.value)}
+                className="text-xs font-semibold text-slate-900 bg-transparent focus:outline-none cursor-pointer pr-2"
+              >
+                {towers.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.code} · {t.name}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-slate-500 tabular-nums hidden xl:inline">
+                {selectedTower.structureType} · {selectedTower.heightMeters}m
+              </span>
+            </div>
+
+            {/* 3D Mode Toggles */}
+            <div className="pointer-events-auto fluent-webgl-panel rounded-2xl p-1 flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSamEnabled((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  samEnabled
+                    ? 'bg-[#D9F99D] text-slate-900'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                SAM 3.1 Boxes
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSplatVisible((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  splatVisible
+                    ? 'bg-[#0078D4] text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                3DGS Cloud
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOrbitVisible((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  orbitVisible
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Orbit className="w-3.5 h-3.5" />
+                RF Orbit
+              </button>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".splat,.ply"
+                onChange={handleSplatUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Load custom .splat or .ply Gaussian Splatting file"
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-700 hover:bg-slate-100 flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {activeMedia?.splat
+                  ? activeMedia.splat.sourceName.slice(0, 14)
+                  : '.splat/.ply'}
+              </button>
+            </div>
+
+            {/* Camera Presets */}
+            <div className="pointer-events-auto fluent-webgl-panel rounded-2xl p-1 hidden md:flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setPresetSeq((p) => ({ mode: 'overview', seq: p.seq + 1 }))}
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-700 hover:bg-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Overview
+              </button>
+              <button
+                type="button"
+                onClick={() => setPresetSeq((p) => ({ mode: 'top', seq: p.seq + 1 }))}
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-700 hover:bg-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Eye className="w-3 h-3" />
+                Top Ring
+              </button>
+              <button
+                type="button"
+                onClick={() => setPresetSeq((p) => ({ mode: 'focus', seq: p.seq + 1 }))}
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-700 hover:bg-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Focus className="w-3 h-3" />
+                Focus Asset
+              </button>
+              <button
+                type="button"
+                onClick={() => setPresetSeq((p) => ({ mode: 'drone', seq: p.seq + 1 }))}
+                title="Zoom to inspect Drone & Handheld RF Scanner Payload"
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-semibold bg-[#D9F99D]/75 hover:bg-[#D9F99D] text-slate-900 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Radio className="w-3 h-3" />
+                Drone + RF
+              </button>
+            </div>
+          </div>
+
+          {/* 4D FRAME-BY-FRAME DRONE VIDEO + RF SCRUBBER & LIVE HUD (Bottom Dock inside 3D Viewport) */}
+          {currentFrame ? (
+            <div className="absolute bottom-3 left-20 right-4 z-20">
+              <div className="fluent-webgl-panel rounded-2xl px-4 py-2.5 flex items-center gap-3">
+                {currentFramePreview && (
+                  <div className="hidden sm:block w-24 h-14 rounded-xl overflow-hidden border border-black/[0.1] bg-slate-900 shrink-0">
+                    <img
+                      src={currentFramePreview}
+                      alt={`Drone frame ${frameIndex + 1}`}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+
+                <div className="flex-1 min-w-0 flex flex-col gap-2">
+                  {/* Live Airborne Telemetry HUD Row */}
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
+                      <span className="font-semibold text-slate-900">
+                        Scan {currentFrame.scanTime}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span>
+                        {currentFrame.lat.toFixed(5)}, {currentFrame.lon.toFixed(5)}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span>Alt {currentFrame.altitudeAgl.toFixed(1)}m AGL</span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="text-slate-600">
+                        {currentFrame.mcc}-{currentFrame.mnc} {currentFrame.operatorName}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-900 font-medium">
+                        {currentFrame.rat} {currentFrame.band}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-600">ARFCN {currentFrame.arfcn}</span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-600">PCI {currentFrame.pci}</span>
+                      <span className="text-slate-400">·</span>
+                      <span
+                        className={`font-semibold ${
+                          currentFrame.rsrp >= -60
+                            ? 'text-emerald-700'
+                            : currentFrame.rsrp >= -75
+                            ? 'text-[#0078D4]'
+                            : 'text-amber-600'
+                        }`}
+                      >
+                        RSRP {currentFrame.rsrp} dBm
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Scrubber Controls Row */}
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setIsPlaying((p) => !p)}
+                      aria-label={isPlaying ? 'Pause drone playback' : 'Play drone playback'}
+                      className="w-8 h-8 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                    >
+                      {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+                    </button>
+
+                    <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                      Drone Flight Timeline
+                    </span>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, selectedTower.flightFrames.length - 1)}
+                      value={frameIndex}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        setFrameIndex(idx);
+                        const targetId = selectedTower.flightFrames[idx]?.targetAssetId;
+                        if (targetId) setSelectedAssetId(targetId);
+                      }}
+                      aria-label="Drone flight timeline scrubber"
+                      className="flex-1 accent-[#0078D4] cursor-pointer h-1.5"
+                    />
+
+                    <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                      Frame {frameIndex + 1}/{selectedTower.flightFrames.length}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="absolute bottom-3 left-20 right-4 z-20">
+              <div className="fluent-webgl-panel rounded-2xl px-4 py-3 flex items-center justify-between gap-4">
+                <p className="text-xs text-slate-600">
+                  No drone flight telemetry or RF scan uploaded for <span className="font-semibold text-slate-900">{selectedTower.name}</span> yet.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate('sync-pipeline', { pipelineTab: 'pipeline', towerId: selectedTower.id })}
+                  className="px-3.5 py-2 rounded-xl bg-[#0078D4] text-white text-xs font-semibold hover:bg-[#006abc] cursor-pointer whitespace-nowrap"
+                >
+                  Upload Video + .SRT + RF .CSV
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT FLUENT ASSET & RF INSPECTOR PANEL */}
+        {activeAsset ? (
+          <aside className="hidden lg:flex w-[310px] shrink-0 h-full bg-white border-l border-black/[0.08] pt-20 pb-4 px-4 flex-col justify-between overflow-y-auto z-20">
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-[11px] font-mono text-slate-500">{activeAsset.id}</p>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Asset & RF Inspector
+                  </h2>
+                </div>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  Conf {(activeAsset.confidence * 100).toFixed(0)}%
+                </span>
+              </div>
+
+              {/* Operator & RAT Summary */}
+              <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-500">Operator</span>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: activeOperator?.color || '#0078D4' }}
+                    />
+                    {activeOperator?.name} ({activeOperator?.mcc}-{activeOperator?.mnc})
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Hardware Type</span>
+                  <span className="font-medium text-slate-900">{activeAsset.type}</span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Elevation</span>
+                  <span className="font-mono text-slate-900 tabular-nums">
+                    Ring {activeAsset.ringNumber} · {activeAsset.heightMeters.toFixed(1)}m
+                  </span>
+                </div>
+              </div>
+
+              {/* Azimuth & Tilt Geometry */}
+              <div className="grid grid-cols-3 gap-2">
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07]">
+                  <p className="text-[10px] text-slate-500">Azimuth</p>
+                  <p className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                    {activeAsset.azimuth}°
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07]">
+                  <p className="text-[10px] text-slate-500">Mech Tilt</p>
+                  <p className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                    {activeAsset.mechanicalTilt.toFixed(1)}°
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07]">
+                  <p className="text-[10px] text-slate-500">Elec Tilt</p>
+                  <p className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                    {activeAsset.electricalTilt.toFixed(1)}°
+                  </p>
+                </div>
+              </div>
+
+              {/* Active LTE / 5G NR Frequency Bands */}
+              <div>
+                <p className="text-xs font-medium text-slate-700 mb-2">
+                  Active LTE / 5G NR Frequency Bands
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {activeOpBands.slice(0, 4).map((b) => {
+                    const isPrimary = b.band === activeAsset.band;
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() =>
+                          updateTowerAsset(selectedTower.id, activeAsset.id, {
+                            band: b.band,
+                            rat: b.rat,
+                            frequencyLabel: b.frequencyLabel,
+                            arfcn: Math.round((b.arfcnMin + b.arfcnMax) / 2),
+                          })
+                        }
+                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          isPrimary
+                            ? 'bg-[#D9F99D]/55 border-[#84CC16] text-slate-900'
+                            : 'bg-white border-black/[0.07] hover:border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold">{b.band}</span>
+                          <span className="text-[10px] font-mono text-slate-500">{b.rat}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                          {b.frequencyLabel}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Peak Airborne RSRP */}
+              <div className="p-3 rounded-xl bg-slate-900 text-white flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] text-slate-300">Peak Airborne RSRP</p>
+                  <p className="text-lg font-mono font-semibold tabular-nums">
+                    {activeAsset.peakRsrp} dBm
+                  </p>
+                </div>
+                <div className="text-right font-mono text-[11px] text-slate-300 tabular-nums">
+                  <p>PCI {activeAsset.pci}</p>
+                  <p>ARFCN {activeAsset.arfcn}</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Verification Action */}
+            <div className="pt-3 border-t border-black/[0.06] flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  updateTowerAsset(selectedTower.id, activeAsset.id, {
+                    auditStatus:
+                      activeAsset.auditStatus === 'Verified' ? 'Pending RF' : 'Verified',
+                  })
+                }
+                className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  activeAsset.auditStatus === 'Verified'
+                    ? 'bg-[#D9F99D] text-slate-900'
+                    : 'bg-[#0078D4] text-white hover:bg-[#006abc]'
+                }`}
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {activeAsset.auditStatus === 'Verified'
+                  ? 'RF Verified'
+                  : 'Confirm Verification'}
+              </button>
+            </div>
+          </aside>
+        ) : (
+          <aside className="hidden lg:flex w-[310px] shrink-0 h-full bg-white border-l border-black/[0.08] pt-20 pb-4 px-5 flex-col justify-center items-center text-center gap-3 z-20">
+            <div className="w-11 h-11 rounded-2xl bg-[#D9F99D]/60 text-slate-900 flex items-center justify-center">
+              <Scan className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                No SAM 3.1 Assets Segmented Yet
+              </h2>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                Upload drone inspection video, .SRT metadata, and RF scanner .CSV to reconstruct 3DGS splats and auto-segment antennas.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                navigate('sync-pipeline', { pipelineTab: 'pipeline', towerId: selectedTower.id })
+              }
+              className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              Launch 3DGS + SAM 3.1 Pipeline
+            </button>
+          </aside>
+        )}
+      </div>
+
+      {/* BOTTOM ASSET-TO-TELCO MAPPING DATA TABLE */}
+      <div
+        className={`bg-white border-t border-black/[0.08] flex flex-col transition-all z-20 ${
+          tableCollapsed ? 'h-11' : 'h-[230px]'
+        }`}
+      >
+        <div className="h-11 px-5 pl-20 flex items-center justify-between border-b border-black/[0.06] shrink-0">
+          <div className="flex items-center gap-3">
+            <h3 className="text-xs font-semibold text-slate-900">
+              SAM 3.1 Asset-to-Telco Mapping ({selectedTower.assets.length} Segmented Assemblies)
+            </h3>
+            <span className="text-[11px] text-slate-500 tabular-nums hidden sm:inline">
+              Inline edit Operator, Azimuth, RAT, Band & Audit Status
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTableCollapsed((c) => !c)}
+            className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer"
+          >
+            {tableCollapsed ? 'Expand Table' : 'Collapse Table'}
+          </button>
+        </div>
+
+        {!tableCollapsed && (
+          <div className="flex-1 overflow-auto pl-16 pr-4">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50/95 text-slate-500 border-b border-black/[0.06]">
+                <tr>
+                  <th className="py-2 px-3 font-medium">Asset ID</th>
+                  <th className="py-2 px-3 font-medium">Type</th>
+                  <th className="py-2 px-3 font-medium">Ring / Height</th>
+                  <th className="py-2 px-3 font-medium">Azimuth</th>
+                  <th className="py-2 px-3 font-medium">Operator</th>
+                  <th className="py-2 px-3 font-medium">RAT</th>
+                  <th className="py-2 px-3 font-medium">Band</th>
+                  <th className="py-2 px-3 font-medium">ARFCN</th>
+                  <th className="py-2 px-3 font-medium">PCI</th>
+                  <th className="py-2 px-3 font-medium">Peak RSRP</th>
+                  <th className="py-2 px-3 font-medium text-right">Audit Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                {selectedTower.assets.length === 0 && (
+                  <tr>
+                    <td colSpan={11} className="py-6 text-center text-xs text-slate-500">
+                      No SAM 3.1 segmented assemblies on this tower yet. Upload Drone Video + .SRT + RF .CSV in the Pipeline to auto-segment assets.
+                    </td>
+                  </tr>
+                )}
+                {selectedTower.assets.map((asset) => {
+                  const isSelected = asset.id === selectedAssetId;
+                  return (
+                    <tr
+                      key={asset.id}
+                      onClick={() => handleSelectAssetAndFocus(asset.id)}
+                      className={`transition-colors cursor-pointer ${
+                        isSelected ? 'bg-[#D9F99D]/25' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <td className="py-2 px-3 font-mono font-medium text-slate-900 whitespace-nowrap">
+                        {asset.id.split('-').slice(-2).join('-')}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                        {asset.type}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
+                        R{asset.ringNumber} · {asset.heightMeters.toFixed(1)}m
+                      </td>
+                      <td className="py-2 px-3" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="number"
+                          min={0}
+                          max={359}
+                          value={asset.azimuth}
+                          onChange={(e) =>
+                            updateTowerAsset(selectedTower.id, asset.id, {
+                              azimuth: Math.max(0, Math.min(359, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-14 px-1.5 py-0.5 rounded border border-slate-200 font-mono text-xs bg-white"
+                        />
+                        °
+                      </td>
+                      <td className="py-2 px-3" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          value={asset.operatorId}
+                          onChange={(e) => {
+                            const nextOpId = e.target.value;
+                            const opBand =
+                              bands.find((b) => b.operatorId === nextOpId && b.rat === asset.rat) ||
+                              bands.find((b) => b.operatorId === nextOpId);
+                            updateTowerAsset(selectedTower.id, asset.id, {
+                              operatorId: nextOpId,
+                              ...(opBand
+                                ? {
+                                    rat: opBand.rat,
+                                    band: opBand.band,
+                                    frequencyLabel: opBand.frequencyLabel,
+                                    arfcn: Math.round((opBand.arfcnMin + opBand.arfcnMax) / 2),
+                                  }
+                                : {}),
+                            });
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-slate-200 text-xs bg-white font-medium text-slate-800"
+                        >
+                          {operators.map((op) => (
+                            <option key={op.id} value={op.id}>
+                              {op.name}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-2 px-3" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          value={asset.rat}
+                          onChange={(e) => {
+                            const nextRat = e.target.value as RatType;
+                            const ratBand =
+                              bands.find(
+                                (b) => b.operatorId === asset.operatorId && b.rat === nextRat
+                              ) || bands.find((b) => b.rat === nextRat);
+                            updateTowerAsset(selectedTower.id, asset.id, {
+                              rat: nextRat,
+                              ...(ratBand
+                                ? {
+                                    band: ratBand.band,
+                                    frequencyLabel: ratBand.frequencyLabel,
+                                    arfcn: Math.round((ratBand.arfcnMin + ratBand.arfcnMax) / 2),
+                                  }
+                                : {}),
+                            });
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-slate-200 text-xs bg-white font-mono"
+                        >
+                          <option value="LTE">LTE</option>
+                          <option value="5G NR">5G NR</option>
+                        </select>
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-800 whitespace-nowrap">
+                        {asset.band}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-600">{asset.arfcn}</td>
+                      <td className="py-2 px-3 font-mono text-slate-600">{asset.pci}</td>
+                      <td className="py-2 px-3 font-mono font-medium text-slate-900">
+                        {asset.peakRsrp} dBm
+                      </td>
+                      <td
+                        className="py-2 px-3 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <select
+                          value={asset.auditStatus}
+                          onChange={(e) =>
+                            updateTowerAsset(selectedTower.id, asset.id, {
+                              auditStatus: e.target.value as AuditStatus,
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                            asset.auditStatus === 'Verified'
+                              ? 'bg-[#D9F99D]/60 border-[#84CC16]/50 text-slate-900'
+                              : asset.auditStatus === 'Pending RF'
+                              ? 'bg-amber-50 border-amber-300 text-amber-800'
+                              : 'bg-red-50 border-red-300 text-red-700'
+                          }`}
+                        >
+                          <option value="Verified">Verified</option>
+                          <option value="Pending RF">Pending RF</option>
+                          <option value="Mismatch">Mismatch</option>
+                        </select>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

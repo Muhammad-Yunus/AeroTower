@@ -1,0 +1,6 @@
+{
+  "name": "AeroTower.",
+  "description": "Airborne Drone 3DGS & RF Asset Management Platform for enterprise telecom tower inspection, SAM 3.1 segmentation, and digital twin verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

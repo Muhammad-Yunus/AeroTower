@@ -1,0 +1,11 @@
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.9
+
+# Already pre-installed on Google Colab (uncomment only for bare local Python venv):
+# numpy>=1.24.0
+# opencv-python-headless>=4.8.0
+# scipy>=1.11.0
+# torch>=2.1.0
+# pyngrok>=7.1.0
+
