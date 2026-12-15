@@ -1200,11 +1200,12 @@ def run_sam31_segmentation_and_rf_fusion(
         best_ray = float("inf")
         for a in assets:
             a_rad = math.radians(a["mountAngleDeg"])
+            mount_r = a["radialOffset"] * WORLD_SCALE * 1.45
             a_pos = np.array(
                 [
-                    math.sin(a_rad) * (a["radialOffset"] * WORLD_SCALE),
+                    math.sin(a_rad) * mount_r,
                     a["heightMeters"] * WORLD_SCALE,
-                    math.cos(a_rad) * (a["radialOffset"] * WORLD_SCALE),
+                    math.cos(a_rad) * mount_r,
                 ],
                 dtype=np.float64,
             )
@@ -1263,6 +1264,9 @@ def run_sam31_segmentation_and_rf_fusion(
                 "sinr": matched_rf["sinr"] if matched_rf else 18.5,
                 "targetAssetId": target_asset["id"] if target_asset else "",
                 "framePreviewUrl": vf["previewUrl"] if vf else None,
+                "gimbalYawDeg": srt.get("gimbalYawDeg"),
+                "gimbalPitchDeg": srt.get("gimbalPitchDeg"),
+                "focalLenMm": srt.get("focalLenMm"),
             }
         )
 

@@ -25,7 +25,7 @@ if _BACKEND_DIR not in sys.path:
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 
@@ -43,11 +43,14 @@ from fusion_pipeline import (
 )
 from storage_db import (
     RUSTFS,
+    delete_tower_record,
     get_fusion_job,
     init_db,
     list_fusion_jobs,
+    list_towers_with_latest_jobs,
     load_cloud_bytes,
     persist_fusion_job,
+    upsert_tower_record,
 )
 
 try:
@@ -138,6 +141,9 @@ async def process_fusion(
     rf_csv: Optional[UploadFile] = File(default=None),
     tower_id: str = Form(default="NEW_FROM_SCAN"),
     tower_name: str = Form(default="Colab Scanned Site"),
+    tower_code: str = Form(default=""),
+    tower_region: str = Form(default="Field Scan"),
+    tower_address: str = Form(default=""),
     tower_lat: Optional[float] = Form(default=None),
     tower_lon: Optional[float] = Form(default=None),
     height_meters: float = Form(default=60.0),
@@ -243,11 +249,15 @@ async def process_fusion(
         tower_meta={
             "towerId": resolved_tower_id,
             "towerName": tower_name,
+            "code": tower_code or resolved_tower_id.upper()[:12],
+            "region": tower_region or "Field Scan",
+            "address": tower_address or f"GPS {float(tower_lat):.5f}, {float(tower_lon):.5f}",
             "lat": float(tower_lat),
             "lon": float(tower_lon),
             "heightMeters": float(height_meters),
             "ringCount": int(ring_count),
             "structureType": structure_type,
+            "groundElevationMsl": float(datum_m),
         },
         sam_mode=fusion.get("samMode", "spatial-3dgs-clustering"),
         gsplat_mode=fusion.get("gsplatMode", "photogrammetry-3dgs"),
@@ -274,6 +284,7 @@ async def process_fusion(
         "splat": {
             "positions": splat["positions"].flatten().tolist(),
             "colors": splat["colors"].flatten().tolist(),
+            "scales": splat["scales"].flatten().tolist() if splat.get("scales") is not None else None,
             "pointCount": splat["pointCount"],
             "source": splat["source"],
             "sourceName": splat["sourceName"],
@@ -286,6 +297,26 @@ async def process_fusion(
         **persisted,
         **fusion,
     }
+
+
+@app.get("/api/towers")
+def get_towers_endpoint() -> Dict[str, Any]:
+    return {"towers": list_towers_with_latest_jobs()}
+
+
+@app.post("/api/towers")
+def upsert_tower_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        saved = upsert_tower_record(payload)
+        return {"ok": True, **saved}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/towers/{tower_id}")
+def delete_tower_endpoint(tower_id: str) -> Dict[str, Any]:
+    deleted = delete_tower_record(tower_id)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/jobs")

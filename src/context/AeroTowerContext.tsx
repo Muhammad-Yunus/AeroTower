@@ -1,11 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import {
-  ASSET_IMAGES,
-  INITIAL_BANDS,
-  INITIAL_OPERATORS,
-  INITIAL_RAW_LOGS,
-  INITIAL_TOWERS,
-} from '../data/seedData';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppRoute,
   FrequencyBand,
@@ -23,17 +16,20 @@ import {
 } from '../types/aerotower';
 import {
   ExtractedVideoFrame,
+  encodeSplatBinary,
   extractVideoFramesForSrt,
   generateReal3DGaussianSplat,
   haversineMeters,
+  parsePointCloudFile,
   renderSplatPreviewImage,
   runSam31AutoSegmentationAndFusion,
 } from '../utils/fusionEngine';
 import {
-  clearAllTowerMedia,
-  loadAllTowerMedia,
-  saveTowerMedia,
-} from '../utils/mediaStore';
+  renderDataDrivenOrbitSvg,
+  renderDataDrivenRfHeatmapSvg,
+  renderDataDrivenSamSvg,
+  renderDataDrivenSplatSvg,
+} from '../utils/previewRenderer';
 
 export interface FullFusionParams {
   targetTowerId: string; // existing tower ID or 'NEW_FROM_SCAN'
@@ -56,6 +52,7 @@ export interface FullFusionParams {
 }
 
 interface AeroTowerContextValue {
+  isHydrated: boolean;
   route: AppRoute;
   navigate: (route: AppRoute, options?: { towerId?: string; pipelineTab?: 'logs' | 'pipeline' }) => void;
   pipelineTab: 'logs' | 'pipeline';
@@ -72,123 +69,386 @@ interface AeroTowerContextValue {
   setPipelineConfig: React.Dispatch<React.SetStateAction<PipelineConfig>>;
   towerMedia: Record<string, TowerMediaBundle>;
   saveTowerSplat: (towerId: string, splat: SplatPointCloud) => Promise<void>;
-  // Asset & Tower mutations
   updateTowerAsset: (towerId: string, assetId: string, patch: Partial<TowerAsset>) => void;
   addTower: (tower: TowerSite) => void;
   deleteTower: (id: string) => void;
-  // Operator CRUD
   addOperator: (op: TelcoOperator) => void;
   updateOperator: (id: string, patch: Partial<TelcoOperator>) => void;
   deleteOperator: (id: string) => void;
-  // Band CRUD
   addBand: (band: FrequencyBand) => void;
   updateBand: (id: string, patch: Partial<FrequencyBand>) => void;
   deleteBand: (id: string) => void;
-  // Bulk RF Tagging & Real End-to-End Fusion
   autoTagRawLogs: (datumOffsetM?: number) => number;
   applyTaggedLogsToTowers: () => number;
   executeFullFusionPipeline: (params: FullFusionParams) => Promise<FusionExecutionReport>;
-  clearToEmptyWorkspace: () => void;
-  resetDemoData: () => void;
+  syncFromColabBackend: (overrideUrl?: string) => Promise<number>;
+  clearToEmptyWorkspace: () => Promise<void>;
   exportWorkspaceBackup: () => void;
-  // Workspace Profile
   profile: WorkspaceProfile;
   setProfile: React.Dispatch<React.SetStateAction<WorkspaceProfile>>;
-  // Global Search Modal
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
 }
 
-const STORAGE_KEY = 'aerotower_enterprise_state_v2';
+const DEFAULT_CONFIG: PipelineConfig = {
+  timeDriftOffsetSec: -1.5,
+  groundElevationDatumM: 6,
+  targetTowerId: 'NEW_FROM_SCAN',
+  lastFusionRunAt: null,
+  lastMatchedCount: 0,
+  lastSplatCount: 0,
+  colabBackendUrl: '',
+  useColabBackend: false,
+};
+
+const DEFAULT_PROFILE: WorkspaceProfile = {
+  displayName: 'RF Lead',
+  roleTitle: 'Airborne 3DGS & RF Engineer',
+  unitCode: 'OPNAME-01',
+};
+
+const OPERATOR_PALETTE = ['#EF4444', '#F59E0B', '#0078D4', '#EC4899', '#10B981', '#8B5CF6'];
 
 const AeroTowerContext = createContext<AeroTowerContextValue | null>(null);
 
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    throw new Error(`API ${url} failed (${res.status}): ${text}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function persistMediaToBackend(bundle: TowerMediaBundle): Promise<void> {
+  const { towerId, splat, framePreviews, splatPreviewUrl, samMaskUrl, rfHeatmapUrl, thumbnailUrl } =
+    bundle;
+
+  if (splat) {
+    const bin = encodeSplatBinary(splat);
+    const params = new URLSearchParams({
+      source: splat.source,
+      sourceName: splat.sourceName,
+      generatedAt: splat.generatedAt || new Date().toISOString(),
+    });
+    await fetch(`/api/towers/${encodeURIComponent(towerId)}/cloud.splat?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bin.buffer as ArrayBuffer,
+    });
+  }
+
+  await apiJson(`/api/towers/${encodeURIComponent(towerId)}/media`, {
+    method: 'POST',
+    body: JSON.stringify({
+      splatPointCount: splat?.pointCount,
+      splatSource: splat?.source,
+      splatSourceName: splat?.sourceName,
+      splatGeneratedAt: splat?.generatedAt,
+      splatPreviewUrl,
+      samMaskUrl,
+      rfHeatmapUrl,
+      thumbnailUrl,
+      framePreviews,
+    }),
+  });
+}
+
 export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const loadPersisted = () => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return null;
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  };
-
-  const persisted = useMemo(() => loadPersisted(), []);
-
+  const [isHydrated, setIsHydrated] = useState(false);
   const [route, setRoute] = useState<AppRoute>('dashboard');
   const [pipelineTab, setPipelineTab] = useState<'logs' | 'pipeline'>('pipeline');
-  const [towers, setTowers] = useState<TowerSite[]>(persisted?.towers ?? INITIAL_TOWERS);
-  const [selectedTowerId, setSelectedTowerId] = useState<string>(
-    persisted?.selectedTowerId ?? INITIAL_TOWERS[0]?.id ?? ''
-  );
-  const [operators, setOperators] = useState<TelcoOperator[]>(
-    persisted?.operators || INITIAL_OPERATORS
-  );
-  const [bands, setBands] = useState<FrequencyBand[]>(persisted?.bands || INITIAL_BANDS);
-  const [rawLogs, setRawLogs] = useState<RawRfLogEntry[]>(persisted?.rawLogs || INITIAL_RAW_LOGS);
-  const [pipelineConfig, setPipelineConfig] = useState<PipelineConfig>(
-    persisted?.pipelineConfig || {
-      timeDriftOffsetSec: -1.5,
-      groundElevationDatumM: 6,
-      targetTowerId: INITIAL_TOWERS[0]?.id || 'NEW_FROM_SCAN',
-      lastFusionRunAt: null,
-      lastMatchedCount: 0,
-      colabBackendUrl: '',
-      useColabBackend: false,
-    }
-  );
-  const [profile, setProfile] = useState<WorkspaceProfile>(
-    persisted?.profile || {
-      displayName: 'RF Lead',
-      roleTitle: 'Airborne 3DGS & RF Engineer',
-      unitCode: 'JKT-OPNAME-01',
-    }
-  );
+  const [towers, setTowers] = useState<TowerSite[]>([]);
+  const [selectedTowerId, setSelectedTowerIdState] = useState<string>('');
+  const [operators, setOperators] = useState<TelcoOperator[]>([]);
+  const [bands, setBands] = useState<FrequencyBand[]>([]);
+  const [rawLogs, setRawLogsState] = useState<RawRfLogEntry[]>([]);
+  const [pipelineConfig, setPipelineConfigState] = useState<PipelineConfig>(DEFAULT_CONFIG);
+  const [profile, setProfileState] = useState<WorkspaceProfile>(DEFAULT_PROFILE);
   const [towerMedia, setTowerMedia] = useState<Record<string, TowerMediaBundle>>({});
   const [searchOpen, setSearchOpen] = useState(false);
 
-  // Hydrate persistent IndexedDB 3DGS point clouds & video keyframes on mount
-  useEffect(() => {
-    let mounted = true;
-    loadAllTowerMedia().then((bundles) => {
-      if (mounted && Object.keys(bundles).length > 0) {
-        setTowerMedia(bundles);
-      }
-    });
-    return () => {
-      mounted = false;
-    };
+  const splatFetchInFlight = useRef<Set<string>>(new Set());
+  const splatMetaIndex = useRef<Record<string, { hasSplatBinary?: boolean; splatSource?: SplatPointCloud['source']; splatSourceName?: string; splatGeneratedAt?: string; heightMeters?: number }>>({});
+
+  const loadSplatFromBackend = useCallback(async (towerId: string, heightMeters = 60, sourceUrl?: string) => {
+    if (!towerId || splatFetchInFlight.current.has(towerId)) return;
+    splatFetchInFlight.current.add(towerId);
+    try {
+      const targetUrl = sourceUrl || `/api/towers/${encodeURIComponent(towerId)}/cloud.splat`;
+      const res = await fetch(targetUrl);
+      if (!res.ok) return;
+      const buf = await res.arrayBuffer();
+      const parsed = parsePointCloudFile(buf, `${towerId}.splat`, heightMeters);
+      if (!parsed) return;
+      const meta = splatMetaIndex.current[towerId];
+      const splat: SplatPointCloud = {
+        positions: parsed.positions,
+        colors: parsed.colors,
+        ...(parsed.scales ? { scales: parsed.scales } : {}),
+        pointCount: parsed.positions.length / 3,
+        source: meta?.splatSource || 'photogrammetry',
+        sourceName: meta?.splatSourceName || `${towerId}.splat`,
+        generatedAt: meta?.splatGeneratedAt || '',
+      };
+      setTowerMedia((prev) => ({
+        ...prev,
+        [towerId]: {
+          ...prev[towerId],
+          towerId,
+          splat,
+        },
+      }));
+    } catch {
+      // ignore fetch abort
+    } finally {
+      splatFetchInFlight.current.delete(towerId);
+    }
   }, []);
 
+  const syncFromColabBackend = useCallback(
+    async (overrideUrl?: string): Promise<number> => {
+      const baseUrl = (overrideUrl ?? pipelineConfig.colabBackendUrl ?? '').trim().replace(/\/+$/, '');
+      if (!baseUrl) return 0;
+
+      const res = await fetch(`${baseUrl}/api/towers`);
+      if (!res.ok) {
+        throw new Error(`Colab backend /api/towers HTTP ${res.status}`);
+      }
+      const payload = (await res.json()) as {
+        towers?: Array<
+          TowerSite & {
+            previews?: { splatPreviewUrl?: string; samMaskUrl?: string; rfHeatmapUrl?: string };
+            downloadSplatPath?: string;
+          }
+        >;
+      };
+      const remoteTowers = payload.towers || [];
+      if (remoteTowers.length === 0) return 0;
+
+      const normalized: TowerSite[] = [];
+      for (const rt of remoteTowers) {
+        const previews = rt.previews || {};
+        const t: TowerSite = {
+          id: rt.id,
+          code: rt.code,
+          name: rt.name,
+          region: rt.region,
+          address: rt.address,
+          lat: Number(rt.lat),
+          lon: Number(rt.lon),
+          structureType: rt.structureType,
+          heightMeters: Number(rt.heightMeters),
+          ringCount: Number(rt.ringCount),
+          groundElevationMsl: Number(rt.groundElevationMsl || 6),
+          lastAuditAt: rt.lastAuditAt,
+          opnameProgress: Number(rt.opnameProgress || 0),
+          rfVerifiedProgress: Number(rt.rfVerifiedProgress || 0),
+          summary: rt.summary || '',
+          thumbnailUrl: rt.thumbnailUrl || renderDataDrivenOrbitSvg(rt, operators),
+          splatPreviewUrl: previews.splatPreviewUrl || rt.splatPreviewUrl || renderDataDrivenSplatSvg(rt, operators),
+          samMaskUrl: previews.samMaskUrl || rt.samMaskUrl || renderDataDrivenSamSvg(rt, operators),
+          rfHeatmapUrl: previews.rfHeatmapUrl || rt.rfHeatmapUrl || renderDataDrivenRfHeatmapSvg(rt),
+          splatPointCount: Number(rt.splatPointCount || 0),
+          assets: rt.assets || [],
+          flightFrames: rt.flightFrames || [],
+        };
+        normalized.push(t);
+
+        await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(t) }).catch(() => undefined);
+        const mediaBundle: TowerMediaBundle = {
+          towerId: t.id,
+          splatPreviewUrl: t.splatPreviewUrl,
+          samMaskUrl: t.samMaskUrl,
+          rfHeatmapUrl: t.rfHeatmapUrl,
+          thumbnailUrl: t.thumbnailUrl,
+        };
+        setTowerMedia((prev) => ({
+          ...prev,
+          [t.id]: { ...prev[t.id], ...mediaBundle },
+        }));
+        await persistMediaToBackend(mediaBundle).catch(() => undefined);
+
+        if (rt.downloadSplatPath) {
+          void loadSplatFromBackend(t.id, t.heightMeters, `${baseUrl}${rt.downloadSplatPath}`);
+        }
+      }
+
+      setTowers((prev) => {
+        const map = new Map<string, TowerSite>();
+        normalized.forEach((nt) => map.set(nt.id, nt));
+        prev.forEach((pt) => {
+          if (!map.has(pt.id)) map.set(pt.id, pt);
+        });
+        return Array.from(map.values());
+      });
+      setSelectedTowerIdState((prev) => prev || normalized[0]?.id || '');
+      return normalized.length;
+    },
+    [pipelineConfig.colabBackendUrl, operators, loadSplatFromBackend]
+  );
+
+  // Hydrate ALL workspace state strictly from backend SQLite on startup
   useEffect(() => {
-    try {
-      // Strip inline base64 framePreviewUrl before saving lightweight JSON to localStorage
-      // (heavy blobs live cleanly in IndexedDB via towerMedia)
-      const compactTowers = towers.map((t) => ({
-        ...t,
-        flightFrames: t.flightFrames.map(({ framePreviewUrl: _omit, ...rest }) => rest),
-      }));
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          towers: compactTowers,
-          selectedTowerId,
-          operators,
-          bands,
-          rawLogs,
-          pipelineConfig,
-          profile,
-        })
-      );
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [towers, selectedTowerId, operators, bands, rawLogs, pipelineConfig, profile]);
+    let active = true;
+    (async () => {
+      try {
+        const data = await apiJson<{
+          towers: TowerSite[];
+          operators: TelcoOperator[];
+          bands: FrequencyBand[];
+          rawLogs: RawRfLogEntry[];
+          mediaMeta: Record<
+            string,
+            TowerMediaBundle & {
+              hasSplatBinary?: boolean;
+              splatSource?: SplatPointCloud['source'];
+              splatSourceName?: string;
+              splatGeneratedAt?: string;
+            }
+          >;
+          selectedTowerId: string;
+          pipelineConfig: PipelineConfig;
+          profile: WorkspaceProfile;
+        }>('/api/bootstrap');
+
+        if (!active) return;
+        setTowers(data.towers || []);
+        setOperators(data.operators || []);
+        setBands(data.bands || []);
+        setRawLogsState(data.rawLogs || []);
+        setPipelineConfigState(data.pipelineConfig || DEFAULT_CONFIG);
+        setProfileState(data.profile || DEFAULT_PROFILE);
+
+        const initialTowerId =
+          data.selectedTowerId && data.towers.some((t) => t.id === data.selectedTowerId)
+            ? data.selectedTowerId
+            : data.towers[0]?.id || '';
+        setSelectedTowerIdState(initialTowerId);
+
+        const bundles: Record<string, TowerMediaBundle> = {};
+        Object.entries(data.mediaMeta || {}).forEach(([tid, meta]) => {
+          splatMetaIndex.current[tid] = meta;
+          bundles[tid] = {
+            towerId: tid,
+            splatPreviewUrl: meta.splatPreviewUrl,
+            samMaskUrl: meta.samMaskUrl,
+            rfHeatmapUrl: meta.rfHeatmapUrl,
+            thumbnailUrl: meta.thumbnailUrl,
+            framePreviews: meta.framePreviews,
+          };
+        });
+        setTowerMedia(bundles);
+
+        // If Colab backend offload is configured in SQLite settings, sync remote Colab DB too
+        if (data.pipelineConfig?.useColabBackend && data.pipelineConfig?.colabBackendUrl) {
+          void syncFromColabBackend(data.pipelineConfig.colabBackendUrl).catch(() => undefined);
+        }
+      } catch {
+        // Backend unreachable
+      } finally {
+        if (active) setIsHydrated(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const selectedTower = useMemo(
     () => towers.find((t) => t.id === selectedTowerId) || towers[0] || null,
     [towers, selectedTowerId]
+  );
+
+  // Lazily stream binary .splat from backend disk when user selects a tower that has one
+  useEffect(() => {
+    if (!selectedTower) return;
+    const tid = selectedTower.id;
+    const meta = splatMetaIndex.current[tid];
+    if (meta?.hasSplatBinary && !towerMedia[tid]?.splat) {
+      void loadSplatFromBackend(tid, selectedTower.heightMeters);
+    }
+  }, [selectedTower?.id, selectedTower?.heightMeters, towerMedia, loadSplatFromBackend]);
+
+  const persistConfig = useCallback(
+    (patch: {
+      selectedTowerId?: string;
+      pipelineConfig?: PipelineConfig;
+      profile?: WorkspaceProfile;
+    }) => {
+      void apiJson('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      }).catch(() => undefined);
+    },
+    []
+  );
+
+  const setSelectedTowerId = useCallback(
+    (id: string) => {
+      setSelectedTowerIdState(id);
+      persistConfig({ selectedTowerId: id });
+    },
+    [persistConfig]
+  );
+
+  const setPipelineConfig: React.Dispatch<React.SetStateAction<PipelineConfig>> = useCallback(
+    (updater) => {
+      setPipelineConfigState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        persistConfig({ pipelineConfig: next });
+        return next;
+      });
+    },
+    [persistConfig]
+  );
+
+  const setProfile: React.Dispatch<React.SetStateAction<WorkspaceProfile>> = useCallback(
+    (updater) => {
+      setProfileState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        persistConfig({ profile: next });
+        return next;
+      });
+    },
+    [persistConfig]
+  );
+
+  const setRawLogs: React.Dispatch<React.SetStateAction<RawRfLogEntry[]>> = useCallback(
+    (updater) => {
+      setRawLogsState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        void apiJson('/api/rf-logs', {
+          method: 'PUT',
+          body: JSON.stringify({ rawLogs: next }),
+        }).catch(() => undefined);
+        return next;
+      });
+    },
+    []
+  );
+
+  const syncTowerToActiveBackends = useCallback(
+    (tower: TowerSite) => {
+      void apiJson('/api/towers', {
+        method: 'POST',
+        body: JSON.stringify(tower),
+      }).catch(() => undefined);
+
+      const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
+      if (pipelineConfig.useColabBackend && colabUrl) {
+        void fetch(`${colabUrl}/api/towers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(tower),
+        }).catch(() => undefined);
+      }
+    },
+    [pipelineConfig.useColabBackend, pipelineConfig.colabBackendUrl]
   );
 
   const navigate = (
@@ -207,16 +467,12 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const recomputeTowerProgress = (tower: TowerSite): TowerSite => {
     const total = tower.assets.length;
     if (total === 0) {
-      return {
-        ...tower,
-        rfVerifiedProgress: 0,
-      };
+      return { ...tower, rfVerifiedProgress: 0 };
     }
     const verifiedCount = tower.assets.filter((a) => a.auditStatus === 'Verified').length;
-    const rfVerifiedProgress = Math.round((verifiedCount / total) * 100);
     return {
       ...tower,
-      rfVerifiedProgress,
+      rfVerifiedProgress: Math.round((verifiedCount / total) * 100),
     };
   };
 
@@ -225,7 +481,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       prev.map((t) => {
         if (t.id !== towerId) return t;
         const updatedAssets = t.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a));
-        return recomputeTowerProgress({ ...t, assets: updatedAssets });
+        const nextTower = recomputeTowerProgress({ ...t, assets: updatedAssets });
+        syncTowerToActiveBackends(nextTower);
+        return nextTower;
       })
     );
   };
@@ -233,6 +491,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const addTower = (tower: TowerSite) => {
     setTowers((prev) => [tower, ...prev]);
     setSelectedTowerId(tower.id);
+    syncTowerToActiveBackends(tower);
   };
 
   const deleteTower = (id: string) => {
@@ -249,20 +508,117 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       delete copy[id];
       return copy;
     });
+    void fetch(`/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
+    if (pipelineConfig.useColabBackend && colabUrl) {
+      void fetch(`${colabUrl}/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(
+        () => undefined
+      );
+    }
   };
 
-  const addOperator = (op: TelcoOperator) => setOperators((prev) => [...prev, op]);
-  const updateOperator = (id: string, patch: Partial<TelcoOperator>) =>
-    setOperators((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  const addOperator = (op: TelcoOperator) => {
+    setOperators((prev) => [...prev, op]);
+    void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(op) }).catch(() => undefined);
+  };
+
+  const updateOperator = (id: string, patch: Partial<TelcoOperator>) => {
+    setOperators((prev) =>
+      prev.map((o) => {
+        if (o.id !== id) return o;
+        const updated = { ...o, ...patch };
+        void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(updated) }).catch(
+          () => undefined
+        );
+        return updated;
+      })
+    );
+  };
+
   const deleteOperator = (id: string) => {
     setOperators((prev) => prev.filter((o) => o.id !== id));
     setBands((prev) => prev.filter((b) => b.operatorId !== id));
+    void fetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
-  const addBand = (band: FrequencyBand) => setBands((prev) => [...prev, band]);
-  const updateBand = (id: string, patch: Partial<FrequencyBand>) =>
-    setBands((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
-  const deleteBand = (id: string) => setBands((prev) => prev.filter((b) => b.id !== id));
+  const addBand = (band: FrequencyBand) => {
+    setBands((prev) => [...prev, band]);
+    void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(band) }).catch(() => undefined);
+  };
+
+  const updateBand = (id: string, patch: Partial<FrequencyBand>) => {
+    setBands((prev) =>
+      prev.map((b) => {
+        if (b.id !== id) return b;
+        const updated = { ...b, ...patch };
+        void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(updated) }).catch(
+          () => undefined
+        );
+        return updated;
+      })
+    );
+  };
+
+  const deleteBand = (id: string) => {
+    setBands((prev) => prev.filter((b) => b.id !== id));
+    void fetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+  };
+
+  // Auto-discover operators & bands from real uploaded RF CSV telemetry so a clean SQLite DB needs zero manual pre-seeding
+  const ensureOperatorsAndBandsFromLogs = (logs: RawRfLogEntry[]) => {
+    let nextOps = [...operators];
+    let nextBands = [...bands];
+
+    logs.forEach((log) => {
+      const mcc = String(log.mcc || '').trim();
+      const mnc = String(log.mnc || '').trim();
+      if (!mcc || !mnc) return;
+
+      let op = nextOps.find(
+        (o) => o.mcc === mcc && (o.mnc === mnc || Number(o.mnc) === Number(mnc))
+      );
+      if (!op) {
+        const name = log.operator_name?.trim() || `Carrier ${mcc}-${mnc}`;
+        op = {
+          id: `op-${mcc}-${mnc}`,
+          name,
+          mcc,
+          mnc,
+          color: OPERATOR_PALETTE[nextOps.length % OPERATOR_PALETTE.length],
+          shortCode: name.slice(0, 4).toUpperCase(),
+        };
+        nextOps.push(op);
+        void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(op) }).catch(() => undefined);
+      }
+
+      const bandHit = nextBands.find(
+        (b) => b.operatorId === op!.id && log.arfcn >= b.arfcnMin && log.arfcn <= b.arfcnMax
+      );
+      if (!bandHit && log.arfcn > 0) {
+        const bandName = log.bandHint || (log.rat === '5G NR' ? 'n40' : 'B3');
+        const freqLabel = log.freq || (log.rat === '5G NR' ? '2300 MHz' : '1800 MHz');
+        const span = log.rat === '5G NR' ? 5000 : 150;
+        const newBand: FrequencyBand = {
+          id: `band-${op.id}-${bandName}-${log.rat.replace(/\s+/g, '')}`,
+          operatorId: op.id,
+          rat: log.rat,
+          band: bandName,
+          frequencyLabel: freqLabel,
+          arfcnMin: Math.max(0, log.arfcn - span),
+          arfcnMax: log.arfcn + span,
+          bandwidthMhz: log.rat === '5G NR' ? 30 : 20,
+          spectrumOffsetPct: (nextBands.length * 14) % 80,
+          spectrumWidthPct: 14,
+        };
+        nextBands.push(newBand);
+        void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(newBand) }).catch(() => undefined);
+      }
+    });
+
+    if (nextOps.length !== operators.length) setOperators(nextOps);
+    if (nextBands.length !== bands.length) setBands(nextBands);
+    return { nextOps, nextBands };
+  };
 
   const saveTowerSplat = async (towerId: string, splat: SplatPointCloud) => {
     const target = towers.find((t) => t.id === towerId);
@@ -274,27 +630,38 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       splatPreviewUrl: previewUrl,
     };
 
+    splatMetaIndex.current[towerId] = {
+      hasSplatBinary: true,
+      splatSource: splat.source,
+      splatSourceName: splat.sourceName,
+      splatGeneratedAt: splat.generatedAt,
+      heightMeters: target?.heightMeters,
+    };
+
     setTowerMedia((prev) => ({
       ...prev,
       [towerId]: { ...prev[towerId], ...bundle },
     }));
-    await saveTowerMedia(bundle);
+    await persistMediaToBackend(bundle);
 
     setTowers((prev) =>
-      prev.map((t) =>
-        t.id === towerId
-          ? {
-              ...t,
-              splatPointCount: splat.pointCount,
-              opnameProgress: Math.max(t.opnameProgress, 96),
-              lastAuditAt: `3DGS Cloud Loaded (${splat.pointCount.toLocaleString()} splats)`,
-            }
-          : t
-      )
+      prev.map((t) => {
+        if (t.id !== towerId) return t;
+        const nextTower: TowerSite = {
+          ...t,
+          splatPointCount: splat.pointCount,
+          splatPreviewUrl: previewUrl,
+          opnameProgress: Math.max(t.opnameProgress, 96),
+          lastAuditAt: `3DGS Cloud Loaded (${splat.pointCount.toLocaleString()} splats)`,
+        };
+        syncTowerToActiveBackends(nextTower);
+        return nextTower;
+      })
     );
   };
 
   const autoTagRawLogs = (datumOffsetM?: number): number => {
+    const { nextOps, nextBands } = ensureOperatorsAndBandsFromLogs(rawLogs);
     let matchedCount = 0;
     const tagged = rawLogs.map((log) => {
       let bestTower: TowerSite | null = null;
@@ -308,10 +675,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      const decodedOp = operators.find(
+      const decodedOp = nextOps.find(
         (o) => o.mcc === log.mcc && (o.mnc === log.mnc || Number(o.mnc) === Number(log.mnc))
       );
-      const decodedBand = bands.find(
+      const decodedBand = nextBands.find(
         (b) =>
           (!decodedOp || b.operatorId === decodedOp.id) &&
           log.arfcn >= b.arfcnMin &&
@@ -372,7 +739,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (!matchedLog) return asset;
           updatedAssetsCount++;
           const op = operators.find(
-            (o) => o.mcc === matchedLog.mcc && (o.mnc === matchedLog.mnc || Number(o.mnc) === Number(matchedLog.mnc))
+            (o) =>
+              o.mcc === matchedLog.mcc &&
+              (o.mnc === matchedLog.mnc || Number(o.mnc) === Number(matchedLog.mnc))
           );
           const band = bands.find(
             (b) =>
@@ -393,11 +762,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           };
         });
 
-        return recomputeTowerProgress({
+        const nextTower = recomputeTowerProgress({
           ...tower,
           lastAuditAt: 'Just now · Auto-Tagged RF Sync',
           assets: nextAssets,
         });
+        syncTowerToActiveBackends(nextTower);
+        return nextTower;
       })
     );
     return updatedAssetsCount;
@@ -422,8 +793,8 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const pause = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
     const activeRfPool = rfLogsOverride && rfLogsOverride.length > 0 ? rfLogsOverride : rawLogs;
+    const { nextOps, nextBands } = ensureOperatorsAndBandsFromLogs(activeRfPool);
 
-    // Resolve or Create Target Tower Site
     let targetTower = towers.find((t) => t.id === targetTowerId);
     let isNewTower = false;
 
@@ -447,10 +818,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const h = newTowerMeta?.heightMeters || inferredH;
       const newId = `tower-scan-${Date.now()}`;
 
-      targetTower = {
+      const stubTower = {
         id: newId,
-        code: newTowerMeta?.code.trim().toUpperCase() || `SCAN-${String(towers.length + 1).padStart(3, '0')}`,
-        name: newTowerMeta?.name.trim() || `Scanned Site (${avgLat.toFixed(4)}, ${avgLon.toFixed(4)})`,
+        code:
+          newTowerMeta?.code.trim().toUpperCase() ||
+          `SCAN-${String(towers.length + 1).padStart(3, '0')}`,
+        name:
+          newTowerMeta?.name.trim() || `Scanned Site (${avgLat.toFixed(4)}, ${avgLon.toFixed(4)})`,
         region: newTowerMeta?.region.trim() || 'Field Scan Upload',
         address: `GPS ${avgLat.toFixed(5)}, ${avgLon.toFixed(5)} · Uploaded Drone Scan`,
         lat: Number(avgLat.toFixed(6)),
@@ -462,13 +836,18 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         lastAuditAt: 'Processing...',
         opnameProgress: 0,
         rfVerifiedProgress: 0,
-        summary: '3D Digital Twin generated from uploaded drone video, .SRT flight telemetry, and airborne RF scanner CSV.',
-        thumbnailUrl: ASSET_IMAGES.droneOrbit,
-        splatPreviewUrl: ASSET_IMAGES.tower3dgs,
-        samMaskUrl: ASSET_IMAGES.samMask,
-        rfHeatmapUrl: ASSET_IMAGES.rfHeatmap,
-        assets: [],
-        flightFrames: [],
+        summary:
+          '3D Digital Twin generated from uploaded drone video, .SRT flight telemetry, and airborne RF scanner CSV.',
+        assets: [] as TowerAsset[],
+        flightFrames: [] as TowerSite['flightFrames'],
+      };
+
+      targetTower = {
+        ...stubTower,
+        thumbnailUrl: renderDataDrivenOrbitSvg(stubTower, nextOps),
+        splatPreviewUrl: renderDataDrivenSplatSvg(stubTower, nextOps),
+        samMaskUrl: renderDataDrivenSamSvg(stubTower, nextOps),
+        rfHeatmapUrl: renderDataDrivenRfHeatmapSvg(stubTower),
       };
     }
 
@@ -504,6 +883,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       fd.append('tower_id', targetTower.id);
       fd.append('tower_name', targetTower.name);
+      fd.append('tower_code', targetTower.code);
+      fd.append('tower_region', targetTower.region);
+      fd.append('tower_address', targetTower.address);
       fd.append('tower_lat', String(targetTower.lat));
       fd.append('tower_lon', String(targetTower.lon));
       fd.append('height_meters', String(targetTower.heightMeters));
@@ -511,8 +893,8 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       fd.append('structure_type', targetTower.structureType);
       fd.append('time_drift_sec', String(timeDriftSec));
       fd.append('datum_m', String(datumM));
-      fd.append('operators_json', JSON.stringify(operators));
-      fd.append('bands_json', JSON.stringify(bands));
+      fd.append('operators_json', JSON.stringify(nextOps));
+      fd.append('bands_json', JSON.stringify(nextBands));
 
       onStageProgress?.(3, 'Running PyTorch 3DGS + OpenCV Optical Flow on Colab GPU...');
       const resp = await fetch(`${colabUrl}/api/fusion/process`, {
@@ -524,11 +906,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${msg}`);
       }
       const data = await resp.json();
-      onStageProgress?.(6, 'Persisting Colab 3DGS cloud & verified SAM assets...');
+      onStageProgress?.(6, 'Persisting Colab 3DGS cloud & verified SAM assets to backend DB...');
 
       const colabSplat: SplatPointCloud = {
         positions: new Float32Array(data.splat.positions),
         colors: new Float32Array(data.splat.colors),
+        ...(Array.isArray(data.splat.scales)
+          ? { scales: new Float32Array(data.splat.scales) }
+          : {}),
         pointCount: Number(data.splat.pointCount),
         source: data.splat.source || 'video-3dgs',
         sourceName: data.splat.sourceName || videoFile?.name || 'Colab GPU 3DGS',
@@ -540,27 +925,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (f.framePreviewUrl) framePreviews[f.index] = f.framePreviewUrl;
       });
 
-      const bundle: TowerMediaBundle = {
-        towerId: targetTower.id,
-        splat: colabSplat,
-        framePreviews: Object.keys(framePreviews).length > 0 ? framePreviews : undefined,
-        splatPreviewUrl: data.splatPreviewUrl,
-        samMaskUrl: data.samMaskUrl,
-        rfHeatmapUrl: data.rfHeatmapUrl,
-        thumbnailUrl: data.thumbnailUrl || targetTower.thumbnailUrl,
-      };
-      setTowerMedia((prev) => ({
-        ...prev,
-        [targetTower!.id]: { ...prev[targetTower!.id], ...bundle },
-      }));
-      await saveTowerMedia(bundle);
-
       const colabAssets: TowerAsset[] = data.assets || [];
       const colabVerified = colabAssets.filter((a) => a.auditStatus === 'Verified').length;
-      const verifiedPct = colabAssets.length > 0 ? Math.round((colabVerified / colabAssets.length) * 100) : 0;
+      const verifiedPct =
+        colabAssets.length > 0 ? Math.round((colabVerified / colabAssets.length) * 100) : 0;
 
-      const updatedTower: TowerSite = {
+      const updatedBase: TowerSite = {
         ...targetTower,
+        id: data.towerId || targetTower.id,
         groundElevationMsl: datumM,
         opnameProgress: Math.min(100, colabSplat.pointCount >= 1200 ? 99 : 90),
         rfVerifiedProgress: verifiedPct,
@@ -573,6 +945,43 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         flightFrames: data.flightFrames || [],
         summary: `${targetTower.structureType} digital twin reconstructed via Colab GPU with ${colabSplat.pointCount.toLocaleString()} 3DGS splats and ${colabAssets.length} SAM 3.1 assemblies.`,
       };
+
+      const resolvedThumb = data.thumbnailUrl || renderDataDrivenOrbitSvg(updatedBase, nextOps);
+      const updatedTower: TowerSite = {
+        ...updatedBase,
+        thumbnailUrl: resolvedThumb,
+        splatPreviewUrl: data.splatPreviewUrl,
+        samMaskUrl: data.samMaskUrl,
+        rfHeatmapUrl: data.rfHeatmapUrl,
+      };
+
+      const bundle: TowerMediaBundle = {
+        towerId: updatedTower.id,
+        splat: colabSplat,
+        framePreviews: Object.keys(framePreviews).length > 0 ? framePreviews : undefined,
+        splatPreviewUrl: data.splatPreviewUrl,
+        samMaskUrl: data.samMaskUrl,
+        rfHeatmapUrl: data.rfHeatmapUrl,
+        thumbnailUrl: resolvedThumb,
+      };
+
+      splatMetaIndex.current[updatedTower.id] = {
+        hasSplatBinary: true,
+        splatSource: colabSplat.source,
+        splatSourceName: colabSplat.sourceName,
+        splatGeneratedAt: colabSplat.generatedAt,
+        heightMeters: updatedTower.heightMeters,
+      };
+
+      setTowerMedia((prev) => ({
+        ...prev,
+        [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
+      }));
+
+      await Promise.all([
+        apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
+        persistMediaToBackend(bundle),
+      ]);
 
       if (isNewTower) {
         setTowers((prev) => [updatedTower, ...prev]);
@@ -605,7 +1014,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
-    // Stage 0: Drone Video Keyframe & Sobel Edge Feature Extraction
+    // Standard full-stack pipeline (extract video keyframes + 3DGS + SAM clustering + backend SQLite persistence)
     let videoFrames: ExtractedVideoFrame[] = [];
     if (videoFile) {
       onStageProgress?.(0, `Decoding ${videoFile.name} keyframes...`);
@@ -614,18 +1023,15 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
     } else {
       onStageProgress?.(0, `Using ${srtPoints.length || targetTower.flightFrames.length} telemetry poses`);
-      await pause(220);
+      await pause(180);
     }
 
-    // Stage 1: RF Scanner CSV Ingestion
     onStageProgress?.(1, `Validating ${activeRfPool.length} RF scanner records...`);
-    await pause(220);
+    await pause(180);
 
-    // Stage 2: Time Drift (Δt) & MSL -> AGL Sync
     onStageProgress?.(2, `Aligning Δt ${timeDriftSec.toFixed(1)}s & datum ${datumM}m MSL...`);
-    await pause(220);
+    await pause(180);
 
-    // Stage 3: 3D Gaussian Splatting Point-Cloud Reconstruction
     onStageProgress?.(3, 'Reconstructing volumetric 3DGS splat cloud...');
     const splat =
       customSplat ||
@@ -639,13 +1045,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         datumM,
         sourceName: videoFile?.name || srtFileName || `${targetTower.code} 3DGS`,
       });
-    await pause(240);
+    await pause(180);
 
-    // Stage 4: AI SAM 3.1 3D Object Segmentation
     onStageProgress?.(4, 'Running SAM 3.1 elevation & azimuth clustering...');
-    await pause(240);
+    await pause(180);
 
-    // Stage 5: Boresight Raycast & Peak-RSRP Matcher
     onStageProgress?.(5, 'Matching boresight rays to MCC-MNC & ARFCN bands...');
     const fusion = runSam31AutoSegmentationAndFusion({
       tower: targetTower,
@@ -655,40 +1059,23 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       splat,
       timeDriftSec,
       datumM,
-      operators,
-      bands,
+      operators: nextOps,
+      bands: nextBands,
     });
-    await pause(220);
+    await pause(160);
 
-    // Stage 6: Commit to IndexedDB Media Store + Verified Digital Twin State
-    onStageProgress?.(6, 'Persisting 3DGS cloud & verified SAM assets...');
+    onStageProgress?.(6, 'Persisting 3DGS cloud & verified SAM assets to backend SQLite...');
     const framePreviews: Record<number, string> = {};
     fusion.flightFrames.forEach((f) => {
       if (f.framePreviewUrl) framePreviews[f.index] = f.framePreviewUrl;
     });
-
-    const bundle: TowerMediaBundle = {
-      towerId: targetTower.id,
-      splat,
-      framePreviews: Object.keys(framePreviews).length > 0 ? framePreviews : undefined,
-      splatPreviewUrl: fusion.splatPreviewUrl,
-      samMaskUrl: fusion.samMaskUrl,
-      rfHeatmapUrl: fusion.rfHeatmapUrl,
-      thumbnailUrl: fusion.thumbnailUrl,
-    };
-
-    setTowerMedia((prev) => ({
-      ...prev,
-      [targetTower!.id]: { ...prev[targetTower!.id], ...bundle },
-    }));
-    await saveTowerMedia(bundle);
 
     const verifiedPct =
       fusion.assets.length > 0
         ? Math.round((fusion.report.verifiedAssetCount / fusion.assets.length) * 100)
         : 0;
 
-    const updatedTower: TowerSite = {
+    const updatedBase: TowerSite = {
       ...targetTower,
       groundElevationMsl: datumM,
       opnameProgress: Math.min(100, splat.pointCount >= 1200 ? 98 : 88),
@@ -703,13 +1090,49 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       summary: `${targetTower.structureType} digital twin reconstructed with ${splat.pointCount.toLocaleString()} 3DGS splats and ${fusion.assets.length} SAM 3.1 segmented assemblies (${fusion.report.verifiedAssetCount} RF verified).`,
     };
 
+    const resolvedThumb = fusion.thumbnailUrl || renderDataDrivenOrbitSvg(updatedBase, nextOps);
+    const updatedTower: TowerSite = {
+      ...updatedBase,
+      thumbnailUrl: resolvedThumb,
+      splatPreviewUrl: fusion.splatPreviewUrl,
+      samMaskUrl: fusion.samMaskUrl,
+      rfHeatmapUrl: fusion.rfHeatmapUrl,
+    };
+
+    const bundle: TowerMediaBundle = {
+      towerId: updatedTower.id,
+      splat,
+      framePreviews: Object.keys(framePreviews).length > 0 ? framePreviews : undefined,
+      splatPreviewUrl: fusion.splatPreviewUrl,
+      samMaskUrl: fusion.samMaskUrl,
+      rfHeatmapUrl: fusion.rfHeatmapUrl,
+      thumbnailUrl: resolvedThumb,
+    };
+
+    splatMetaIndex.current[updatedTower.id] = {
+      hasSplatBinary: true,
+      splatSource: splat.source,
+      splatSourceName: splat.sourceName,
+      splatGeneratedAt: splat.generatedAt,
+      heightMeters: updatedTower.heightMeters,
+    };
+
+    setTowerMedia((prev) => ({
+      ...prev,
+      [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
+    }));
+
+    await Promise.all([
+      apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
+      persistMediaToBackend(bundle),
+    ]);
+
     if (isNewTower) {
       setTowers((prev) => [updatedTower, ...prev]);
-      setSelectedTowerId(updatedTower.id);
     } else {
       setTowers((prev) => prev.map((t) => (t.id === updatedTower.id ? updatedTower : t)));
-      setSelectedTowerId(updatedTower.id);
     }
+    setSelectedTowerId(updatedTower.id);
 
     setPipelineConfig((prev) => ({
       ...prev,
@@ -724,12 +1147,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return fusion.report;
   };
 
-  const clearToEmptyWorkspace = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    clearAllTowerMedia();
+  const clearToEmptyWorkspace = async () => {
+    await apiJson('/api/workspace/clear', { method: 'POST' });
+    splatMetaIndex.current = {};
     setTowerMedia({});
     setTowers([]);
-    setRawLogs([]);
+    setOperators([]);
+    setBands([]);
+    setRawLogsState([]);
     setSelectedTowerId('');
     setPipelineConfig((prev) => ({
       ...prev,
@@ -739,25 +1164,6 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       lastFusionRunAt: null,
       lastMatchedCount: 0,
       lastSplatCount: 0,
-    }));
-  };
-
-  const resetDemoData = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    clearAllTowerMedia();
-    setTowerMedia({});
-    setTowers(INITIAL_TOWERS);
-    setOperators(INITIAL_OPERATORS);
-    setBands(INITIAL_BANDS);
-    setRawLogs(INITIAL_RAW_LOGS);
-    setSelectedTowerId(INITIAL_TOWERS[0].id);
-    setPipelineConfig((prev) => ({
-      ...prev,
-      timeDriftOffsetSec: -1.5,
-      groundElevationDatumM: 6,
-      targetTowerId: INITIAL_TOWERS[0].id,
-      lastFusionRunAt: null,
-      lastMatchedCount: 0,
     }));
   };
 
@@ -786,6 +1192,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   return (
     <AeroTowerContext.Provider
       value={{
+        isHydrated,
         route,
         navigate,
         pipelineTab,
@@ -814,8 +1221,8 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         autoTagRawLogs,
         applyTaggedLogsToTowers,
         executeFullFusionPipeline,
+        syncFromColabBackend,
         clearToEmptyWorkspace,
-        resetDemoData,
         exportWorkspaceBackup,
         profile,
         setProfile,

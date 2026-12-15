@@ -9,7 +9,6 @@ import {
   Network,
   RadioTower,
   RefreshCw,
-  RotateCcw,
   Search,
   Settings,
   Trash2,
@@ -71,8 +70,8 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     setPipelineConfig,
     profile,
     setProfile,
+    syncFromColabBackend,
     clearToEmptyWorkspace,
-    resetDemoData,
     exportWorkspaceBackup,
   } = useAeroTower();
 
@@ -151,9 +150,10 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
         return;
       }
       const data = await res.json();
+      const syncedCount = await syncFromColabBackend(base).catch(() => 0);
       setHealthResult({
         status: 'ok',
-        detail: `Online · Device: ${data.device || 'CPU'} · OpenCV ${data.opencv || ''}`,
+        detail: `Online · Device: ${data.device || 'CPU'} · OpenCV ${data.opencv || ''} · Synced ${syncedCount} DB towers`,
       });
     } catch (err) {
       setHealthResult({
@@ -415,7 +415,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                   </div>
                 </div>
 
-                {/* Real Data Actions */}
+                {/* Backend Database Actions */}
                 <div className="space-y-1.5 pt-0.5 text-xs">
                   <button
                     type="button"
@@ -425,28 +425,29 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                     <Download className="w-3.5 h-3.5" />
                     Export Workspace Backup (.JSON)
                   </button>
+                  {pipelineConfig.colabBackendUrl?.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handlePingColabHealth();
+                      }}
+                      className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Sync Towers from Colab DB
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      clearToEmptyWorkspace();
+                      void clearToEmptyWorkspace();
                       setSettingsOpen(false);
                       navigate('sync-pipeline', { pipelineTab: 'pipeline' });
                     }}
                     className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-medium transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    Clear Seed Data (Start Empty)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetDemoData();
-                      setSettingsOpen(false);
-                    }}
-                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Restore Sample Baseline
+                    Clear Database Records
                   </button>
                 </div>
               </div>
@@ -533,7 +534,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                     <span className="font-mono font-medium text-slate-900">{towers.length}</span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>IndexedDB 3DGS Clouds</span>
+                    <span>Backend .splat Media</span>
                     <span className="font-mono font-medium text-slate-900">
                       {Object.keys(towerMedia).length}
                     </span>

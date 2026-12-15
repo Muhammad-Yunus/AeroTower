@@ -14,9 +14,12 @@ interface TowerThreeViewportProps {
   samEnabled: boolean;
   splatVisible: boolean;
   orbitVisible: boolean;
+  rfBeamsVisible: boolean;
+  videoFrustumVisible: boolean;
   frameIndex: number;
+  currentFramePreview?: string;
   onSelectFrame: (index: number) => void;
-  uploadedSplatPoints: { positions: Float32Array; colors: Float32Array } | null;
+  uploadedSplatPoints: { positions: Float32Array; colors: Float32Array; scales?: Float32Array } | null;
   splatPreviewUrl?: string;
   cameraPresetTrigger: { mode: 'overview' | 'top' | 'focus' | 'drone'; seq: number };
 }
@@ -92,7 +95,10 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
   samEnabled,
   splatVisible,
   orbitVisible,
+  rfBeamsVisible,
+  videoFrustumVisible,
   frameIndex,
+  currentFramePreview,
   onSelectFrame,
   uploadedSplatPoints,
   splatPreviewUrl,
@@ -113,7 +119,10 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     samEnabled,
     splatVisible,
     orbitVisible,
+    rfBeamsVisible,
+    videoFrustumVisible,
     frameIndex,
+    currentFramePreview,
     uploadedSplatPoints,
   });
   stateRef.current = {
@@ -123,7 +132,10 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     samEnabled,
     splatVisible,
     orbitVisible,
+    rfBeamsVisible,
+    videoFrustumVisible,
     frameIndex,
+    currentFramePreview,
     uploadedSplatPoints,
   };
 
@@ -135,6 +147,8 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     towerGroup: THREE.Group;
     splatGroup: THREE.Group;
     orbitGroup: THREE.Group;
+    rfBeamsGroup: THREE.Group;
+    frustumGroup: THREE.Group;
     droneGroup: THREE.Group;
     rotors: THREE.Object3D[];
     laserOriginLocal: THREE.Vector3;
@@ -146,6 +160,9 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         worldPos: THREE.Vector3;
         bbox: THREE.LineSegments;
         hitMesh: THREE.Mesh;
+        beamMat?: THREE.MeshBasicMaterial;
+        beamEdgeMat?: THREE.LineBasicMaterial;
+        baseBeamOpacity: number;
         accentColor: number;
       }
     >;
@@ -295,7 +312,97 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     const towerGroup = new THREE.Group();
     const splatGroup = new THREE.Group();
     const orbitGroup = new THREE.Group();
-    scene.add(towerGroup, splatGroup, orbitGroup);
+    const rfBeamsGroup = new THREE.Group();
+    const frustumGroup = new THREE.Group();
+    scene.add(towerGroup, splatGroup, orbitGroup, rfBeamsGroup, frustumGroup);
+
+    // 4b. 3D Drone Camera Frustum + Projected Video Frame Plane (oriented along +Z in local frustum space)
+    const videoCanvas = document.createElement('canvas');
+    videoCanvas.width = 320;
+    videoCanvas.height = 180;
+    const videoCtx = videoCanvas.getContext('2d')!;
+    const videoTex = new THREE.CanvasTexture(videoCanvas);
+    videoTex.colorSpace = THREE.SRGBColorSpace;
+    let lastLoadedPreviewUrl = '';
+
+    const drawHudPlaceholderFrame = (frame?: DroneFlightFrame) => {
+      videoCtx.fillStyle = '#091526';
+      videoCtx.fillRect(0, 0, 320, 180);
+      videoCtx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+      videoCtx.lineWidth = 1;
+      for (let gx = 40; gx < 320; gx += 40) {
+        videoCtx.beginPath();
+        videoCtx.moveTo(gx, 0);
+        videoCtx.lineTo(gx, 180);
+        videoCtx.stroke();
+      }
+      for (let gy = 30; gy < 180; gy += 30) {
+        videoCtx.beginPath();
+        videoCtx.moveTo(0, gy);
+        videoCtx.lineTo(320, gy);
+        videoCtx.stroke();
+      }
+      videoCtx.strokeStyle = '#84cc16';
+      videoCtx.lineWidth = 2;
+      videoCtx.strokeRect(18, 18, 284, 144);
+      videoCtx.fillStyle = '#d9f99d';
+      videoCtx.font = 'bold 13px monospace';
+      videoCtx.fillText('DRONE CAM POSE · NO VIDEO BITMAP', 26, 44);
+      videoCtx.fillStyle = '#e2e8f0';
+      videoCtx.font = '12px monospace';
+      if (frame) {
+        videoCtx.fillText(`${frame.operatorName} · ${frame.rat} ${frame.band}`, 26, 76);
+        videoCtx.fillText(`PCI ${frame.pci} · RSRP ${frame.rsrp.toFixed(1)} dBm`, 26, 98);
+        videoCtx.fillText(
+          `ALT ${frame.altitudeAgl.toFixed(1)}m · ORBIT ${frame.orbitAngleDeg.toFixed(0)}°`,
+          26,
+          120
+        );
+        videoCtx.fillStyle = '#38bdf8';
+        videoCtx.fillText(
+          `GIMBAL YAW ${frame.gimbalYawDeg !== undefined ? `${frame.gimbalYawDeg.toFixed(1)}°` : 'TRACK'}`,
+          26,
+          144
+        );
+      }
+      videoTex.needsUpdate = true;
+    };
+
+    const frustumDepth = 2.2;
+    const frustumHalfW = 1.12;
+    const frustumHalfH = 0.63;
+    const frustumPts = new Float32Array([
+      0, 0, 0, -frustumHalfW, frustumHalfH, frustumDepth,
+      0, 0, 0, frustumHalfW, frustumHalfH, frustumDepth,
+      0, 0, 0, frustumHalfW, -frustumHalfH, frustumDepth,
+      0, 0, 0, -frustumHalfW, -frustumHalfH, frustumDepth,
+      -frustumHalfW, frustumHalfH, frustumDepth, frustumHalfW, frustumHalfH, frustumDepth,
+      frustumHalfW, frustumHalfH, frustumDepth, frustumHalfW, -frustumHalfH, frustumDepth,
+      frustumHalfW, -frustumHalfH, frustumDepth, -frustumHalfW, -frustumHalfH, frustumDepth,
+      -frustumHalfW, -frustumHalfH, frustumDepth, -frustumHalfW, frustumHalfH, frustumDepth,
+    ]);
+    const frustumLinesGeom = new THREE.BufferGeometry();
+    frustumLinesGeom.setAttribute('position', new THREE.BufferAttribute(frustumPts, 3));
+    const frustumLines = new THREE.LineSegments(
+      frustumLinesGeom,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78 })
+    );
+    frustumGroup.add(frustumLines);
+
+    const videoPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(frustumHalfW * 2, frustumHalfH * 2),
+      new THREE.MeshBasicMaterial({
+        map: videoTex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+      })
+    );
+    videoPlane.position.z = frustumDepth;
+    // Flip horizontal orientation so projected video faces outward from drone lens naturally
+    videoPlane.scale.x = -1;
+    frustumGroup.add(videoPlane);
 
     // 5. Composite Industrial Inspection Drone + Slung Handheld RF Scanner Payload
     const droneModel = createDronePayloadModel(renderer.capabilities.getMaxAnisotropy());
@@ -336,6 +443,9 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         worldPos: THREE.Vector3;
         bbox: THREE.LineSegments;
         hitMesh: THREE.Mesh;
+        beamMat?: THREE.MeshBasicMaterial;
+        beamEdgeMat?: THREE.LineBasicMaterial;
+        baseBeamOpacity: number;
         accentColor: number;
       }
     >();
@@ -366,6 +476,11 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       while (orbitGroup.children.length > 0) {
         const child = orbitGroup.children[0];
         orbitGroup.remove(child);
+        disposeObject3D(child);
+      }
+      while (rfBeamsGroup.children.length > 0) {
+        const child = rfBeamsGroup.children[0];
+        rfBeamsGroup.remove(child);
         disposeObject3D(child);
       }
       assetEntries.clear();
@@ -648,17 +763,68 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
 
         towerGroup.add(assetGroup);
 
+        // 3D RF Radiation Beam Cone / Sectoral Lobe oriented by azimuth, total tilt & peakRsrp
+        let beamMat: THREE.MeshBasicMaterial | undefined;
+        let beamEdgeMat: THREE.LineBasicMaterial | undefined;
+        let baseBeamOpacity = 0.14;
+
+        if (asset.type !== 'RRU') {
+          const rsrpNorm = THREE.MathUtils.clamp((asset.peakRsrp + 95) / 48, 0.25, 1.0);
+          const beamLen = asset.type === 'MW Dish' ? 4.4 : 2.6 + rsrpNorm * 2.2;
+          const beamRadius = asset.type === 'MW Dish' ? 0.32 : 1.05 + rsrpNorm * 0.55;
+          baseBeamOpacity = asset.type === 'MW Dish' ? 0.18 : 0.12 + rsrpNorm * 0.08;
+
+          const beamHolder = new THREE.Group();
+          beamHolder.position.set(wx, y, wz);
+          beamHolder.rotation.y = THREE.MathUtils.degToRad(asset.azimuth);
+          const totalTiltDeg = asset.mechanicalTilt + asset.electricalTilt;
+          beamHolder.rotation.x = THREE.MathUtils.degToRad(totalTiltDeg);
+
+          // Tip of cone sits inside antenna radome (z = 0.08), cone expands outward along +Z
+          const coneGeom = new THREE.ConeGeometry(beamRadius, beamLen, 20, 1, true);
+          coneGeom.rotateX(-Math.PI / 2);
+          coneGeom.translate(0, 0, beamLen / 2 + 0.08);
+          beamMat = new THREE.MeshBasicMaterial({
+            color: accentColor,
+            transparent: true,
+            opacity: baseBeamOpacity,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          const coneMesh = new THREE.Mesh(coneGeom, beamMat);
+          beamHolder.add(coneMesh);
+
+          const ringGeom = new THREE.RingGeometry(beamRadius * 0.96, beamRadius, 24);
+          ringGeom.translate(0, 0, beamLen + 0.08);
+          beamEdgeMat = new THREE.LineBasicMaterial({
+            color: accentColor,
+            transparent: true,
+            opacity: Math.min(0.8, baseBeamOpacity * 3.0),
+          });
+          const edgeLoop = new THREE.LineLoop(
+            new THREE.EdgesGeometry(ringGeom),
+            beamEdgeMat
+          );
+          ringGeom.dispose();
+          beamHolder.add(edgeLoop);
+
+          rfBeamsGroup.add(beamHolder);
+        }
+
         assetEntries.set(asset.id, {
           worldPos: new THREE.Vector3(wx, y, wz),
           bbox,
           hitMesh,
+          beamMat,
+          beamEdgeMat,
+          baseBeamOpacity,
           accentColor,
         });
       });
 
-      // 3D Orbital Drone Trajectory Path (Color-coded by RSRP)
+      // 3D Orbital Drone Trajectory Path + Dense Volumetric RSRP Heatmap Trail
       const frames = curTower.flightFrames;
-      if (frames.length > 1) {
+      if (frames.length > 0) {
         const curvePts: THREE.Vector3[] = [];
         const colorsArr: number[] = [];
         const c = new THREE.Color();
@@ -674,7 +840,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           // Interactive Waypoint Sphere every 3 frames
           if (idx % 3 === 0) {
             const wp = new THREE.Mesh(
-              new THREE.SphereGeometry(0.085, 10, 10),
+              new THREE.SphereGeometry(0.09, 10, 10),
               new THREE.MeshBasicMaterial({ color: c.clone() })
             );
             wp.position.copy(pt);
@@ -684,15 +850,29 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           }
         });
 
-        const pathGeom = new THREE.BufferGeometry().setFromPoints(curvePts);
-        pathGeom.setAttribute('color', new THREE.Float32BufferAttribute(colorsArr, 3));
-        const pathMat = new THREE.LineBasicMaterial({
+        if (curvePts.length > 1) {
+          const pathGeom = new THREE.BufferGeometry().setFromPoints(curvePts);
+          pathGeom.setAttribute('color', new THREE.Float32BufferAttribute(colorsArr, 3));
+          const pathMat = new THREE.LineBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.92,
+          });
+          orbitGroup.add(new THREE.Line(pathGeom, pathMat));
+        }
+
+        // Glowing RSRP sample halo cloud at every measured RF frame point
+        const rfCloudGeom = new THREE.BufferGeometry().setFromPoints(curvePts);
+        rfCloudGeom.setAttribute('color', new THREE.Float32BufferAttribute(colorsArr, 3));
+        const rfCloudMat = new THREE.PointsMaterial({
+          size: 0.42,
+          map: splatTexture,
           vertexColors: true,
           transparent: true,
-          opacity: 0.9,
+          opacity: 0.72,
+          depthWrite: false,
         });
-        const pathLine = new THREE.Line(pathGeom, pathMat);
-        orbitGroup.add(pathLine);
+        orbitGroup.add(new THREE.Points(rfCloudGeom, rfCloudMat));
       }
     };
 
@@ -733,8 +913,22 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       geom.setAttribute('position', new THREE.BufferAttribute(splatData.positions, 3));
       geom.setAttribute('color', new THREE.BufferAttribute(splatData.colors, 3));
 
-      const baseSplatSize = customSplat ? 120.0 : 148.0;
-      const baseAlpha = customSplat ? 0.86 : 0.72;
+      const count = splatData.positions.length / 3;
+      const pointScales = new Float32Array(count);
+      if (splatData.scales && splatData.scales.length >= count * 3) {
+        for (let i = 0; i < count; i++) {
+          const meanS =
+            (splatData.scales[i * 3] + splatData.scales[i * 3 + 1] + splatData.scales[i * 3 + 2]) /
+            3;
+          pointScales[i] = THREE.MathUtils.clamp(meanS / 0.085, 0.55, 1.9);
+        }
+      } else {
+        pointScales.fill(1.0);
+      }
+      geom.setAttribute('aScale', new THREE.BufferAttribute(pointScales, 1));
+
+      const baseSplatSize = customSplat ? 124.0 : 148.0;
+      const baseAlpha = customSplat ? 0.88 : 0.72;
       const mat = new THREE.ShaderMaterial({
         uniforms: {
           uScale: { value: baseSplatSize * renderer.getPixelRatio() },
@@ -742,12 +936,13 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         },
         vertexShader: `
           attribute vec3 color;
+          attribute float aScale;
           varying vec3 vColor;
           uniform float uScale;
           void main() {
             vColor = color;
             vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-            gl_PointSize = clamp(uScale / max(1.0, -mvPos.z), 2.5, 22.0);
+            gl_PointSize = clamp((uScale * aScale) / max(1.0, -mvPos.z), 2.0, 26.0);
             gl_Position = projectionMatrix * mvPos;
           }
         `,
@@ -769,7 +964,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       splatGroup.add(points);
     };
 
-    // Update SAM visibility, Drone position, Boresight Laser, and Highlighted Asset
+    // Update SAM visibility, RF Beams, Video Frustum, Drone Pose, Boresight Laser & Asset Highlight
     const updateDynamicFrame = () => {
       const {
         tower: curTower,
@@ -777,11 +972,15 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         samEnabled: isSam,
         splatVisible: isSplat,
         orbitVisible: isOrbit,
+        rfBeamsVisible: isRfBeams,
+        videoFrustumVisible: isFrustum,
         frameIndex: fIdx,
+        currentFramePreview: previewUrl,
       } = stateRef.current;
 
       splatGroup.visible = isSplat;
       orbitGroup.visible = isOrbit;
+      rfBeamsGroup.visible = isRfBeams;
 
       assetEntries.forEach((entry, id) => {
         entry.bbox.visible = isSam || id === selId;
@@ -793,6 +992,13 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           mat.color.setHex(entry.accentColor);
           mat.opacity = 0.55;
         }
+        if (entry.beamMat) {
+          entry.beamMat.opacity =
+            id === selId ? Math.min(0.42, entry.baseBeamOpacity * 2.1) : entry.baseBeamOpacity;
+        }
+        if (entry.beamEdgeMat) {
+          entry.beamEdgeMat.opacity = id === selId ? 0.92 : Math.min(0.6, entry.baseBeamOpacity * 2.5);
+        }
       });
 
       const frames = curTower.flightFrames;
@@ -802,6 +1008,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         droneGroup.lookAt(0, 0.52, 0);
         laserMesh.visible = false;
         targetReticle.visible = false;
+        frustumGroup.visible = false;
         return;
       }
 
@@ -820,19 +1027,96 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       _vec3A.set(Math.sin(rad) * r, frame.altitudeAgl * SCALE, Math.cos(rad) * r);
       droneGroup.position.copy(_vec3A);
 
-      // Find target asset world position
+      // Update projected video bitmap / telemetry HUD on the 3D frustum plane
+      const activeUrl = previewUrl || frame.framePreviewUrl || '';
+      if (activeUrl && activeUrl !== lastLoadedPreviewUrl) {
+        lastLoadedPreviewUrl = activeUrl;
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          videoCtx.drawImage(img, 0, 0, videoCanvas.width, videoCanvas.height);
+          // Burn subtle live RF telemetry strip on bottom of 3D video plane
+          videoCtx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+          videoCtx.fillRect(0, 152, 320, 28);
+          videoCtx.fillStyle = '#d9f99d';
+          videoCtx.font = 'bold 11px monospace';
+          videoCtx.fillText(
+            `${frame.operatorName} ${frame.rat} ${frame.band} | PCI ${frame.pci} | RSRP ${frame.rsrp.toFixed(1)} dBm`,
+            8,
+            170
+          );
+          videoTex.needsUpdate = true;
+          requestRender();
+        };
+        img.onerror = () => {
+          drawHudPlaceholderFrame(frame);
+          requestRender();
+        };
+        img.src = activeUrl;
+      } else if (!activeUrl) {
+        lastLoadedPreviewUrl = '';
+        drawHudPlaceholderFrame(frame);
+      }
+
       const targetEntry = assetEntries.get(frame.targetAssetId) || assetEntries.get(selId);
-      if (targetEntry) {
+      const hasSrtGimbal =
+        frame.gimbalYawDeg !== undefined && Number.isFinite(frame.gimbalYawDeg);
+
+      if (hasSrtGimbal) {
+        const yawRad = THREE.MathUtils.degToRad(frame.gimbalYawDeg!);
+        const pitchRad = THREE.MathUtils.degToRad(frame.gimbalPitchDeg ?? -12);
+        droneGroup.lookAt(
+          droneGroup.position.x + Math.sin(yawRad) * 4,
+          droneGroup.position.y,
+          droneGroup.position.z + Math.cos(yawRad) * 4
+        );
+        droneModel.gimbalAssembly.rotation.x = THREE.MathUtils.clamp(-pitchRad, -0.65, 0.65);
+        _vec3Dir
+          .set(
+            Math.sin(yawRad) * Math.cos(pitchRad),
+            Math.sin(pitchRad),
+            Math.cos(yawRad) * Math.cos(pitchRad)
+          )
+          .normalize();
+      } else if (targetEntry) {
         _vec3B.copy(targetEntry.worldPos);
         droneGroup.lookAt(_vec3B.x, droneGroup.position.y, _vec3B.z);
-        droneGroup.updateMatrixWorld(true);
-
-        // Aim 3-axis gimbal slightly toward target elevation
         const dy = _vec3B.y - droneGroup.position.y;
-        const horizDist = Math.hypot(_vec3B.x - droneGroup.position.x, _vec3B.z - droneGroup.position.z);
-        droneModel.gimbalAssembly.rotation.x = THREE.MathUtils.clamp(-Math.atan2(dy, horizDist), -0.45, 0.45);
+        const horizDist = Math.hypot(
+          _vec3B.x - droneGroup.position.x,
+          _vec3B.z - droneGroup.position.z
+        );
+        droneModel.gimbalAssembly.rotation.x = THREE.MathUtils.clamp(
+          -Math.atan2(dy, horizDist),
+          -0.45,
+          0.45
+        );
+        _vec3Dir.copy(_vec3B).sub(droneGroup.position).normalize();
+      } else {
+        droneGroup.lookAt(0, droneGroup.position.y, 0);
+        droneModel.gimbalAssembly.rotation.x = 0.2;
+        _vec3Dir.set(-droneGroup.position.x, -0.25, -droneGroup.position.z).normalize();
+      }
 
-        // Stretch laser cylinder from drone gimbal / RF sniffer nose to scanned antenna
+      droneGroup.updateMatrixWorld(true);
+
+      // Position & orient 3D Video Camera Frustum from gimbal lens along _vec3Dir (upright +Y across 360° yaw)
+      frustumGroup.visible = isFrustum;
+      if (isFrustum) {
+        const focalScale = THREE.MathUtils.clamp(24 / (frame.focalLenMm || 24), 0.45, 1.65);
+        frustumGroup.scale.set(focalScale, focalScale, 1);
+        const camOrigin = droneModel.laserOriginLocal.clone().applyMatrix4(droneGroup.matrixWorld);
+        frustumGroup.position.copy(camOrigin);
+        frustumGroup.lookAt(
+          camOrigin.x + _vec3Dir.x,
+          camOrigin.y + _vec3Dir.y,
+          camOrigin.z + _vec3Dir.z
+        );
+      }
+
+      // Stretch laser cylinder from drone gimbal / RF sniffer nose to scanned antenna
+      if (targetEntry) {
+        _vec3B.copy(targetEntry.worldPos);
         const startPos = droneModel.laserOriginLocal.clone().applyMatrix4(droneGroup.matrixWorld);
         const dist = startPos.distanceTo(_vec3B);
         laserMesh.visible = true;
@@ -1034,6 +1318,8 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       towerGroup,
       splatGroup,
       orbitGroup,
+      rfBeamsGroup,
+      frustumGroup,
       droneGroup,
       rotors,
       laserOriginLocal: droneModel.laserOriginLocal,
@@ -1074,6 +1360,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       controls.dispose();
       splatTexture.dispose();
       contactTex.dispose();
+      videoTex.dispose();
       droneModel.rfScreenTexture.dispose();
       droneModel.carbonTexture.dispose();
       droneModel.rotorBlurTexture.dispose();
@@ -1105,13 +1392,22 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     h.requestRender();
   }, [uploadedSplatPoints]);
 
-  // Update drone frame, laser raycast, SAM boxes & visibility toggles
+  // Update drone frame, video frustum, RF beams, laser raycast, SAM boxes & visibility toggles
   useEffect(() => {
     const h = sceneHandlesRef.current;
     if (!h) return;
     h.updateDynamicFrame();
     h.requestRender();
-  }, [selectedAssetId, samEnabled, splatVisible, orbitVisible, frameIndex]);
+  }, [
+    selectedAssetId,
+    samEnabled,
+    splatVisible,
+    orbitVisible,
+    rfBeamsVisible,
+    videoFrustumVisible,
+    frameIndex,
+    currentFramePreview,
+  ]);
 
   // Smooth camera preset transitions
   useEffect(() => {

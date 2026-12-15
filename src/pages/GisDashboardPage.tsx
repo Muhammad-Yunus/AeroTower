@@ -2,16 +2,45 @@ import React, { useMemo, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
 import { VectorGisMap } from '../components/map/VectorGisMap';
 import { useAeroTower } from '../context/AeroTowerContext';
+import {
+  renderDataDrivenOrbitSvg,
+  renderDataDrivenRfHeatmapSvg,
+  renderDataDrivenSamSvg,
+  renderDataDrivenSplatSvg,
+} from '../utils/previewRenderer';
 
 export const GisDashboardPage: React.FC = () => {
-  const { towers, selectedTower, setSelectedTowerId, operators, navigate, towerMedia } =
+  const { towers, selectedTower, setSelectedTowerId, operators, navigate, towerMedia, isHydrated } =
     useAeroTower();
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null);
   const activeMedia = selectedTower ? towerMedia[selectedTower.id] : undefined;
-  const splatImg = activeMedia?.splatPreviewUrl || selectedTower?.splatPreviewUrl || '';
-  const thumbImg = activeMedia?.thumbnailUrl || selectedTower?.thumbnailUrl || '';
-  const samImg = activeMedia?.samMaskUrl || selectedTower?.samMaskUrl || '';
-  const rfImg = activeMedia?.rfHeatmapUrl || selectedTower?.rfHeatmapUrl || '';
+
+  const dataPreviews = useMemo(() => {
+    if (!selectedTower) return { splat: '', thumb: '', sam: '', rf: '' };
+    return {
+      splat: renderDataDrivenSplatSvg(selectedTower, operators),
+      thumb: renderDataDrivenOrbitSvg(selectedTower, operators),
+      sam: renderDataDrivenSamSvg(selectedTower, operators),
+      rf: renderDataDrivenRfHeatmapSvg(selectedTower),
+    };
+  }, [selectedTower, operators]);
+
+  const splatImg =
+    activeMedia?.splatPreviewUrl ||
+    (selectedTower?.splatPreviewUrl?.startsWith('data:') ? selectedTower.splatPreviewUrl : '') ||
+    dataPreviews.splat;
+  const thumbImg =
+    activeMedia?.thumbnailUrl ||
+    (selectedTower?.thumbnailUrl?.startsWith('data:') ? selectedTower.thumbnailUrl : '') ||
+    dataPreviews.thumb;
+  const samImg =
+    activeMedia?.samMaskUrl ||
+    (selectedTower?.samMaskUrl?.startsWith('data:') ? selectedTower.samMaskUrl : '') ||
+    dataPreviews.sam;
+  const rfImg =
+    activeMedia?.rfHeatmapUrl ||
+    (selectedTower?.rfHeatmapUrl?.startsWith('data:') ? selectedTower.rfHeatmapUrl : '') ||
+    dataPreviews.rf;
 
   const metrics = useMemo(() => {
     const totalTowers = towers.length;
@@ -125,7 +154,7 @@ export const GisDashboardPage: React.FC = () => {
                       hasProcessedScan ? 'bg-emerald-600' : 'bg-amber-500'
                     }`}
                   />
-                  {hasProcessedScan ? 'Real Processed 3DGS Scan' : 'Sample Seed Baseline'}
+                  {hasProcessedScan ? 'Verified 3DGS Backend Scan' : 'Registered Site · Awaiting Scan'}
                 </span>
                 {!hasProcessedScan && (
                   <button
@@ -286,7 +315,7 @@ export const GisDashboardPage: React.FC = () => {
           <div className="fluent-acrylic rounded-[24px] p-6 space-y-4">
             <div>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[10px] font-semibold bg-[#D9F99D] text-slate-900">
-                Clean Workspace · 0 Seed Towers
+                {isHydrated ? 'Backend SQLite Ready · 0 Towers' : 'Loading Backend SQLite...'}
               </span>
               <h1 className="mt-2 text-2xl font-light tracking-tight text-slate-900">
                 Ready for Field Scan Ingestion

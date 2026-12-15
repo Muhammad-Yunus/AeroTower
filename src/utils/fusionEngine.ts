@@ -529,6 +529,7 @@ export function generateReal3DGaussianSplat(params: {
 
   const posList: number[] = [];
   const colList: number[] = [];
+  const scaleList: number[] = [];
 
   // 1. Project actual RGB edge features extracted from drone video frames using .SRT pose & consecutive-frame parallax triangulation
   if (videoFrames.length > 0) {
@@ -591,8 +592,10 @@ export function generateReal3DGaussianSplat(params: {
         const wz = origin.z + rayDir.z * depthRay;
         const wy = Math.max(0.15, Math.min(totalH + 0.7, origin.y + rayDir.y * depthRay));
 
+        const s = 0.055 + (1 - feat.strength) * 0.045;
         posList.push(wx, wy, wz);
         colList.push(feat.r, feat.g, feat.b);
+        scaleList.push(s, s * 1.15, s);
       });
     });
   }
@@ -617,6 +620,7 @@ export function generateReal3DGaussianSplat(params: {
 
       const shade = 0.56 + 0.18 * Math.sin(l * 0.4 + k * 0.2);
       colList.push(shade, shade + 0.03, shade + 0.07);
+      scaleList.push(0.085, 0.095, 0.085);
     }
   }
 
@@ -632,12 +636,14 @@ export function generateReal3DGaussianSplat(params: {
       } else {
         colList.push(0.72, 0.76, 0.8);
       }
+      scaleList.push(0.11, 0.06, 0.11);
     }
   }
 
   return {
     positions: new Float32Array(posList),
     colors: new Float32Array(colList),
+    scales: new Float32Array(scaleList),
     pointCount: posList.length / 3,
     source: videoFrames.length > 0 ? 'video-3dgs' : 'photogrammetry',
     sourceName,
@@ -1042,9 +1048,10 @@ export function runSam31AutoSegmentationAndFusion(params: {
     let bestRayScore = Infinity;
     for (const a of mergedAssets) {
       const aRad = (a.mountAngleDeg * Math.PI) / 180;
-      const ax = Math.sin(aRad) * (a.radialOffset * WORLD_SCALE);
+      const mountR = a.radialOffset * WORLD_SCALE * 1.45;
+      const ax = Math.sin(aRad) * mountR;
       const ay = a.heightMeters * WORLD_SCALE;
-      const az = Math.cos(aRad) * (a.radialOffset * WORLD_SCALE);
+      const az = Math.cos(aRad) * mountR;
       const rx = ax - origin.x;
       const ry = ay - origin.y;
       const rz = az - origin.z;
@@ -1097,6 +1104,9 @@ export function runSam31AutoSegmentationAndFusion(params: {
       sinr: matchedRf?.sinr ?? 18.5,
       targetAssetId: targetAsset?.id || '',
       framePreviewUrl: vf?.previewUrl,
+      gimbalYawDeg: srt.gimbalYawDeg,
+      gimbalPitchDeg: srt.gimbalPitchDeg,
+      focalLenMm: srt.focalLenMm,
     };
   });
 
@@ -1191,10 +1201,11 @@ export function parsePointCloudFile(
   buffer: ArrayBuffer,
   filename: string,
   targetTowerHeightM = 64
-): { positions: Float32Array; colors: Float32Array } | null {
+): { positions: Float32Array; colors: Float32Array; scales?: Float32Array } | null {
   const lower = filename.toLowerCase();
   let positions: Float32Array | null = null;
   let colors: Float32Array | null = null;
+  let scales: Float32Array | null = null;
 
   if (lower.endsWith('.splat')) {
     const count = Math.min(24000, Math.floor(buffer.byteLength / 32));
@@ -1202,11 +1213,18 @@ export function parsePointCloudFile(
     const view = new DataView(buffer);
     positions = new Float32Array(count * 3);
     colors = new Float32Array(count * 3);
+    scales = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
       const off = i * 32;
       positions[i * 3] = view.getFloat32(off, true);
       positions[i * 3 + 1] = view.getFloat32(off + 4, true);
       positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+      const sx = view.getFloat32(off + 12, true);
+      const sy = view.getFloat32(off + 16, true);
+      const sz = view.getFloat32(off + 20, true);
+      scales[i * 3] = Number.isFinite(sx) && sx > 0 ? sx : 0.085;
+      scales[i * 3 + 1] = Number.isFinite(sy) && sy > 0 ? sy : 0.085;
+      scales[i * 3 + 2] = Number.isFinite(sz) && sz > 0 ? sz : 0.085;
       colors[i * 3] = view.getUint8(off + 24) / 255;
       colors[i * 3 + 1] = view.getUint8(off + 25) / 255;
       colors[i * 3 + 2] = view.getUint8(off + 26) / 255;
@@ -1277,9 +1295,14 @@ export function parsePointCloudFile(
     positions[i * 3] = (positions[i * 3] - cx) * normScale;
     positions[i * 3 + 1] = (positions[i * 3 + 1] - minY) * normScale + 0.25;
     positions[i * 3 + 2] = (positions[i * 3 + 2] - cz) * normScale;
+    if (scales) {
+      scales[i * 3] = Math.min(0.25, Math.max(0.03, scales[i * 3] * normScale));
+      scales[i * 3 + 1] = Math.min(0.25, Math.max(0.03, scales[i * 3 + 1] * normScale));
+      scales[i * 3 + 2] = Math.min(0.25, Math.max(0.03, scales[i * 3 + 2] * normScale));
+    }
   }
 
-  return { positions, colors };
+  return { positions, colors, ...(scales ? { scales } : {}) };
 }
 
 /**
@@ -1294,9 +1317,9 @@ export function encodeSplatBinary(splat: SplatPointCloud): Uint8Array {
     view.setFloat32(off, splat.positions[i * 3], true);
     view.setFloat32(off + 4, splat.positions[i * 3 + 1], true);
     view.setFloat32(off + 8, splat.positions[i * 3 + 2], true);
-    view.setFloat32(off + 12, 0.09, true);
-    view.setFloat32(off + 16, 0.09, true);
-    view.setFloat32(off + 20, 0.09, true);
+    view.setFloat32(off + 12, splat.scales ? splat.scales[i * 3] : 0.09, true);
+    view.setFloat32(off + 16, splat.scales ? splat.scales[i * 3 + 1] : 0.09, true);
+    view.setFloat32(off + 20, splat.scales ? splat.scales[i * 3 + 2] : 0.09, true);
     view.setUint8(off + 24, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255))));
     view.setUint8(off + 25, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255))));
     view.setUint8(off + 26, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255))));

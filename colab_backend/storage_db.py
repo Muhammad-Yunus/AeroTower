@@ -55,6 +55,22 @@ def init_db() -> Dict[str, Any]:
             )
             """
         )
+        # Backward-compatible schema migrations for rich GIS tower persistence
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(towers)").fetchall()
+        }
+        migrations = [
+            ("code", "TEXT DEFAULT ''"),
+            ("region", "TEXT DEFAULT 'Field Scan'"),
+            ("address", "TEXT DEFAULT ''"),
+            ("ground_elevation_msl", "REAL DEFAULT 6.0"),
+            ("summary", "TEXT DEFAULT ''"),
+            ("assets_json", "TEXT DEFAULT '[]'"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE towers ADD COLUMN {col_name} {col_def}")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS fusion_jobs (
@@ -250,10 +266,17 @@ def persist_fusion_job(
 
     conn = sqlite3.connect(str(DB_PATH))
     try:
+        summary_text = tower_meta.get("summary") or (
+            f"{tower_meta['structureType']} digital twin reconstructed with "
+            f"{int(report.get('splatPointCount', 0)):,} 3DGS splats and {len(assets)} SAM assemblies."
+        )
         conn.execute(
             """
-            INSERT INTO towers (tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO towers (
+                tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at,
+                code, region, address, ground_elevation_msl, summary, assets_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tower_id) DO UPDATE SET
                 tower_name=excluded.tower_name,
                 lat=excluded.lat,
@@ -261,7 +284,13 @@ def persist_fusion_job(
                 height_meters=excluded.height_meters,
                 ring_count=excluded.ring_count,
                 structure_type=excluded.structure_type,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                code=CASE WHEN excluded.code != '' THEN excluded.code ELSE towers.code END,
+                region=CASE WHEN excluded.region != '' THEN excluded.region ELSE towers.region END,
+                address=CASE WHEN excluded.address != '' THEN excluded.address ELSE towers.address END,
+                ground_elevation_msl=excluded.ground_elevation_msl,
+                summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE towers.summary END,
+                assets_json=excluded.assets_json
             """,
             (
                 tower_meta["towerId"],
@@ -272,6 +301,12 @@ def persist_fusion_job(
                 int(tower_meta["ringCount"]),
                 tower_meta["structureType"],
                 now_iso,
+                str(tower_meta.get("code") or ""),
+                str(tower_meta.get("region") or "Field Scan"),
+                str(tower_meta.get("address") or ""),
+                float(tower_meta.get("groundElevationMsl") or 6.0),
+                summary_text,
+                json.dumps(assets),
             ),
         )
         conn.execute(
@@ -400,3 +435,153 @@ def load_cloud_bytes(job_id: str, kind: str) -> Optional[bytes]:
     if key:
         return RUSTFS.get_bytes(key)
     return None
+
+
+def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
+    """Upserts a tower site & its asset inventory into SQLite towers table."""
+    init_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    tower_id = str(tower.get("id") or tower.get("towerId") or "").strip()
+    if not tower_id:
+        raise ValueError("tower id is required")
+
+    assets = tower.get("assets") or []
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        conn.execute(
+            """
+            INSERT INTO towers (
+                tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at,
+                code, region, address, ground_elevation_msl, summary, assets_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tower_id) DO UPDATE SET
+                tower_name=excluded.tower_name,
+                lat=excluded.lat,
+                lon=excluded.lon,
+                height_meters=excluded.height_meters,
+                ring_count=excluded.ring_count,
+                structure_type=excluded.structure_type,
+                updated_at=excluded.updated_at,
+                code=excluded.code,
+                region=excluded.region,
+                address=excluded.address,
+                ground_elevation_msl=excluded.ground_elevation_msl,
+                summary=excluded.summary,
+                assets_json=excluded.assets_json
+            """,
+            (
+                tower_id,
+                str(tower.get("name") or tower.get("towerName") or tower_id),
+                float(tower.get("lat", -6.18)),
+                float(tower.get("lon", 106.84)),
+                float(tower.get("heightMeters", 60.0)),
+                int(tower.get("ringCount", 15)),
+                str(tower.get("structureType") or "SST 4-Leg"),
+                now_iso,
+                str(tower.get("code") or tower_id.upper()[:10]),
+                str(tower.get("region") or "Field Scan"),
+                str(tower.get("address") or ""),
+                float(tower.get("groundElevationMsl", 6.0)),
+                str(tower.get("summary") or ""),
+                json.dumps(assets),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"towerId": tower_id, "updatedAt": now_iso}
+
+
+def delete_tower_record(tower_id: str) -> bool:
+    init_db()
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        cur = conn.execute("DELETE FROM towers WHERE tower_id = ?", (tower_id,))
+        conn.execute("DELETE FROM fusion_jobs WHERE tower_id = ?", (tower_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
+    """Returns all towers stored in SQLite hydrated with their latest 3DGS/RF fusion job."""
+    init_db()
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        tower_rows = conn.execute(
+            """
+            SELECT * FROM towers ORDER BY updated_at DESC
+            """
+        ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for tr in tower_rows:
+            tid = tr["tower_id"]
+            job_row = conn.execute(
+                """
+                SELECT * FROM fusion_jobs
+                WHERE tower_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (tid,),
+            ).fetchone()
+
+            tower_assets = json.loads(tr["assets_json"] or "[]")
+            flight_frames: List[Dict[str, Any]] = []
+            previews: Dict[str, Any] = {}
+            splat_point_count = 0
+            job_id: Optional[str] = None
+            sam_mode: Optional[str] = None
+            gsplat_mode: Optional[str] = None
+            last_audit_at = tr["updated_at"]
+
+            if job_row:
+                job_id = job_row["job_id"]
+                sam_mode = job_row["sam_mode"]
+                gsplat_mode = job_row["gsplat_mode"]
+                splat_point_count = int(job_row["splat_point_count"] or 0)
+                if not tower_assets:
+                    tower_assets = json.loads(job_row["assets_json"] or "[]")
+                flight_frames = json.loads(job_row["flight_frames_json"] or "[]")
+                previews = json.loads(job_row["previews_json"] or "{}")
+                last_audit_at = f"Colab DB Synced · {job_row['created_at'][:16].replace('T', ' ')} UTC"
+
+            verified_count = sum(1 for a in tower_assets if a.get("auditStatus") == "Verified")
+            rf_verified_pct = round((verified_count / len(tower_assets)) * 100) if tower_assets else 0
+            opname_pct = 99 if splat_point_count >= 1200 else (88 if splat_point_count > 0 else 0)
+
+            out.append(
+                {
+                    "id": tid,
+                    "code": tr["code"] or tid.upper()[:12],
+                    "name": tr["tower_name"],
+                    "region": tr["region"] or "Field Scan",
+                    "address": tr["address"] or f"GPS {tr['lat']:.5f}, {tr['lon']:.5f}",
+                    "lat": float(tr["lat"]),
+                    "lon": float(tr["lon"]),
+                    "structureType": tr["structure_type"],
+                    "heightMeters": float(tr["height_meters"]),
+                    "ringCount": int(tr["ring_count"]),
+                    "groundElevationMsl": float(tr["ground_elevation_msl"] or 6.0),
+                    "lastAuditAt": last_audit_at,
+                    "opnameProgress": opname_pct,
+                    "rfVerifiedProgress": rf_verified_pct,
+                    "summary": tr["summary"] or f"{tr['structure_type']} digital twin synced from SQLite database.",
+                    "splatPointCount": splat_point_count,
+                    "assets": tower_assets,
+                    "flightFrames": flight_frames,
+                    "previews": previews,
+                    "jobId": job_id,
+                    "samMode": sam_mode,
+                    "gsplatMode": gsplat_mode,
+                    "downloadSplatPath": f"/api/jobs/{job_id}/cloud.splat" if job_id else None,
+                    "downloadPlyPath": f"/api/jobs/{job_id}/cloud.ply" if job_id else None,
+                }
+            )
+        return out
+    finally:
+        conn.close()

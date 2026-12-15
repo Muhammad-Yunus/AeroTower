@@ -14,6 +14,8 @@ import {
   RotateCcw,
   Scan,
   Upload,
+  Video,
+  Wifi,
 } from 'lucide-react';
 import { TowerThreeViewport } from '../components/twin/TowerThreeViewport';
 import { useAeroTower } from '../context/AeroTowerContext';
@@ -44,6 +46,8 @@ export const TowerTwinPage: React.FC = () => {
   const [samEnabled, setSamEnabled] = useState(true);
   const [splatVisible, setSplatVisible] = useState(true);
   const [orbitVisible, setOrbitVisible] = useState(true);
+  const [rfBeamsVisible, setRfBeamsVisible] = useState(true);
+  const [videoFrustumVisible, setVideoFrustumVisible] = useState(true);
   const [frameIndex, setFrameIndex] = useState(14);
   const [isPlaying, setIsPlaying] = useState(false);
   const [tableCollapsed, setTableCollapsed] = useState(false);
@@ -142,6 +146,7 @@ export const TowerTwinPage: React.FC = () => {
       await saveTowerSplat(selectedTower.id, {
         positions: parsed.positions,
         colors: parsed.colors,
+        ...(parsed.scales ? { scales: parsed.scales } : {}),
         pointCount: parsed.positions.length / 3,
         source: 'uploaded-file',
         sourceName: file.name,
@@ -174,7 +179,10 @@ export const TowerTwinPage: React.FC = () => {
             samEnabled={samEnabled}
             splatVisible={splatVisible}
             orbitVisible={orbitVisible}
+            rfBeamsVisible={rfBeamsVisible}
+            videoFrustumVisible={videoFrustumVisible}
             frameIndex={frameIndex}
+            currentFramePreview={currentFramePreview}
             onSelectFrame={(idx) => {
               setFrameIndex(idx);
               const targetId = selectedTower.flightFrames[idx]?.targetAssetId;
@@ -185,6 +193,7 @@ export const TowerTwinPage: React.FC = () => {
                 ? {
                     positions: activeMedia.splat.positions,
                     colors: activeMedia.splat.colors,
+                    scales: activeMedia.splat.scales,
                   }
                 : null
             }
@@ -251,6 +260,34 @@ export const TowerTwinPage: React.FC = () => {
               >
                 <Orbit className="w-3.5 h-3.5" />
                 RF Orbit
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRfBeamsVisible((v) => !v)}
+                title="Toggle 3D RF Sectoral Coverage Cones"
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  rfBeamsVisible
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                RF Beams
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setVideoFrustumVisible((v) => !v)}
+                title="Toggle 3D Drone Camera Frustum & Video Overlay Plane"
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  videoFrustumVisible
+                    ? 'bg-sky-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Video className="w-3.5 h-3.5" />
+                Video FOV
               </button>
 
               <input

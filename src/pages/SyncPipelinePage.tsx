@@ -19,7 +19,6 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { INITIAL_TOWERS } from '../data/seedData';
 import { useAeroTower } from '../context/AeroTowerContext';
 import {
   FusionExecutionReport,
@@ -114,7 +113,7 @@ const INITIAL_NODES: PipelineNode[] = [
   {
     id: 'node-db',
     title: 'Verified Digital Twin Database',
-    subtitle: 'IndexedDB 3DGS + Asset Registry',
+    subtitle: 'SQLite DB + Media Registry',
     x: 200,
     y: 598,
     icon: 'db',
@@ -270,7 +269,7 @@ export const SyncPipelinePage: React.FC = () => {
       );
     } else {
       setTagNotice(
-        `No valid GPS/altitude subtitle blocks found in ${file.name}. Use DJI .SRT format or download Sample .SRT.`
+        `No valid GPS/altitude subtitle blocks found in ${file.name}. Please verify DJI .SRT telemetry format.`
       );
     }
     e.target.value = '';
@@ -300,26 +299,34 @@ export const SyncPipelinePage: React.FC = () => {
     e.target.value = '';
   };
 
-  const handleDownloadSampleCsv = () => {
-    const refTower = towers.find((t) => t.id === targetTowerId) || towers[0] || INITIAL_TOWERS[0];
-    const csv = generateSampleRfCsvForTower(refTower, operators);
+  const recordedTelemetryTower = useMemo(
+    () =>
+      towers.find((t) => t.id === targetTowerId && t.flightFrames.length > 0) ||
+      towers.find((t) => t.flightFrames.length > 0) ||
+      null,
+    [towers, targetTowerId]
+  );
+
+  const handleExportRecordedCsv = () => {
+    if (!recordedTelemetryTower) return;
+    const csv = generateSampleRfCsvForTower(recordedTelemetryTower, operators);
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${refTower.code.toLowerCase()}_rf_scanner.csv`;
+    a.download = `${recordedTelemetryTower.code.toLowerCase()}_rf_scanner.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadSampleSrt = () => {
-    const refTower = towers.find((t) => t.id === targetTowerId) || towers[0] || INITIAL_TOWERS[0];
-    const srt = generateSampleSrtForTower(refTower);
+  const handleExportRecordedSrt = () => {
+    if (!recordedTelemetryTower) return;
+    const srt = generateSampleSrtForTower(recordedTelemetryTower);
     const blob = new Blob([srt], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${refTower.code.toLowerCase()}_drone_telemetry.srt`;
+    a.download = `${recordedTelemetryTower.code.toLowerCase()}_drone_telemetry.srt`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -548,23 +555,27 @@ export const SyncPipelinePage: React.FC = () => {
                 {rfFileName ? `CSV: ${rfFileName.slice(0, 14)}` : 'Upload RF Log (.CSV/.JSON)'}
               </button>
 
-              <button
-                type="button"
-                onClick={handleDownloadSampleSrt}
-                className="px-2.5 py-2 rounded-xl border border-black/[0.08] hover:bg-slate-50 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Sample .SRT
-              </button>
+              {recordedTelemetryTower && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleExportRecordedSrt}
+                    className="px-2.5 py-2 rounded-xl border border-black/[0.08] hover:bg-slate-50 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export .SRT
+                  </button>
 
-              <button
-                type="button"
-                onClick={handleDownloadSampleCsv}
-                className="px-2.5 py-2 rounded-xl border border-black/[0.08] hover:bg-slate-50 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Sample RF .CSV
-              </button>
+                  <button
+                    type="button"
+                    onClick={handleExportRecordedCsv}
+                    className="px-2.5 py-2 rounded-xl border border-black/[0.08] hover:bg-slate-50 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export RF .CSV
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"
@@ -995,24 +1006,26 @@ export const SyncPipelinePage: React.FC = () => {
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between pt-1 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={handleDownloadSampleSrt}
-                    className="text-slate-500 hover:text-[#0078D4] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    Sample .SRT
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadSampleCsv}
-                    className="text-slate-500 hover:text-[#0078D4] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    Sample RF .CSV
-                  </button>
-                </div>
+                {recordedTelemetryTower && (
+                  <div className="flex items-center justify-between pt-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={handleExportRecordedSrt}
+                      className="text-slate-500 hover:text-[#0078D4] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      Export .SRT
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportRecordedCsv}
+                      className="text-slate-500 hover:text-[#0078D4] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      Export RF .CSV
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* 2. Target Tower Selector (or Create New from Scan GPS) */}

@@ -113,7 +113,9 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
     map.panTo({ lat: selectedTower.lat, lng: selectedTower.lon });
   }, [map, selectedTower?.id, selectedTower?.lat, selectedTower?.lon]);
 
-  // Draw RF Sector Cones, Coverage Ring & Real Merged Drone .SRT + RF Trajectory on Map
+  const infoWindowRef = useRef<google.maps.InfoWindow | null>(null);
+
+  // Draw RF Sector Cones, Physics-Based Coverage Ring & Real Drone .SRT + RF Trajectory on Map
   useEffect(() => {
     if (!map || !selectedTower || typeof google === 'undefined' || !google.maps) return;
 
@@ -129,36 +131,92 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
       flightPathRef.current.setMap(null);
       flightPathRef.current = null;
     }
+    if (infoWindowRef.current) {
+      infoWindowRef.current.close();
+    } else {
+      infoWindowRef.current = new google.maps.InfoWindow();
+    }
 
     const sectorAssets = selectedTower.assets.filter((a) => a.type !== 'RRU');
+    const polygons: google.maps.Polygon[] = [];
+    let maxFootprintM = Math.max(250, selectedTower.heightMeters * 12);
 
-    sectorPolygonsRef.current = sectorAssets.map((asset) => {
+    sectorAssets.forEach((asset) => {
       const op = operators.find((o) => o.id === asset.operatorId);
       const color = op?.color || '#0078D4';
       const isDish = asset.type === 'MW Dish';
-      const rsrpNorm = Math.min(1, Math.max(0.25, (asset.peakRsrp + 95) / 48));
-      const beamWidth = isDish ? 12 : 56;
-      const radiusM = isDish ? 1350 : Math.round(620 + rsrpNorm * 580);
 
-      return new google.maps.Polygon({
-        paths: buildSectorPath(selectedTower.lat, selectedTower.lon, asset.azimuth, beamWidth, radiusM),
-        strokeColor: color,
-        strokeOpacity: asset.auditStatus === 'Verified' ? 0.72 : 0.45,
-        strokeWeight: isDish ? 1.8 : 1.3,
-        fillColor: color,
-        fillOpacity: isDish ? 0.14 : 0.12 + rsrpNorm * 0.14,
-        clickable: false,
-        map,
-      });
+      // Derive horizontal HPBW from antenna type & carrier frequency
+      const freqMHz = parseInt(asset.frequencyLabel.replace(/[^0-9]/g, ''), 10) || 1800;
+      const beamWidth = isDish
+        ? 10
+        : freqMHz <= 1000
+        ? 68
+        : freqMHz <= 1900
+        ? 60
+        : freqMHz <= 2150
+        ? 56
+        : 48;
+
+      // Ground boresight impact from antenna height (m) & total downtilt (mech + elec)
+      const totalTiltDeg = Math.max(1.5, (asset.mechanicalTilt || 0) + (asset.electricalTilt || 0));
+      const tiltRad = (totalTiltDeg * Math.PI) / 180;
+      const boresightGroundM = (asset.heightMeters || selectedTower.heightMeters) / Math.tan(tiltRad);
+      const rsrpAtten = Math.min(1.25, Math.max(0.45, (asset.peakRsrp + 100) / 42));
+
+      const outerRadiusM = isDish
+        ? Math.round(Math.max(550, Math.min(2200, (asset.heightMeters || 40) * 22 * rsrpAtten)))
+        : Math.round(Math.max(220, Math.min(1800, boresightGroundM * 1.15 * rsrpAtten)));
+
+      maxFootprintM = Math.max(maxFootprintM, outerRadiusM);
+
+      // Outer -10 dB sector footprint
+      polygons.push(
+        new google.maps.Polygon({
+          paths: buildSectorPath(selectedTower.lat, selectedTower.lon, asset.azimuth, beamWidth, outerRadiusM),
+          strokeColor: color,
+          strokeOpacity: asset.auditStatus === 'Verified' ? 0.72 : 0.42,
+          strokeWeight: isDish ? 1.8 : 1.2,
+          fillColor: color,
+          fillOpacity: isDish ? 0.14 : 0.1 + rsrpAtten * 0.08,
+          clickable: false,
+          map,
+        })
+      );
+
+      // Inner -3 dB boresight main lobe
+      if (!isDish) {
+        const innerRadiusM = Math.round(outerRadiusM * 0.56);
+        polygons.push(
+          new google.maps.Polygon({
+            paths: buildSectorPath(
+              selectedTower.lat,
+              selectedTower.lon,
+              asset.azimuth,
+              beamWidth * 0.62,
+              innerRadiusM
+            ),
+            strokeColor: color,
+            strokeOpacity: asset.auditStatus === 'Verified' ? 0.5 : 0.25,
+            strokeWeight: 0.9,
+            fillColor: color,
+            fillOpacity: 0.16,
+            clickable: false,
+            map,
+          })
+        );
+      }
     });
 
-    // Plot real Drone GPS (.SRT) + RF RSRP merged flight path when available
+    sectorPolygonsRef.current = polygons;
+
+    // Plot Drone GPS (.SRT) + RF RSRP merged flight path when telemetry frames exist
     if (selectedTower.flightFrames.length > 1) {
       const pathCoords = selectedTower.flightFrames.map((f) => ({ lat: f.lat, lng: f.lon }));
       flightPathRef.current = new google.maps.Polyline({
         path: pathCoords,
         strokeColor: '#0F172A',
-        strokeOpacity: 0.78,
+        strokeOpacity: 0.82,
         strokeWeight: 2,
         clickable: false,
         map,
@@ -170,26 +228,37 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
         const f = selectedTower.flightFrames[i];
         const rsrpColor =
           f.rsrp >= -60 ? '#10B981' : f.rsrp >= -75 ? '#0078D4' : '#F59E0B';
-        dots.push(
-          new google.maps.Circle({
-            center: { lat: f.lat, lng: f.lon },
-            radius: 7,
-            strokeColor: '#FFFFFF',
-            strokeOpacity: 0.95,
-            strokeWeight: 1.2,
-            fillColor: rsrpColor,
-            fillOpacity: 0.95,
-            clickable: false,
-            map,
-          })
-        );
+        const dot = new google.maps.Circle({
+          center: { lat: f.lat, lng: f.lon },
+          radius: 6,
+          strokeColor: '#FFFFFF',
+          strokeOpacity: 0.95,
+          strokeWeight: 1.2,
+          fillColor: rsrpColor,
+          fillOpacity: 0.95,
+          clickable: true,
+          map,
+        });
+        dot.addListener('click', () => {
+          if (!infoWindowRef.current) return;
+          infoWindowRef.current.setPosition({ lat: f.lat, lng: f.lon });
+          infoWindowRef.current.setContent(
+            `<div style="font-family:system-ui,sans-serif;font-size:11px;line-height:1.45;color:#0f172a;padding:2px 4px">` +
+              `<strong>${f.operatorName} · ${f.rat} ${f.band}</strong><br/>` +
+              `RSRP: <b>${f.rsrp.toFixed(1)} dBm</b> · PCI ${f.pci}<br/>` +
+              `Alt: ${f.altitudeAgl.toFixed(1)}m AGL · ${f.scanTime}` +
+            `</div>`
+          );
+          infoWindowRef.current.open(map);
+        });
+        dots.push(dot);
       }
       rsrpDotsRef.current = dots;
     }
 
     footprintCircleRef.current = new google.maps.Circle({
       center: { lat: selectedTower.lat, lng: selectedTower.lon },
-      radius: 1250,
+      radius: maxFootprintM,
       strokeColor: '#0078D4',
       strokeOpacity: 0.28,
       strokeWeight: 1,
@@ -211,6 +280,9 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
       if (flightPathRef.current) {
         flightPathRef.current.setMap(null);
         flightPathRef.current = null;
+      }
+      if (infoWindowRef.current) {
+        infoWindowRef.current.close();
       }
     };
   }, [map, selectedTower, operators]);

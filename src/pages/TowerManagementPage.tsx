@@ -1,8 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, Plus, Search, Trash2, X } from 'lucide-react';
-import { ASSET_IMAGES } from '../data/seedData';
 import { useAeroTower } from '../context/AeroTowerContext';
 import { StructureType, TowerSite } from '../types/aerotower';
+import {
+  renderDataDrivenOrbitSvg,
+  renderDataDrivenRfHeatmapSvg,
+  renderDataDrivenSamSvg,
+  renderDataDrivenSplatSvg,
+} from '../utils/previewRenderer';
 
 const FILTERS: ('All' | StructureType)[] = ['All', 'SST 4-Leg', 'SST 3-Leg', 'Monopole'];
 
@@ -45,14 +50,7 @@ export const TowerManagementPage: React.FC = () => {
     if (!newName.trim() || !newCode.trim()) return;
     const id = `tower-${Date.now()}`;
     const ringCount = Math.max(8, Math.round(newHeight / 4));
-    const thumb =
-      newType === 'Monopole'
-        ? ASSET_IMAGES.monopole
-        : newType === 'SST 3-Leg'
-        ? ASSET_IMAGES.sstThreeLeg
-        : ASSET_IMAGES.droneOrbit;
-
-    const newTower: TowerSite = {
+    const baseTower = {
       id,
       code: newCode.trim().toUpperCase(),
       name: newName.trim(),
@@ -68,12 +66,16 @@ export const TowerManagementPage: React.FC = () => {
       opnameProgress: 0,
       rfVerifiedProgress: 0,
       summary: `Registered ${newType} (${newHeight}m, ${ringCount} rings) awaiting airborne 3DGS reconstruction & SAM 3.1 RF auto-segmentation.`,
-      thumbnailUrl: thumb,
-      splatPreviewUrl: ASSET_IMAGES.tower3dgs,
-      samMaskUrl: ASSET_IMAGES.samMask,
-      rfHeatmapUrl: ASSET_IMAGES.rfHeatmap,
       assets: [],
       flightFrames: [],
+    };
+
+    const newTower: TowerSite = {
+      ...baseTower,
+      thumbnailUrl: renderDataDrivenOrbitSvg(baseTower, operators),
+      splatPreviewUrl: renderDataDrivenSplatSvg(baseTower, operators),
+      samMaskUrl: renderDataDrivenSamSvg(baseTower, operators),
+      rfHeatmapUrl: renderDataDrivenRfHeatmapSvg(baseTower),
     };
 
     addTower(newTower);
@@ -210,7 +212,12 @@ export const TowerManagementPage: React.FC = () => {
                 {/* Drone / 3D Thumbnail */}
                 <div className="relative h-40 w-full bg-slate-100 overflow-hidden">
                   <img
-                    src={towerMedia[tower.id]?.thumbnailUrl || tower.thumbnailUrl}
+                    src={
+                      towerMedia[tower.id]?.thumbnailUrl ||
+                      (tower.thumbnailUrl?.startsWith('data:')
+                        ? tower.thumbnailUrl
+                        : renderDataDrivenOrbitSvg(tower, operators))
+                    }
                     alt={tower.name}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -222,7 +229,7 @@ export const TowerManagementPage: React.FC = () => {
                         : 'bg-white/90 text-slate-600'
                     }`}
                   >
-                    {isProcessed ? 'Real Scan' : 'Sample Seed'}
+                    {isProcessed ? '3DGS Scanned' : 'Registered'}
                   </span>
                   <div className="absolute top-2.5 right-2.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                     <button

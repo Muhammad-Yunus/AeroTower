@@ -10,3 +10,5 @@ public/assets/aistudio/
 .playwright-cli/
 __pycache__/
 *.pyc
+data/
+aerotower_data/

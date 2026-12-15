@@ -78,6 +78,9 @@ export interface DroneFlightFrame {
   sinr: number;
   targetAssetId: string;
   framePreviewUrl?: string;
+  gimbalYawDeg?: number;
+  gimbalPitchDeg?: number;
+  focalLenMm?: number;
 }
 
 export interface SrtTelemetryPoint {
@@ -98,6 +101,7 @@ export interface SrtTelemetryPoint {
 export interface SplatPointCloud {
   positions: Float32Array;
   colors: Float32Array;
+  scales?: Float32Array;
   pointCount: number;
   source: 'video-3dgs' | 'uploaded-file' | 'photogrammetry';
   sourceName: string;
