@@ -13,6 +13,10 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-CUDA_3DGS-0f172a?style=for-the-badge&logo=pytorch&logoColor=EE4C2C)](https://pytorch.org/)
 [![OpenCV](https://img.shields.io/badge/OpenCV-Optical_Flow-0f172a?style=for-the-badge&logo=opencv&logoColor=5C3EE8)](https://opencv.org/)
 
+<br/>
+
+<a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
+
 </div>
 
 ---
@@ -226,7 +230,9 @@ npm run build
 
 ### Option B: Deploy GPU Backend on Google Colab
 
-1. Open [Google Colab](https://colab.research.google.com/), switch runtime to **Runtime → Change runtime type → T4 GPU**, and upload `colab_backend/AeroTower_Colab_Backend.ipynb`.
+<a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
+
+1. Click **Launch in Google Colab** above (or point directly to your GitHub fork via `https://colab.research.google.com/github/<OWNER>/<REPO>/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb`), switch runtime to **Runtime → Change runtime type → T4 GPU**, and open/upload `colab_backend/AeroTower_Colab_Backend.ipynb`.
 2. Upload the contents of `colab_backend/` (`main.py`, `fusion_pipeline.py`, `colab_launch.py`, `requirements.txt`) into `/content/colab_backend/`.
 3. Run the notebook cells (or execute in Colab terminal):
 
