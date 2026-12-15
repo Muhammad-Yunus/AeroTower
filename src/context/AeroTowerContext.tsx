@@ -486,7 +486,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 Math.floor(p.endTimeSec)
               ).padStart(2, '0')},000\n${p.scanTimeIso} [latitude: ${p.lat}] [longitude: ${p.lon}] [rel_alt: ${
                 p.relAltM ?? Math.max(8, p.altitudeMsl - datumM)
-              } abs_alt: ${p.altitudeMsl}]`
+              } abs_alt: ${p.altitudeMsl}]${
+                p.gimbalYawDeg !== undefined ? ` [gb_yaw: ${p.gimbalYawDeg}]` : ''
+              }${
+                p.gimbalPitchDeg !== undefined ? ` [gb_pitch: ${p.gimbalPitchDeg}]` : ''
+              }${p.focalLenMm !== undefined ? ` [focal_len: ${p.focalLenMm}]` : ''}`
           )
           .join('\n\n');
         fd.append('srt', new Blob([srtText], { type: 'text/plain' }), srtFileName || 'flight.srt');
@@ -587,7 +591,18 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         lastSplatCount: colabSplat.pointCount,
       }));
 
-      return data.report as FusionExecutionReport;
+      return {
+        ...(data.report as FusionExecutionReport),
+        jobId: data.jobId,
+        samMode: data.samMode || data.report?.samMode,
+        gsplatMode: data.gsplatMode || data.report?.gsplatMode,
+        rustfsBucket: data.rustfs?.bucket ?? null,
+        rustfsSplatKey: data.rustfs?.splatKey ?? null,
+        rustfsSplatUrl: data.rustfs?.splatPresignedUrl ?? null,
+        rustfsPlyUrl: data.rustfs?.plyPresignedUrl ?? null,
+        downloadSplatPath: data.downloadSplatPath ? `${colabUrl}${data.downloadSplatPath}` : undefined,
+        downloadPlyPath: data.downloadPlyPath ? `${colabUrl}${data.downloadPlyPath}` : undefined,
+      };
     }
 
     // Stage 0: Drone Video Keyframe & Sobel Edge Feature Extraction

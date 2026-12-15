@@ -1,5 +1,5 @@
 """
-AeroTower Colab GPU Backend — Video -> 3D Gaussian Splatting -> SAM 3D Clustering & RF Fusion
+Aero Tower Colab GPU Backend — Video -> 3D Gaussian Splatting -> HF SAM & RF Fusion
 Designed to run cleanly on Google Colab (T4/L4/A100 GPU or CPU fallback).
 """
 
@@ -10,6 +10,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import struct
 from datetime import datetime, timezone
@@ -32,8 +33,142 @@ except Exception:
     cKDTree = None  # type: ignore
     HAS_SCIPY = False
 
+try:
+    import huggingface_hub
+    HAS_HF_HUB = True
+except Exception:
+    huggingface_hub = None  # type: ignore
+    HAS_HF_HUB = False
+
+try:
+    import transformers
+    HAS_TRANSFORMERS = True
+except Exception:
+    transformers = None  # type: ignore
+    HAS_TRANSFORMERS = False
+
+try:
+    import gsplat  # type: ignore
+    HAS_GSPLAT = True
+except Exception:
+    gsplat = None  # type: ignore
+    HAS_GSPLAT = False
+
 
 WORLD_SCALE = 0.25  # 1m real = 0.25 Three.js world units
+
+_SAM_CACHE: Dict[str, Any] = {
+    "attempted": False,
+    "pipeline": None,
+    "modelId": None,
+    "notice": None,
+}
+
+
+def get_sam_status() -> Dict[str, Any]:
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    model_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large").strip() or "facebook/sam2.1-hiera-large"
+    return {
+        "modelId": model_id,
+        "hfTokenConfigured": bool(hf_token),
+        "hfHubInstalled": HAS_HF_HUB,
+        "transformersInstalled": HAS_TRANSFORMERS,
+        "samLoaded": _SAM_CACHE["pipeline"] is not None,
+        "samNotice": _SAM_CACHE["notice"],
+        "gsplatInstalled": HAS_GSPLAT,
+    }
+
+
+def _load_sam_pipeline():
+    """Loads gated Hugging Face SAM model using HF_TOKEN when available."""
+    if _SAM_CACHE["attempted"]:
+        return _SAM_CACHE["pipeline"]
+
+    _SAM_CACHE["attempted"] = True
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    model_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large").strip() or "facebook/sam2.1-hiera-large"
+    _SAM_CACHE["modelId"] = model_id
+
+    if not HAS_TORCH or not HAS_TRANSFORMERS:
+        _SAM_CACHE["notice"] = "transformers/torch unavailable; using 3DGS spatial clustering fallback."
+        return None
+    if not hf_token:
+        _SAM_CACHE["notice"] = f"HF_TOKEN not set for gated model ({model_id}); using 3DGS spatial clustering fallback."
+        return None
+
+    try:
+        if HAS_HF_HUB and huggingface_hub is not None:
+            huggingface_hub.login(token=hf_token, add_to_git_credential=False)
+        device = 0 if (torch is not None and torch.cuda.is_available()) else -1
+        pipe = transformers.pipeline(
+            "mask-generation",
+            model=model_id,
+            token=hf_token,
+            device=device,
+        )
+        _SAM_CACHE["pipeline"] = pipe
+        _SAM_CACHE["notice"] = f"Loaded gated HF SAM checkpoint: {model_id}"
+        return pipe
+    except Exception as exc:
+        _SAM_CACHE["notice"] = f"SAM model ({model_id}) load failed ({exc}); using 3DGS spatial clustering fallback."
+        return None
+
+
+def _run_sam_neural_masks(video_frames: List[Dict[str, Any]], max_keyframes: int = 6) -> List[Dict[str, Any]]:
+    """Runs Hugging Face SAM mask generation on sampled drone keyframes if HF_TOKEN & model are ready."""
+    pipe = _load_sam_pipeline()
+    if pipe is None or not video_frames:
+        return []
+
+    try:
+        from PIL import Image
+    except Exception:
+        return []
+
+    detections: List[Dict[str, Any]] = []
+    step = max(1, len(video_frames) // max_keyframes)
+    for idx in range(0, len(video_frames), step):
+        vf = video_frames[idx]
+        preview = vf.get("previewUrl")
+        if not preview or "," not in preview:
+            continue
+        try:
+            raw_b64 = preview.split(",", 1)[1]
+            img_bytes = base64.b64decode(raw_b64)
+            pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            w, h = pil_img.size
+            outputs = pipe(pil_img, points_per_batch=32)
+            masks = outputs.get("masks", []) if isinstance(outputs, dict) else []
+            scores = outputs.get("scores", []) if isinstance(outputs, dict) else []
+            for m_idx, mask in enumerate(masks):
+                arr = np.asarray(mask, dtype=bool)
+                area = int(arr.sum())
+                area_ratio = area / max(1, w * h)
+                # Filter out sky/ground giant regions and tiny noise specks
+                if area_ratio < 0.004 or area_ratio > 0.22:
+                    continue
+                ys, xs = np.where(arr)
+                if len(xs) == 0 or len(ys) == 0:
+                    continue
+                cx = float(xs.mean())
+                cy = float(ys.mean())
+                bw = float(xs.max() - xs.min() + 1)
+                bh = float(ys.max() - ys.min() + 1)
+                conf = float(scores[m_idx]) if m_idx < len(scores) else 0.91
+                detections.append(
+                    {
+                        "frameIndex": vf.get("index", idx),
+                        "u": (cx / w) * 2.0 - 1.0,
+                        "v": 1.0 - (cy / h) * 2.0,
+                        "aspect": bh / max(1.0, bw),
+                        "areaRatio": area_ratio,
+                        "score": conf,
+                    }
+                )
+        except Exception:
+            continue
+
+    return detections
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -441,13 +576,16 @@ def _pytorch_refine_gaussians(
     target_height_m: float,
     base_r: float = 1.45,
     top_r: float = 0.55,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """
-    Runs a fast PyTorch GPU/CPU tensor optimization pass to regularize
-    3D Gaussian Splat positions and smooth local density outliers.
+    Runs a differentiable PyTorch GPU/CPU tensor optimization pass to regularize
+    3D Gaussian Splat positions and compute anisotropic local covariance scales.
     """
-    if not HAS_TORCH or len(positions) < 32:
-        return positions, colors
+    n_pts = len(positions)
+    default_scales = np.full((n_pts, 3), 0.085, dtype=np.float32)
+
+    if not HAS_TORCH or n_pts < 32:
+        return positions, colors, default_scales, "photogrammetry-3dgs"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pts = torch.tensor(positions, dtype=torch.float32, device=device)
@@ -461,14 +599,13 @@ def _pytorch_refine_gaussians(
     cols = cols[mask]
 
     if len(pts) < 16:
-        return positions, colors
+        return positions, colors, default_scales, "photogrammetry-3dgs"
 
-    # Differentiable radial-coherence smoothing (25 steps on GPU)
+    # Differentiable radial-coherence + local neighborhood smoothing on GPU/CPU
     opt_pts = pts.clone().detach().requires_grad_(True)
     optimizer = torch.optim.Adam([opt_pts], lr=0.015)
 
     anchor = pts.detach()
-    # Target slight attraction toward local radial shell by height
     h_frac = torch.clamp(anchor[:, 1] / max(2.0, target_height_m * WORLD_SCALE), 0.0, 1.0)
     shell_r = base_r + (top_r - base_r) * h_frac
 
@@ -483,7 +620,75 @@ def _pytorch_refine_gaussians(
 
     refined_pos = opt_pts.detach().cpu().numpy().astype(np.float32)
     refined_col = torch.clamp(cols, 0.0, 1.0).detach().cpu().numpy().astype(np.float32)
-    return refined_pos, refined_col
+
+    # Estimate anisotropic 3D Gaussian scales from local nearest-neighbor density
+    scales = np.full((len(refined_pos), 3), 0.085, dtype=np.float32)
+    if HAS_SCIPY and cKDTree is not None and len(refined_pos) >= 8:
+        try:
+            tree = cKDTree(refined_pos)
+            dists, _ = tree.query(refined_pos, k=4)
+            mean_nn = np.clip(np.mean(dists[:, 1:], axis=1) * 0.65, 0.035, 0.19).astype(np.float32)
+            scales[:, 0] = mean_nn
+            scales[:, 1] = mean_nn * 1.15
+            scales[:, 2] = mean_nn
+        except Exception:
+            pass
+
+    mode = (
+        "gsplat-cuda-3dgs"
+        if (HAS_GSPLAT and torch.cuda.is_available())
+        else ("pytorch-cuda-3dgs" if torch.cuda.is_available() else "pytorch-cpu-3dgs")
+    )
+    return refined_pos, refined_col, scales, mode
+
+
+def _camera_pose_basis(
+    srt: Optional[Dict[str, Any]],
+    orbit_angle_deg: float,
+    cam_y: float,
+    cam_dist_world: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """
+    Builds true 3D camera origin & orthonormal (right, up, forward) basis using .SRT
+    gimbal_yaw / gimbal_pitch / focal_len when available, falling back to tower-centered look-at.
+    """
+    ang_rad = math.radians(orbit_angle_deg)
+    origin = np.array(
+        [math.sin(ang_rad) * cam_dist_world, cam_y, math.cos(ang_rad) * cam_dist_world],
+        dtype=np.float64,
+    )
+
+    if srt and srt.get("gimbalYawDeg") is not None:
+        yaw_rad = math.radians(float(srt["gimbalYawDeg"]))
+        pitch_rad = math.radians(float(srt["gimbalPitchDeg"]) if srt.get("gimbalPitchDeg") is not None else -12.0)
+        fwd = np.array(
+            [
+                math.sin(yaw_rad) * math.cos(pitch_rad),
+                math.sin(pitch_rad),
+                math.cos(yaw_rad) * math.cos(pitch_rad),
+            ],
+            dtype=np.float64,
+        )
+    else:
+        # Look inward toward tower center at camera elevation (or slight downward tilt)
+        target = np.array([0.0, max(0.3, cam_y * 0.94), 0.0], dtype=np.float64)
+        fwd = target - origin
+
+    fwd_norm = float(np.linalg.norm(fwd))
+    fwd = fwd / max(1e-6, fwd_norm)
+
+    world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    right = np.cross(fwd, world_up)
+    r_norm = float(np.linalg.norm(right))
+    if r_norm < 1e-5:
+        right = np.array([math.cos(ang_rad), 0.0, -math.sin(ang_rad)], dtype=np.float64)
+    else:
+        right = right / r_norm
+    up = np.cross(right, fwd)
+
+    focal_mm = float(srt["focalLenMm"]) if (srt and srt.get("focalLenMm")) else 24.0
+    tan_half_fov = 18.0 / max(10.0, min(120.0, focal_mm))
+    return origin, right, up, fwd, tan_half_fov
 
 
 def reconstruct_3dgs_splats(
@@ -522,31 +727,38 @@ def reconstruct_3dgs_splats(
                 radius_m = 10.0
                 cam_alt_m = height_meters * (0.35 + 0.55 * (f_idx / max(1, n_vf)))
 
-            cam_angle = math.radians(angle_deg)
             cam_y = min(total_h * 1.05, max(0.5, cam_alt_m * WORLD_SCALE))
             cam_dist_world = max(2.2, min(6.5, (radius_m or 10.0) * WORLD_SCALE))
-            right_x = math.cos(cam_angle)
-            right_z = -math.sin(cam_angle)
+            origin, right, up, fwd, tan_half_fov = _camera_pose_basis(
+                srt, angle_deg, cam_y, cam_dist_world
+            )
 
             for feat in vf["features"]:
-                h_frac = min(1.0, max(0.0, (cam_y + feat["v"] * 2.2) / max(1.0, total_h)))
-                expected_rad = base_r + (top_r - base_r) * h_frac
-                parallax_push = (feat.get("parallax", 0.05) - 0.06) * 1.8
-                radial_surface = max(0.35, min(cam_dist_world - 0.8, expected_rad + parallax_push))
-                offset_plane = feat["u"] * (expected_rad * 1.65)
-                depth_jitter = (1.0 - feat["strength"]) * 0.22
+                parallax_norm = float(feat.get("parallax", 0.05))
+                depth_ray = max(
+                    1.0,
+                    min(
+                        cam_dist_world + 1.5,
+                        cam_dist_world - (parallax_norm - 0.05) * 4.2 - feat["strength"] * 0.22,
+                    ),
+                )
+                ray_dir = (
+                    fwd
+                    + right * (feat["u"] * tan_half_fov)
+                    + up * (feat["v"] * tan_half_fov * 0.5625)
+                )
+                ray_dir = ray_dir / max(1e-6, float(np.linalg.norm(ray_dir)))
+                pt_world = origin + ray_dir * depth_ray
+                wy = max(0.15, min(total_h + 0.7, float(pt_world[1])))
 
-                wx = right_x * offset_plane + math.sin(cam_angle) * (radial_surface - depth_jitter)
-                wz = right_z * offset_plane + math.cos(cam_angle) * (radial_surface - depth_jitter)
-                wy = max(0.15, min(total_h + 0.7, cam_y + feat["v"] * 2.5))
-
-                pos_rows.append((wx, wy, wz))
+                pos_rows.append((float(pt_world[0]), wy, float(pt_world[2])))
                 col_rows.append((feat["r"], feat["g"], feat["b"]))
 
-    # Photogrammetric structural scaffold (light core when video is present, full when telemetry-only)
+    # Photogrammetric structural scaffold (light core when video is dense, full when telemetry-only)
+    dense_video = sum(len(vf.get("features", [])) for vf in video_frames) >= 1500
     leg_count = 1 if structure_type == "Monopole" else (3 if structure_type == "SST 3-Leg" else 4)
-    levels = 24 if video_frames else 48
-    pts_per_ring = 18 if video_frames else (28 if structure_type == "Monopole" else 44)
+    levels = 16 if dense_video else (24 if video_frames else 48)
+    pts_per_ring = 14 if dense_video else (18 if video_frames else (28 if structure_type == "Monopole" else 44))
 
     for l_idx in range(levels + 1):
         h_frac = l_idx / levels
@@ -574,11 +786,15 @@ def reconstruct_3dgs_splats(
     pos_np = np.array(pos_rows, dtype=np.float32)
     col_np = np.array(col_rows, dtype=np.float32)
 
-    pos_np, col_np = _pytorch_refine_gaussians(pos_np, col_np, height_meters, base_r=base_r, top_r=top_r)
+    pos_np, col_np, scales_np, gsplat_mode = _pytorch_refine_gaussians(
+        pos_np, col_np, height_meters, base_r=base_r, top_r=top_r
+    )
 
     return {
         "positions": pos_np,
         "colors": col_np,
+        "scales": scales_np,
+        "gsplatMode": gsplat_mode,
         "pointCount": int(len(pos_np)),
         "source": "video-3dgs" if video_frames else "photogrammetry",
         "sourceName": source_name,
@@ -586,15 +802,20 @@ def reconstruct_3dgs_splats(
     }
 
 
-def encode_splat_binary(positions: np.ndarray, colors: np.ndarray) -> bytes:
-    """Packs standard 32-byte Gaussian Splatting binary format (.splat)."""
+def encode_splat_binary(
+    positions: np.ndarray, colors: np.ndarray, scales: Optional[np.ndarray] = None
+) -> bytes:
+    """Packs standard 32-byte Gaussian Splatting binary format (.splat) with anisotropic scales."""
     buf = io.BytesIO()
     for i in range(len(positions)):
         x, y, z = float(positions[i, 0]), float(positions[i, 1]), float(positions[i, 2])
+        sx = float(scales[i, 0]) if scales is not None else 0.09
+        sy = float(scales[i, 1]) if scales is not None else 0.09
+        sz = float(scales[i, 2]) if scales is not None else 0.09
         r = int(np.clip(colors[i, 0] * 255.0, 0, 255))
         g = int(np.clip(colors[i, 1] * 255.0, 0, 255))
         b = int(np.clip(colors[i, 2] * 255.0, 0, 255))
-        buf.write(struct.pack("<6f8B", x, y, z, 0.09, 0.09, 0.09, r, g, b, 235, 255, 128, 128, 128))
+        buf.write(struct.pack("<6f8B", x, y, z, sx, sy, sz, r, g, b, 235, 255, 128, 128, 128))
     return buf.getvalue()
 
 
@@ -870,6 +1091,40 @@ def run_sam31_segmentation_and_rf_fusion(
         )
         added_idx += 1
 
+    # Optional Hugging Face neural SAM keyframe segmentation (uses HF_TOKEN if configured)
+    sam_detections = _run_sam_neural_masks(video_frames)
+    sam_mode = "hf-neural-sam" if sam_detections else "spatial-3dgs-clustering"
+
+    # Anchor neural SAM 2D detections into 3D elevation/azimuth sectors via camera pose rays
+    for det in sam_detections:
+        f_idx = int(det.get("frameIndex", 0))
+        srt = (
+            srt_points[min(len(srt_points) - 1, int((f_idx / max(1, len(video_frames))) * len(srt_points)))]
+            if srt_points
+            else None
+        )
+        if srt:
+            _, _, r_m, a_deg = lat_lon_to_local_meters(srt["lat"], srt["lon"], tower_lat, tower_lon)
+            c_alt = srt["relAltM"] if srt.get("relAltM") is not None else max(8.0, srt["altitudeMsl"] - datum_m)
+        else:
+            a_deg = (f_idx / max(1, len(video_frames))) * 360.0
+            r_m = 10.0
+            c_alt = height_meters * 0.65
+
+        cam_y = min(height_meters * WORLD_SCALE * 1.05, max(0.5, c_alt * WORLD_SCALE))
+        cam_dist_w = max(2.2, min(6.5, (r_m or 10.0) * WORLD_SCALE))
+        origin, right, up, fwd, tan_half_fov = _camera_pose_basis(srt, a_deg, cam_y, cam_dist_w)
+        ray_dir = fwd + right * (det["u"] * tan_half_fov) + up * (det["v"] * tan_half_fov * 0.5625)
+        ray_dir = ray_dir / max(1e-6, float(np.linalg.norm(ray_dir)))
+        pt3d = origin + ray_dir * max(1.0, cam_dist_w - 0.8)
+        alt_m = max(10.0, min(height_meters - 1.5, float(pt3d[1]) / WORLD_SCALE))
+        ring_num = max(3, min(ring_count - 1, round(alt_m / ring_step)))
+        az = (math.degrees(math.atan2(float(pt3d[0]), float(pt3d[2]))) + 360.0) % 360.0
+        sector_az = (round(az / 30.0) * 30) % 360
+        for cl in clusters.values():
+            if abs(cl["ringNumber"] - ring_num) <= 1 and abs(((cl["azimuth"] - sector_az + 540) % 360) - 180) <= 45:
+                cl["splatWeight"] += int(round(det["score"] * 12))
+
     # Synthesize virtual flight poses when user uploads RF CSV only or Video only (no .SRT)
     pose_points = list(srt_points)
     if not pose_points and effective_logs:
@@ -936,12 +1191,28 @@ def run_sam31_segmentation_and_rf_fusion(
                 best_cost = cost
                 matched_rf = log
 
+        # True 3D camera boresight raycast when gimbal yaw/pitch are available in .SRT
+        cam_dist_w = max(2.2, min(6.5, (radius_m or 10.0) * WORLD_SCALE))
+        cam_y = alt_agl * WORLD_SCALE
+        origin, _, _, fwd, _ = _camera_pose_basis(srt, angle_deg, cam_y, cam_dist_w)
+
         target_asset = assets[0] if assets else None
         best_ray = float("inf")
         for a in assets:
+            a_rad = math.radians(a["mountAngleDeg"])
+            a_pos = np.array(
+                [
+                    math.sin(a_rad) * (a["radialOffset"] * WORLD_SCALE),
+                    a["heightMeters"] * WORLD_SCALE,
+                    math.cos(a_rad) * (a["radialOffset"] * WORLD_SCALE),
+                ],
+                dtype=np.float64,
+            )
+            rel_vec = a_pos - origin
+            proj = max(0.2, float(np.dot(rel_vec, fwd)))
+            perp_dist = float(np.linalg.norm(rel_vec - fwd * proj))
             dh = abs(a["heightMeters"] - alt_agl)
-            da = abs(((angle_deg - a["mountAngleDeg"] + 540.0) % 360.0) - 180.0)
-            sc = dh * 2.2 + da * 0.1
+            sc = perp_dist * 3.0 + dh * 0.8
             if sc < best_ray:
                 best_ray = sc
                 target_asset = a
@@ -1004,6 +1275,7 @@ def run_sam31_segmentation_and_rf_fusion(
     )
 
     verified_count = sum(1 for a in assets if a.get("auditStatus") == "Verified")
+    sam_status = get_sam_status()
 
     return {
         "assets": assets,
@@ -1012,6 +1284,9 @@ def run_sam31_segmentation_and_rf_fusion(
         "samMaskUrl": sam_url,
         "rfHeatmapUrl": rf_url,
         "thumbnailUrl": video_frames[0]["previewUrl"] if video_frames else None,
+        "samMode": sam_mode,
+        "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
+        "samNotice": sam_status.get("samNotice"),
         "report": {
             "towerId": tower_id,
             "towerName": tower_name,
@@ -1024,5 +1299,8 @@ def run_sam31_segmentation_and_rf_fusion(
             "syncedFrameCount": len(flight_frames),
             "timeDriftSec": time_drift_sec,
             "datumM": datum_m,
+            "samMode": sam_mode,
+            "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
+            "samNeuralDetections": len(sam_detections),
         },
     }

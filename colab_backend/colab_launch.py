@@ -1,5 +1,5 @@
 """
-Google Colab Launcher for AeroTower FastAPI GPU Backend.
+Google Colab Launcher for Aero Tower FastAPI GPU Backend.
 Starts uvicorn on port 8000 and opens a public HTTPS tunnel via cloudflared (no account needed)
 or pyngrok (if NGROK_AUTHTOKEN is set).
 """
@@ -57,9 +57,23 @@ def _wait_for_health(proc: subprocess.Popen[str], port: int, timeout_sec: float 
     return proc.poll() is None
 
 
+def _print_env_summary() -> None:
+    hf_set = bool(os.environ.get("HF_TOKEN", "").strip())
+    sam_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large")
+    rustfs_ep = os.environ.get("RUSTFS_ENDPOINT", "").strip()
+    db_path = os.environ.get("AEROTOWER_DB_PATH", "./aerotower_data/aerotower.db")
+    print("------------------------------------------------------------")
+    print(f" HF_TOKEN configured:  {'YES' if hf_set else 'NO (spatial 3DGS fallback active)'}")
+    print(f" SAM_MODEL_ID:         {sam_id}")
+    print(f" RustFS S3 Endpoint:   {rustfs_ep if rustfs_ep else 'NOT SET (local disk + SQLite only)'}")
+    print(f" SQLite Database Path: {db_path}")
+    print("------------------------------------------------------------", flush=True)
+
+
 def main() -> None:
     port = int(os.environ.get("PORT", "8000"))
     backend_dir = os.path.dirname(os.path.abspath(__file__))
+    _print_env_summary()
 
     # Start FastAPI server in background and drain logs in daemon thread to prevent PIPE deadlock
     server_proc = subprocess.Popen(
@@ -83,7 +97,7 @@ def main() -> None:
 
             ngrok.set_auth_token(ngrok_token)
             tunnel = ngrok.connect(port, "http")
-            print(f"\n[AeroTower Colab Backend LIVE via ngrok]: {tunnel.public_url}")
+            print(f"\n[Aero Tower Colab Backend LIVE via ngrok]: {tunnel.public_url}")
             print(f"Health Check: {tunnel.public_url}/health\n", flush=True)
             server_proc.wait()
             return
@@ -108,15 +122,16 @@ def main() -> None:
             if m and not public_url:
                 public_url = m.group(0)
                 print("\n============================================================")
-                print(f" AeroTower Colab GPU Backend LIVE: {public_url}")
-                print(f" Health Endpoint:                  {public_url}/health")
-                print(f" Swagger Docs:                     {public_url}/docs")
-                print(f" Fusion Endpoint:                  {public_url}/api/fusion/process")
+                print(f" Aero Tower Colab GPU Backend LIVE: {public_url}")
+                print(f" Health Endpoint:                   {public_url}/health")
+                print(f" Swagger Docs:                      {public_url}/docs")
+                print(f" Fusion Endpoint:                   {public_url}/api/fusion/process")
+                print(f" Persistent Jobs API:               {public_url}/api/jobs")
                 print("============================================================\n", flush=True)
             elif "ERR" in line or "failed" in line.lower():
                 print(f"[cloudflared] {line.rstrip()}", flush=True)
     except KeyboardInterrupt:
-        print("Shutting down AeroTower Colab Backend...")
+        print("Shutting down Aero Tower Colab Backend...")
     finally:
         for proc in (cf_proc, server_proc):
             if proc.poll() is None:

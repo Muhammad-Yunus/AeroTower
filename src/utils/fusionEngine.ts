@@ -433,9 +433,73 @@ export async function extractVideoFramesForSrt(
   }
 }
 
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+function normalizeVec3(v: Vec3): Vec3 {
+  const len = Math.hypot(v.x, v.y, v.z) || 1;
+  return { x: v.x / len, y: v.y / len, z: v.z / len };
+}
+
+function crossVec3(a: Vec3, b: Vec3): Vec3 {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+function computeCameraBasis(
+  srt: SrtTelemetryPoint | undefined,
+  orbitAngleDeg: number,
+  camY: number,
+  camDistWorld: number
+): { origin: Vec3; right: Vec3; up: Vec3; fwd: Vec3; tanHalfFov: number } {
+  const angRad = (orbitAngleDeg * Math.PI) / 180;
+  const origin: Vec3 = {
+    x: Math.sin(angRad) * camDistWorld,
+    y: camY,
+    z: Math.cos(angRad) * camDistWorld,
+  };
+
+  let rawFwd: Vec3;
+  if (srt?.gimbalYawDeg !== undefined && Number.isFinite(srt.gimbalYawDeg)) {
+    const yawRad = (srt.gimbalYawDeg * Math.PI) / 180;
+    const pitchRad = ((srt.gimbalPitchDeg ?? -12) * Math.PI) / 180;
+    rawFwd = {
+      x: Math.sin(yawRad) * Math.cos(pitchRad),
+      y: Math.sin(pitchRad),
+      z: Math.cos(yawRad) * Math.cos(pitchRad),
+    };
+  } else {
+    rawFwd = {
+      x: -origin.x,
+      y: Math.max(0.3, camY * 0.94) - origin.y,
+      z: -origin.z,
+    };
+  }
+
+  const fwd = normalizeVec3(rawFwd);
+  const worldUp: Vec3 = { x: 0, y: 1, z: 0 };
+  const rawRight = crossVec3(fwd, worldUp);
+  const rightLen = Math.hypot(rawRight.x, rawRight.y, rawRight.z);
+  const right: Vec3 =
+    rightLen < 1e-5
+      ? { x: Math.cos(angRad), y: 0, z: -Math.sin(angRad) }
+      : { x: rawRight.x / rightLen, y: rawRight.y / rightLen, z: rawRight.z / rightLen };
+  const up = crossVec3(right, fwd);
+  const focalMm = Math.max(10, Math.min(120, srt?.focalLenMm ?? 24));
+  const tanHalfFov = 18 / focalMm;
+
+  return { origin, right, up, fwd, tanHalfFov };
+}
+
 /**
  * Generates a real volumetric 3D Gaussian Splatting point cloud from:
- * - Extracted RGB + edge features from the drone video projected along .SRT camera poses, OR
+ * - Extracted RGB + edge features from the drone video projected along .SRT camera poses (with gimbal yaw/pitch & focal_len), OR
  * - Multi-view .SRT camera orbital rays + structural lattice geometry when no video pixels exist.
  */
 export function generateReal3DGaussianSplat(params: {
@@ -466,7 +530,7 @@ export function generateReal3DGaussianSplat(params: {
   const posList: number[] = [];
   const colList: number[] = [];
 
-  // 1. Project actual RGB edge features extracted from drone video frames using consecutive-frame parallax triangulation
+  // 1. Project actual RGB edge features extracted from drone video frames using .SRT pose & consecutive-frame parallax triangulation
   if (videoFrames.length > 0) {
     videoFrames.forEach((vf, fIdx) => {
       const srtIdx =
@@ -480,16 +544,18 @@ export function generateReal3DGaussianSplat(params: {
         ? latLonToLocalMeters(srt.lat, srt.lon, towerLat, towerLon)
         : { angleDeg: (fIdx / videoFrames.length) * 360, radiusM: 10 };
 
-      const camAngle = (local.angleDeg * Math.PI) / 180;
       const camAltM = srt
         ? srt.relAltM ?? Math.max(8, srt.altitudeMsl - datumM)
         : heightMeters * (0.35 + 0.55 * (fIdx / videoFrames.length));
       const camY = Math.min(totalH * 1.05, Math.max(0.5, camAltM * WORLD_SCALE));
       const camDistWorld = Math.max(2.2, Math.min(6.5, (local.radiusM || 10) * WORLD_SCALE));
 
-      // Camera right & radial basis looking inward toward tower center (0, camY, 0)
-      const rightX = Math.cos(camAngle);
-      const rightZ = -Math.sin(camAngle);
+      const { origin, right, up, fwd, tanHalfFov } = computeCameraBasis(
+        srt,
+        local.angleDeg,
+        camY,
+        camDistWorld
+      );
 
       vf.features.forEach((feat) => {
         // Two-view correspondence parallax against next video frame in same vertical strip
@@ -508,20 +574,22 @@ export function generateReal3DGaussianSplat(params: {
           }
         }
 
-        const hFrac = Math.min(1, Math.max(0, (camY + feat.v * 2.2) / totalH));
-        const expectedRad = baseR + (topR - baseR) * hFrac;
-        // Larger parallax disparity -> feature lies closer to camera (outer antenna mount / dish)
-        const parallaxPush = (bestParallax - 0.08) * 1.65;
-        const radialSurface = Math.max(
-          0.35,
-          Math.min(camDistWorld - 0.8, expectedRad + parallaxPush)
+        const depthRay = Math.max(
+          1.0,
+          Math.min(
+            camDistWorld + 1.5,
+            camDistWorld - (bestParallax - 0.05) * 4.2 - feat.strength * 0.22
+          )
         );
-        const offsetAlongPlane = feat.u * (expectedRad * 1.65);
-        const depthJitter = (1 - feat.strength) * 0.22;
+        const rayDir = normalizeVec3({
+          x: fwd.x + right.x * (feat.u * tanHalfFov) + up.x * (feat.v * tanHalfFov * 0.5625),
+          y: fwd.y + right.y * (feat.u * tanHalfFov) + up.y * (feat.v * tanHalfFov * 0.5625),
+          z: fwd.z + right.z * (feat.u * tanHalfFov) + up.z * (feat.v * tanHalfFov * 0.5625),
+        });
 
-        const wx = rightX * offsetAlongPlane + Math.sin(camAngle) * (radialSurface - depthJitter);
-        const wz = rightZ * offsetAlongPlane + Math.cos(camAngle) * (radialSurface - depthJitter);
-        const wy = Math.max(0.15, Math.min(totalH + 0.7, camY + feat.v * 2.5));
+        const wx = origin.x + rayDir.x * depthRay;
+        const wz = origin.z + rayDir.z * depthRay;
+        const wy = Math.max(0.15, Math.min(totalH + 0.7, origin.y + rayDir.y * depthRay));
 
         posList.push(wx, wy, wz);
         colList.push(feat.r, feat.g, feat.b);
@@ -967,13 +1035,23 @@ export function runSam31AutoSegmentationAndFusion(params: {
       }
     }
 
-    // Closest SAM segmented asset on boresight ray
+    // Closest SAM segmented asset on 3D camera boresight ray (using .SRT gimbal yaw/pitch when present)
+    const camDistWorld = Math.max(2.2, Math.min(6.5, (local.radiusM || 10) * WORLD_SCALE));
+    const { origin, fwd } = computeCameraBasis(srt, local.angleDeg, altAgl * WORLD_SCALE, camDistWorld);
     let targetAsset = mergedAssets[0];
     let bestRayScore = Infinity;
     for (const a of mergedAssets) {
+      const aRad = (a.mountAngleDeg * Math.PI) / 180;
+      const ax = Math.sin(aRad) * (a.radialOffset * WORLD_SCALE);
+      const ay = a.heightMeters * WORLD_SCALE;
+      const az = Math.cos(aRad) * (a.radialOffset * WORLD_SCALE);
+      const rx = ax - origin.x;
+      const ry = ay - origin.y;
+      const rz = az - origin.z;
+      const proj = Math.max(0.2, rx * fwd.x + ry * fwd.y + rz * fwd.z);
+      const perp = Math.hypot(rx - fwd.x * proj, ry - fwd.y * proj, rz - fwd.z * proj);
       const dh = Math.abs(a.heightMeters - altAgl);
-      const da = Math.abs(((local.angleDeg - a.mountAngleDeg + 540) % 360) - 180);
-      const score = dh * 2.2 + da * 0.1;
+      const score = perp * 3.0 + dh * 0.8;
       if (score < bestRayScore) {
         bestRayScore = score;
         targetAsset = a;
@@ -1052,6 +1130,8 @@ export function runSam31AutoSegmentationAndFusion(params: {
       syncedFrameCount: flightFrames.length,
       timeDriftSec,
       datumM,
+      samMode: 'spatial-3dgs-clustering',
+      gsplatMode: splat.source === 'video-3dgs' ? 'webgl-parallax-3dgs' : 'photogrammetry-3dgs',
     },
   };
 }
@@ -1201,4 +1281,61 @@ export function parsePointCloudFile(
 
   return { positions, colors };
 }
+
+/**
+ * Packs a SplatPointCloud into standard 32-byte Gaussian Splatting binary (.splat).
+ */
+export function encodeSplatBinary(splat: SplatPointCloud): Uint8Array {
+  const count = splat.pointCount;
+  const buf = new ArrayBuffer(count * 32);
+  const view = new DataView(buf);
+  for (let i = 0; i < count; i++) {
+    const off = i * 32;
+    view.setFloat32(off, splat.positions[i * 3], true);
+    view.setFloat32(off + 4, splat.positions[i * 3 + 1], true);
+    view.setFloat32(off + 8, splat.positions[i * 3 + 2], true);
+    view.setFloat32(off + 12, 0.09, true);
+    view.setFloat32(off + 16, 0.09, true);
+    view.setFloat32(off + 20, 0.09, true);
+    view.setUint8(off + 24, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255))));
+    view.setUint8(off + 25, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255))));
+    view.setUint8(off + 26, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255))));
+    view.setUint8(off + 27, 235);
+    view.setUint8(off + 28, 255);
+    view.setUint8(off + 29, 128);
+    view.setUint8(off + 30, 128);
+    view.setUint8(off + 31, 128);
+  }
+  return new Uint8Array(buf);
+}
+
+/**
+ * Exports a SplatPointCloud as ASCII .PLY compatible with CloudCompare / MeshLab.
+ */
+export function encodePlyText(splat: SplatPointCloud): string {
+  const n = splat.pointCount;
+  const lines = [
+    'ply',
+    'format ascii 1.0',
+    `element vertex ${n}`,
+    'property float x',
+    'property float y',
+    'property float z',
+    'property uchar red',
+    'property uchar green',
+    'property uchar blue',
+    'end_header',
+  ];
+  for (let i = 0; i < n; i++) {
+    const x = splat.positions[i * 3].toFixed(4);
+    const y = splat.positions[i * 3 + 1].toFixed(4);
+    const z = splat.positions[i * 3 + 2].toFixed(4);
+    const r = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255)));
+    const g = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255)));
+    const b = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255)));
+    lines.push(`${x} ${y} ${z} ${r} ${g} ${b}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 

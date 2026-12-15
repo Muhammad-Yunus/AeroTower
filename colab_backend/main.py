@@ -1,10 +1,14 @@
 """
-AeroTower Colab FastAPI Server
-Exposes REST endpoints for Video -> 3DGS -> SAM Clustering & RF CSV Fusion.
+Aero Tower Colab FastAPI Server
+Exposes REST endpoints for Video -> 3DGS -> SAM Segmentation/Clustering, RF CSV Fusion,
+SQLite Persistent Job History, RustFS (S3) Storage, and Audit Report Export.
 """
 
 from __future__ import annotations
 
+import csv
+import html
+import io
 import json
 import math
 import os
@@ -12,6 +16,7 @@ import sys
 import tempfile
 import uuid
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -22,17 +27,27 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 
 from fusion_pipeline import (
+    HAS_GSPLAT,
     HAS_TORCH,
     encode_ply_text,
     encode_splat_binary,
     extract_video_frames_and_optical_flow,
+    get_sam_status,
     parse_drone_srt,
     parse_rf_csv_or_json,
     reconstruct_3dgs_splats,
     run_sam31_segmentation_and_rf_fusion,
+)
+from storage_db import (
+    RUSTFS,
+    get_fusion_job,
+    init_db,
+    list_fusion_jobs,
+    load_cloud_bytes,
+    persist_fusion_job,
 )
 
 try:
@@ -41,10 +56,17 @@ except Exception:
     torch = None  # type: ignore
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
-    title="AeroTower Colab GPU Backend",
-    description="Drone Video 3D Gaussian Splatting, Optical Flow & RF CSV Fusion API",
-    version="1.0.0",
+    title="Aero Tower Colab GPU Backend",
+    description="Drone Video 3D Gaussian Splatting, Gated SAM, Optical Flow, RF Fusion, SQLite & RustFS API",
+    version="1.1.0",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -55,7 +77,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Keep up to 12 most recent generated .splat / .ply clouds in memory
+# Keep up to 12 most recent generated .splat / .ply clouds in RAM for zero-latency reads
 JOB_CACHE: "OrderedDict[str, Dict[str, bytes]]" = OrderedDict()
 MAX_CACHED_JOBS = 12
 
@@ -70,12 +92,17 @@ def _store_job_cloud(job_id: str, splat_bytes: bytes, ply_bytes: bytes) -> None:
 def health() -> Dict[str, Any]:
     cuda_ok = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
     gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
+    db_info = init_db()
     return {
         "status": "ok",
         "cuda": cuda_ok,
         "device": gpu_name,
         "opencv": cv2.__version__,
         "torch": torch.__version__ if (HAS_TORCH and torch is not None) else None,
+        "gsplatInstalled": HAS_GSPLAT,
+        "samStatus": get_sam_status(),
+        "database": db_info,
+        "rustfs": RUSTFS.check_health(),
         "cachedJobs": len(JOB_CACHE),
     }
 
@@ -138,7 +165,6 @@ async def process_fusion(
             detail="Upload at least one scan file (video, .srt, or rf_csv).",
         )
 
-    # Compute GPS centroid if tower_lat/lon not provided
     gps_pool = srt_points if srt_points else rf_entries
     if tower_lat is None or tower_lon is None:
         if gps_pool:
@@ -157,14 +183,15 @@ async def process_fusion(
         raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
 
     video_frames: List[Dict[str, Any]] = []
-    video_name = None
+    video_name: Optional[str] = None
+    raw_video_bytes: Optional[bytes] = None
     if video is not None:
-        raw_video = await video.read()
-        if raw_video:
+        raw_video_bytes = await video.read()
+        if raw_video_bytes:
             video_name = video.filename or "drone.mp4"
             suffix = os.path.splitext(video_name)[1] or ".mp4"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(raw_video)
+                tmp.write(raw_video_bytes)
                 tmp_path = tmp.name
             try:
                 video_frames = extract_video_frames_and_optical_flow(tmp_path, srt_points)
@@ -207,9 +234,36 @@ async def process_fusion(
     )
 
     job_id = uuid.uuid4().hex[:12]
-    splat_bytes = encode_splat_binary(splat["positions"], splat["colors"])
+    splat_bytes = encode_splat_binary(splat["positions"], splat["colors"], scales=splat.get("scales"))
     ply_bytes = encode_ply_text(splat["positions"], splat["colors"])
     _store_job_cloud(job_id, splat_bytes, ply_bytes)
+
+    persisted = persist_fusion_job(
+        job_id=job_id,
+        tower_meta={
+            "towerId": resolved_tower_id,
+            "towerName": tower_name,
+            "lat": float(tower_lat),
+            "lon": float(tower_lon),
+            "heightMeters": float(height_meters),
+            "ringCount": int(ring_count),
+            "structureType": structure_type,
+        },
+        sam_mode=fusion.get("samMode", "spatial-3dgs-clustering"),
+        gsplat_mode=fusion.get("gsplatMode", "photogrammetry-3dgs"),
+        splat_bytes=splat_bytes,
+        ply_bytes=ply_bytes,
+        report=fusion["report"],
+        assets=fusion["assets"],
+        flight_frames=fusion["flightFrames"],
+        previews={
+            "splatPreviewUrl": fusion.get("splatPreviewUrl"),
+            "samMaskUrl": fusion.get("samMaskUrl"),
+            "rfHeatmapUrl": fusion.get("rfHeatmapUrl"),
+        },
+        video_bytes=raw_video_bytes,
+        video_filename=video_name,
+    )
 
     return {
         "jobId": job_id,
@@ -227,17 +281,34 @@ async def process_fusion(
         },
         "downloadSplatPath": f"/api/jobs/{job_id}/cloud.splat",
         "downloadPlyPath": f"/api/jobs/{job_id}/cloud.ply",
+        "downloadReportCsvPath": f"/api/jobs/{job_id}/report.csv",
+        "downloadReportHtmlPath": f"/api/jobs/{job_id}/report.html",
+        **persisted,
         **fusion,
     }
+
+
+@app.get("/api/jobs")
+def get_jobs_endpoint(limit: int = 25) -> Dict[str, Any]:
+    return {"jobs": list_fusion_jobs(limit=max(1, min(100, limit)))}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_endpoint(job_id: str) -> Dict[str, Any]:
+    job = get_fusion_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Fusion job not found.")
+    return job
 
 
 @app.get("/api/jobs/{job_id}/cloud.splat")
 def download_splat(job_id: str) -> Response:
     item = JOB_CACHE.get(job_id)
-    if not item:
+    data = item["splat"] if item else load_cloud_bytes(job_id, "splat")
+    if not data:
         raise HTTPException(status_code=404, detail="Job cloud expired or not found.")
     return Response(
-        content=item["splat"],
+        content=data,
         media_type="application/octet-stream",
         headers={"Content-Disposition": f'attachment; filename="aerotower_{job_id}.splat"'},
     )
@@ -246,10 +317,146 @@ def download_splat(job_id: str) -> Response:
 @app.get("/api/jobs/{job_id}/cloud.ply")
 def download_ply(job_id: str) -> Response:
     item = JOB_CACHE.get(job_id)
-    if not item:
+    data = item["ply"] if item else load_cloud_bytes(job_id, "ply")
+    if not data:
         raise HTTPException(status_code=404, detail="Job cloud expired or not found.")
     return Response(
-        content=item["ply"],
+        content=data,
         media_type="text/plain",
         headers={"Content-Disposition": f'attachment; filename="aerotower_{job_id}.ply"'},
     )
+
+
+@app.get("/api/jobs/{job_id}/report.csv")
+def download_report_csv(job_id: str) -> Response:
+    job = get_fusion_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Fusion job not found.")
+
+    rep = job["report"]
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Aero Tower Engineering Audit Report"])
+    writer.writerow(["Job ID", job_id, "Tower ID", job["towerId"], "Created At", job["createdAt"]])
+    writer.writerow(
+        [
+            "Tower Name",
+            rep.get("towerName", ""),
+            "SAM Mode",
+            job["samMode"],
+            "3DGS Mode",
+            job["gsplatMode"],
+        ]
+    )
+    writer.writerow(
+        [
+            "Splat Points",
+            rep.get("splatPointCount", 0),
+            "Segmented Assets",
+            rep.get("segmentedAssetCount", 0),
+            "Verified Assets",
+            rep.get("verifiedAssetCount", 0),
+        ]
+    )
+    writer.writerow([])
+    writer.writerow(
+        [
+            "Asset ID",
+            "Type",
+            "Ring",
+            "Height (m)",
+            "Azimuth (deg)",
+            "Operator ID",
+            "RAT",
+            "Band",
+            "ARFCN",
+            "PCI",
+            "Peak RSRP (dBm)",
+            "Confidence",
+            "Audit Status",
+        ]
+    )
+    for a in job["assets"]:
+        writer.writerow(
+            [
+                a.get("id", ""),
+                a.get("type", ""),
+                a.get("ringNumber", ""),
+                a.get("heightMeters", ""),
+                a.get("azimuth", ""),
+                a.get("operatorId", ""),
+                a.get("rat", ""),
+                a.get("band", ""),
+                a.get("arfcn", ""),
+                a.get("pci", ""),
+                a.get("peakRsrp", ""),
+                a.get("confidence", ""),
+                a.get("auditStatus", ""),
+            ]
+        )
+
+    return Response(
+        content=out.getvalue().encode("utf-8"),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="aerotower_audit_{job_id}.csv"'},
+    )
+
+
+@app.get("/api/jobs/{job_id}/report.html", response_class=HTMLResponse)
+def download_report_html(job_id: str) -> HTMLResponse:
+    job = get_fusion_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Fusion job not found.")
+
+    rep = job["report"]
+    previews = job.get("previews", {})
+    rows_html = "\n".join(
+        f"<tr><td>{html.escape(str(a.get('id', '')))}</td>"
+        f"<td>{html.escape(str(a.get('type', '')))}</td>"
+        f"<td>R{html.escape(str(a.get('ringNumber', '')))} / {html.escape(str(a.get('heightMeters', '')))}m</td>"
+        f"<td>{html.escape(str(a.get('azimuth', '')))}&deg;</td>"
+        f"<td>{html.escape(str(a.get('rat', '')))} {html.escape(str(a.get('band', '')))}</td>"
+        f"<td>{html.escape(str(a.get('arfcn', '')))} / {html.escape(str(a.get('pci', '')))}</td>"
+        f"<td>{html.escape(str(a.get('peakRsrp', '')))} dBm</td>"
+        f"<td>{html.escape(str(a.get('auditStatus', '')))}</td></tr>"
+        for a in job["assets"]
+    )
+
+    imgs = "".join(
+        f'<figure><img src="{html.escape(url)}" alt="{html.escape(label)}"/><figcaption>{html.escape(label)}</figcaption></figure>'
+        for label, url in [
+            ("3DGS Cloud Reconstruction", previews.get("splatPreviewUrl") or ""),
+            ("SAM Asset Segmentation", previews.get("samMaskUrl") or ""),
+            ("Airborne RF RSRP Heatmap", previews.get("rfHeatmapUrl") or ""),
+        ]
+        if url
+    )
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/>
+<title>Aero Tower Audit Report - {html.escape(str(rep.get('towerName', job_id)))}</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;margin:32px;color:#0f172a;background:#fff}}
+h1{{margin:0 0 4px;font-size:22px}} .meta{{color:#475569;font-size:12px;margin-bottom:20px}}
+.kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}}
+.kpi{{border:1px solid #e2e8f0;border-radius:10px;padding:12px;background:#f8fafc}}
+.kpi span{{font-size:11px;color:#64748b;display:block}} .kpi strong{{font-size:18px}}
+.imgs{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:24px}}
+figure{{margin:0;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden}}
+img{{width:100%;display:block}} figcaption{{font-size:11px;padding:6px 10px;background:#f8fafc;color:#475569}}
+table{{width:100%;border-collapse:collapse;font-size:12px}}
+th,td{{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left}} th{{background:#f1f5f9}}
+</style></head><body>
+<h1>Aero Tower Digital Twin &amp; RF Opname Audit</h1>
+<div class="meta">Job {html.escape(job_id)} &middot; Tower {html.escape(str(rep.get('towerName', '')))} &middot; SAM: {html.escape(job['samMode'])} &middot; 3DGS: {html.escape(job['gsplatMode'])}</div>
+<div class="kpis">
+  <div class="kpi"><span>3DGS Splats</span><strong>{int(rep.get('splatPointCount', 0)):,}</strong></div>
+  <div class="kpi"><span>Segmented Assets</span><strong>{int(rep.get('segmentedAssetCount', 0))}</strong></div>
+  <div class="kpi"><span>RF Verified</span><strong>{int(rep.get('verifiedAssetCount', 0))}</strong></div>
+  <div class="kpi"><span>Synced Frames</span><strong>{int(rep.get('syncedFrameCount', 0))}</strong></div>
+</div>
+<div class="imgs">{imgs}</div>
+<table><thead><tr><th>Asset ID</th><th>Type</th><th>Ring / Height</th><th>Azimuth</th><th>RAT / Band</th><th>ARFCN / PCI</th><th>Peak RSRP</th><th>Status</th></tr></thead>
+<tbody>{rows_html}</tbody></table>
+</body></html>"""
+    return HTMLResponse(content=doc)

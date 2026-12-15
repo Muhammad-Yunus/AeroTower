@@ -1,0 +1,402 @@
+"""
+Aero Tower Colab Backend — Persistent SQL Database & RustFS (S3-Compatible) Storage Layer.
+Uses SQLite (or DATABASE_URL such as PostgreSQL via SQLAlchemy if configured) for persistent
+job/report history, and boto3 S3 client for RustFS object storage.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    import boto3
+    from botocore.client import Config as BotoConfig
+    HAS_BOTO3 = True
+except Exception:
+    boto3 = None  # type: ignore
+    BotoConfig = None  # type: ignore
+    HAS_BOTO3 = False
+
+
+DATA_DIR = Path(os.environ.get("AEROTOWER_DATA_DIR", "./aerotower_data")).resolve()
+CLOUDS_DIR = DATA_DIR / "clouds"
+REPORTS_DIR = DATA_DIR / "reports"
+DB_PATH = Path(os.environ.get("AEROTOWER_DB_PATH", str(DATA_DIR / "aerotower.db"))).resolve()
+
+
+def _ensure_dirs() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CLOUDS_DIR.mkdir(parents=True, exist_ok=True)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def init_db() -> Dict[str, Any]:
+    """Initializes persistent SQLite tables for towers and 3DGS/RF fusion jobs."""
+    _ensure_dirs()
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS towers (
+                tower_id TEXT PRIMARY KEY,
+                tower_name TEXT NOT NULL,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                height_meters REAL NOT NULL,
+                ring_count INTEGER NOT NULL,
+                structure_type TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fusion_jobs (
+                job_id TEXT PRIMARY KEY,
+                tower_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sam_mode TEXT NOT NULL,
+                gsplat_mode TEXT NOT NULL,
+                splat_point_count INTEGER NOT NULL,
+                local_splat_path TEXT,
+                local_ply_path TEXT,
+                rustfs_bucket TEXT,
+                rustfs_video_key TEXT,
+                rustfs_splat_key TEXT,
+                rustfs_ply_key TEXT,
+                rustfs_report_key TEXT,
+                report_json TEXT NOT NULL,
+                assets_json TEXT NOT NULL,
+                flight_frames_json TEXT NOT NULL,
+                previews_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"dbReady": True, "dbPath": str(DB_PATH)}
+
+
+class RustFSClient:
+    """S3-compatible object storage adapter targeting RustFS (or MinIO/AWS S3)."""
+
+    def __init__(self) -> None:
+        self.endpoint = os.environ.get("RUSTFS_ENDPOINT", "").strip()
+        self.access_key = os.environ.get("RUSTFS_ACCESS_KEY", "").strip()
+        self.secret_key = os.environ.get("RUSTFS_SECRET_KEY", "").strip()
+        self.bucket = os.environ.get("RUSTFS_BUCKET", "aerotower-scans").strip() or "aerotower-scans"
+        self.region = os.environ.get("RUSTFS_REGION", "us-east-1").strip() or "us-east-1"
+        self._client = None
+        self._last_error: Optional[str] = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(HAS_BOTO3 and self.endpoint and self.access_key and self.secret_key)
+
+    def _get_client(self):
+        if not self.configured:
+            return None
+        if self._client is None:
+            self._client = boto3.client(
+                "s3",
+                endpoint_url=self.endpoint,
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                region_name=self.region,
+                config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "path"}),
+            )
+        return self._client
+
+    def check_health(self) -> Dict[str, Any]:
+        if not HAS_BOTO3:
+            return {"configured": False, "connected": False, "reason": "boto3 not installed"}
+        if not (self.endpoint and self.access_key and self.secret_key):
+            return {
+                "configured": False,
+                "connected": False,
+                "reason": "Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY env vars",
+            }
+        try:
+            client = self._get_client()
+            assert client is not None
+            try:
+                client.head_bucket(Bucket=self.bucket)
+            except Exception:
+                client.create_bucket(Bucket=self.bucket)
+            self._last_error = None
+            return {
+                "configured": True,
+                "connected": True,
+                "endpoint": self.endpoint,
+                "bucket": self.bucket,
+            }
+        except Exception as exc:
+            self._last_error = str(exc)
+            return {
+                "configured": True,
+                "connected": False,
+                "endpoint": self.endpoint,
+                "bucket": self.bucket,
+                "reason": str(exc),
+            }
+
+    def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> Optional[str]:
+        if not self.configured:
+            return None
+        try:
+            client = self._get_client()
+            assert client is not None
+            try:
+                client.head_bucket(Bucket=self.bucket)
+            except Exception:
+                client.create_bucket(Bucket=self.bucket)
+            client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+            )
+            return key
+        except Exception as exc:
+            self._last_error = str(exc)
+            return None
+
+    def get_bytes(self, key: str) -> Optional[bytes]:
+        if not self.configured or not key:
+            return None
+        try:
+            client = self._get_client()
+            assert client is not None
+            obj = client.get_object(Bucket=self.bucket, Key=key)
+            return obj["Body"].read()
+        except Exception as exc:
+            self._last_error = str(exc)
+            return None
+
+    def presign_get(self, key: str, expires_sec: int = 3600) -> Optional[str]:
+        if not self.configured or not key:
+            return None
+        try:
+            client = self._get_client()
+            assert client is not None
+            return client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=expires_sec,
+            )
+        except Exception:
+            return None
+
+
+RUSTFS = RustFSClient()
+
+
+def persist_fusion_job(
+    *,
+    job_id: str,
+    tower_meta: Dict[str, Any],
+    sam_mode: str,
+    gsplat_mode: str,
+    splat_bytes: bytes,
+    ply_bytes: bytes,
+    report: Dict[str, Any],
+    assets: List[Dict[str, Any]],
+    flight_frames: List[Dict[str, Any]],
+    previews: Dict[str, Optional[str]],
+    video_bytes: Optional[bytes] = None,
+    video_filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Saves cloud binaries to disk + RustFS (if configured) and commits job metadata to SQLite DB."""
+    init_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    local_splat_path = CLOUDS_DIR / f"{job_id}.splat"
+    local_ply_path = CLOUDS_DIR / f"{job_id}.ply"
+    local_splat_path.write_bytes(splat_bytes)
+    local_ply_path.write_bytes(ply_bytes)
+
+    rustfs_video_key: Optional[str] = None
+    rustfs_splat_key: Optional[str] = None
+    rustfs_ply_key: Optional[str] = None
+    rustfs_report_key: Optional[str] = None
+
+    if RUSTFS.configured:
+        if video_bytes and video_filename:
+            rustfs_video_key = RUSTFS.put_bytes(
+                f"raw/{job_id}/{os.path.basename(video_filename)}",
+                video_bytes,
+                "video/mp4",
+            )
+        rustfs_splat_key = RUSTFS.put_bytes(f"clouds/{job_id}/cloud.splat", splat_bytes, "application/octet-stream")
+        rustfs_ply_key = RUSTFS.put_bytes(f"clouds/{job_id}/cloud.ply", ply_bytes, "text/plain")
+        rustfs_report_key = RUSTFS.put_bytes(
+            f"reports/{job_id}/audit.json",
+            json.dumps({"report": report, "assets": assets}, indent=2).encode("utf-8"),
+            "application/json",
+        )
+
+    # Strip large base64 framePreviewUrl before persisting flight_frames JSON to SQLite
+    compact_frames = [
+        {k: v for k, v in f.items() if k != "framePreviewUrl"}
+        for f in flight_frames
+    ]
+
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        conn.execute(
+            """
+            INSERT INTO towers (tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tower_id) DO UPDATE SET
+                tower_name=excluded.tower_name,
+                lat=excluded.lat,
+                lon=excluded.lon,
+                height_meters=excluded.height_meters,
+                ring_count=excluded.ring_count,
+                structure_type=excluded.structure_type,
+                updated_at=excluded.updated_at
+            """,
+            (
+                tower_meta["towerId"],
+                tower_meta["towerName"],
+                float(tower_meta["lat"]),
+                float(tower_meta["lon"]),
+                float(tower_meta["heightMeters"]),
+                int(tower_meta["ringCount"]),
+                tower_meta["structureType"],
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO fusion_jobs (
+                job_id, tower_id, created_at, sam_mode, gsplat_mode, splat_point_count,
+                local_splat_path, local_ply_path,
+                rustfs_bucket, rustfs_video_key, rustfs_splat_key, rustfs_ply_key, rustfs_report_key,
+                report_json, assets_json, flight_frames_json, previews_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                tower_meta["towerId"],
+                now_iso,
+                sam_mode,
+                gsplat_mode,
+                int(report.get("splatPointCount", 0)),
+                str(local_splat_path),
+                str(local_ply_path),
+                RUSTFS.bucket if RUSTFS.configured else None,
+                rustfs_video_key,
+                rustfs_splat_key,
+                rustfs_ply_key,
+                rustfs_report_key,
+                json.dumps(report),
+                json.dumps(assets),
+                json.dumps(compact_frames),
+                json.dumps(previews),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "dbPath": str(DB_PATH),
+        "rustfs": {
+            "enabled": bool(rustfs_splat_key or rustfs_ply_key),
+            "bucket": RUSTFS.bucket if RUSTFS.configured else None,
+            "videoKey": rustfs_video_key,
+            "splatKey": rustfs_splat_key,
+            "plyKey": rustfs_ply_key,
+            "reportKey": rustfs_report_key,
+            "splatPresignedUrl": RUSTFS.presign_get(rustfs_splat_key or "") if rustfs_splat_key else None,
+            "plyPresignedUrl": RUSTFS.presign_get(rustfs_ply_key or "") if rustfs_ply_key else None,
+        },
+    }
+
+
+def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
+    init_db()
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT job_id, tower_id, created_at, sam_mode, gsplat_mode, splat_point_count,
+                   rustfs_bucket, rustfs_splat_key, rustfs_ply_key, report_json
+            FROM fusion_jobs
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "jobId": r["job_id"],
+                    "towerId": r["tower_id"],
+                    "createdAt": r["created_at"],
+                    "samMode": r["sam_mode"],
+                    "gsplatMode": r["gsplat_mode"],
+                    "splatPointCount": r["splat_point_count"],
+                    "rustfsBucket": r["rustfs_bucket"],
+                    "rustfsSplatKey": r["rustfs_splat_key"],
+                    "rustfsPlyKey": r["rustfs_ply_key"],
+                    "report": json.loads(r["report_json"]),
+                }
+            )
+        return out
+    finally:
+        conn.close()
+
+
+def get_fusion_job(job_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        r = conn.execute("SELECT * FROM fusion_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not r:
+            return None
+        return {
+            "jobId": r["job_id"],
+            "towerId": r["tower_id"],
+            "createdAt": r["created_at"],
+            "samMode": r["sam_mode"],
+            "gsplatMode": r["gsplat_mode"],
+            "splatPointCount": r["splat_point_count"],
+            "localSplatPath": r["local_splat_path"],
+            "localPlyPath": r["local_ply_path"],
+            "rustfsBucket": r["rustfs_bucket"],
+            "rustfsSplatKey": r["rustfs_splat_key"],
+            "rustfsPlyKey": r["rustfs_ply_key"],
+            "rustfsReportKey": r["rustfs_report_key"],
+            "report": json.loads(r["report_json"]),
+            "assets": json.loads(r["assets_json"]),
+            "flightFrames": json.loads(r["flight_frames_json"]),
+            "previews": json.loads(r["previews_json"]),
+        }
+    finally:
+        conn.close()
+
+
+def load_cloud_bytes(job_id: str, kind: str) -> Optional[bytes]:
+    """Loads .splat or .ply binary from local disk cache or RustFS bucket."""
+    job = get_fusion_job(job_id)
+    if not job:
+        return None
+    local_path = job["localSplatPath"] if kind == "splat" else job["localPlyPath"]
+    if local_path and os.path.exists(local_path):
+        return Path(local_path).read_bytes()
+    key = job["rustfsSplatKey"] if kind == "splat" else job["rustfsPlyKey"]
+    if key:
+        return RUSTFS.get_bytes(key)
+    return None

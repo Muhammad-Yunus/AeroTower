@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   Eye,
+  FileText,
   Focus,
   Layers,
   Orbit,
   Pause,
   Play,
+  Printer,
   Radio,
   RotateCcw,
   Scan,
@@ -16,6 +19,11 @@ import { TowerThreeViewport } from '../components/twin/TowerThreeViewport';
 import { useAeroTower } from '../context/AeroTowerContext';
 import { AuditStatus, RatType } from '../types/aerotower';
 import { parsePointCloudFile } from '../utils/fusionEngine';
+import {
+  downloadTowerAuditCsv,
+  downloadTowerSplatFile,
+  printOrSaveTowerAuditReport,
+} from '../utils/reportGenerator';
 
 export const TowerTwinPage: React.FC = () => {
   const {
@@ -530,8 +538,8 @@ export const TowerTwinPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Verification Action */}
-            <div className="pt-3 border-t border-black/[0.06] flex items-center gap-2">
+            {/* Verification & Report Export Actions */}
+            <div className="pt-3 border-t border-black/[0.06] space-y-2">
               <button
                 type="button"
                 onClick={() =>
@@ -540,7 +548,7 @@ export const TowerTwinPage: React.FC = () => {
                       activeAsset.auditStatus === 'Verified' ? 'Pending RF' : 'Verified',
                   })
                 }
-                className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                className={`w-full py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                   activeAsset.auditStatus === 'Verified'
                     ? 'bg-[#D9F99D] text-slate-900'
                     : 'bg-[#0078D4] text-white hover:bg-[#006abc]'
@@ -551,6 +559,40 @@ export const TowerTwinPage: React.FC = () => {
                   ? 'RF Verified'
                   : 'Confirm Verification'}
               </button>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => downloadTowerAuditCsv(selectedTower, operators)}
+                  title="Download CSV Audit Report"
+                  className="py-1.5 px-2 rounded-lg border border-black/[0.08] bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <FileText className="w-3 h-3" />
+                  CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    printOrSaveTowerAuditReport(selectedTower, operators, activeMedia, 'print')
+                  }
+                  title="Print or Save Engineering PDF Report"
+                  className="py-1.5 px-2 rounded-lg border border-black/[0.08] bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3 h-3" />
+                  PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadTowerSplatFile(selectedTower, activeMedia?.splat, 'splat')
+                  }
+                  title="Export 32-byte 3D Gaussian Splat (.splat)"
+                  className="py-1.5 px-2 rounded-lg border border-black/[0.08] bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  .SPLAT
+                </button>
+              </div>
             </div>
           </aside>
         ) : (
@@ -594,13 +636,33 @@ export const TowerTwinPage: React.FC = () => {
               Inline edit Operator, Azimuth, RAT, Band & Audit Status
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setTableCollapsed((c) => !c)}
-            className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer"
-          >
-            {tableCollapsed ? 'Expand Table' : 'Collapse Table'}
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => downloadTowerAuditCsv(selectedTower, operators)}
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-black/[0.08] hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              Audit CSV
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                printOrSaveTowerAuditReport(selectedTower, operators, activeMedia, 'print')
+              }
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-black/[0.08] hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer"
+            >
+              <Printer className="w-3 h-3" />
+              Print / PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => setTableCollapsed((c) => !c)}
+              className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer"
+            >
+              {tableCollapsed ? 'Expand Table' : 'Collapse Table'}
+            </button>
+          </div>
         </div>
 
         {!tableCollapsed && (

@@ -196,4 +196,14 @@ export interface FusionExecutionReport {
   syncedFrameCount: number;
   timeDriftSec: number;
   datumM: number;
+  jobId?: string;
+  samMode?: string;
+  gsplatMode?: string;
+  samNeuralDetections?: number;
+  rustfsBucket?: string | null;
+  rustfsSplatKey?: string | null;
+  rustfsSplatUrl?: string | null;
+  rustfsPlyUrl?: string | null;
+  downloadSplatPath?: string;
+  downloadPlyPath?: string;
 }

@@ -6,11 +6,13 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  FileText,
   Film,
   GitMerge,
   Info,
   Plane,
   Play,
+  Printer,
   Radio,
   Scan,
   Sparkles,
@@ -32,6 +34,11 @@ import {
   parseDroneSrt,
   parseRfCsvOrJson,
 } from '../utils/fusionEngine';
+import {
+  downloadTowerAuditCsv,
+  downloadTowerSplatFile,
+  printOrSaveTowerAuditReport,
+} from '../utils/reportGenerator';
 
 interface PipelineNode {
   id: string;
@@ -140,9 +147,39 @@ export const SyncPipelinePage: React.FC = () => {
     autoTagRawLogs,
     applyTaggedLogsToTowers,
     pipelineConfig,
+    towerMedia,
     executeFullFusionPipeline,
     navigate,
   } = useAeroTower();
+
+  interface ColabHealthSummary {
+    device?: string;
+    cuda?: boolean;
+    gsplatInstalled?: boolean;
+    samStatus?: { hfTokenConfigured?: boolean; mode?: string };
+    rustfs?: { connected?: boolean; bucket?: string };
+  }
+  const [colabHealth, setColabHealth] = useState<ColabHealthSummary | null>(null);
+
+  useEffect(() => {
+    const url = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
+    if (!pipelineConfig.useColabBackend || !url) {
+      setColabHealth(null);
+      return;
+    }
+    let active = true;
+    fetch(`${url}/health`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d) setColabHealth(d);
+      })
+      .catch(() => {
+        if (active) setColabHealth(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [pipelineConfig.useColabBackend, pipelineConfig.colabBackendUrl]);
 
   // Shared Uploaded Media & Telemetry Inputs (used across Sub-Tab A & Sub-Tab B)
   const rfFileRef = useRef<HTMLInputElement>(null);
@@ -849,14 +886,43 @@ export const SyncPipelinePage: React.FC = () => {
           {/* RIGHT REAL INGESTION & PIPELINE CONFIGURATION PANEL */}
           <aside className="lg:col-span-5 xl:col-span-4 rounded-2xl bg-white border border-black/[0.08] p-5 flex flex-col justify-between gap-4 overflow-y-auto">
             <div className="space-y-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  Real Scan Inputs & Calibration
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Attach drone video, .SRT metadata & RF .CSV to generate 3DGS + SAM 3.1 Digital Twin.
-                </p>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Real Scan Inputs & Calibration
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Attach drone video, .SRT metadata & RF .CSV to generate 3DGS + SAM 3.1 Digital Twin.
+                  </p>
+                </div>
+                <span
+                  className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold shrink-0 ${
+                    pipelineConfig.useColabBackend && pipelineConfig.colabBackendUrl
+                      ? 'bg-[#D9F99D] text-slate-900'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {pipelineConfig.useColabBackend && pipelineConfig.colabBackendUrl
+                    ? colabHealth?.cuda
+                      ? `Colab ${colabHealth.device || 'GPU'}`
+                      : 'Colab GPU'
+                    : 'Browser WebGL'}
+                </span>
               </div>
+
+              {pipelineConfig.useColabBackend && colabHealth && (
+                <div className="px-3 py-2 rounded-xl bg-slate-50 border border-black/[0.06] text-[10px] font-mono text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
+                  <span>
+                    SAM: {colabHealth.samStatus?.hfTokenConfigured ? 'HF Neural' : '3DGS Cluster'}
+                  </span>
+                  <span>
+                    3DGS: {colabHealth.gsplatInstalled ? 'gsplat CUDA' : 'PyTorch 3DGS'}
+                  </span>
+                  <span>
+                    RustFS: {colabHealth.rustfs?.connected ? colabHealth.rustfs.bucket : 'SQLite Local'}
+                  </span>
+                </div>
+              )}
 
               {/* 1. Staged Real Media & Telemetry Inputs */}
               <div className="p-3.5 rounded-xl bg-slate-50 border border-black/[0.07] space-y-2">
@@ -1062,18 +1128,71 @@ export const SyncPipelinePage: React.FC = () => {
               )}
 
               {fusionReport && (
-                <div className="p-3.5 rounded-xl bg-[#D9F99D]/55 border border-[#84CC16] text-xs text-slate-900 space-y-2">
-                  <p className="font-semibold">
-                    3DGS + SAM 3.1 Twin Generated: {fusionReport.towerName}
-                  </p>
-                  <p className="text-[11px] text-slate-700 font-mono tabular-nums">
-                    {fusionReport.splatPointCount.toLocaleString()} splats ·{' '}
-                    {fusionReport.segmentedAssetCount} SAM objects ·{' '}
-                    {fusionReport.verifiedAssetCount} RF verified ·{' '}
-                    {fusionReport.videoFrameCount > 0
-                      ? `${fusionReport.videoFrameCount} video keyframes`
-                      : `${fusionReport.syncedFrameCount} orbit poses`}
-                  </p>
+                <div className="p-3.5 rounded-xl bg-[#D9F99D]/55 border border-[#84CC16] text-xs text-slate-900 space-y-2.5">
+                  <div>
+                    <p className="font-semibold">
+                      3DGS + SAM 3.1 Twin Generated: {fusionReport.towerName}
+                    </p>
+                    <p className="text-[11px] text-slate-700 font-mono tabular-nums mt-0.5">
+                      {fusionReport.splatPointCount.toLocaleString()} splats ·{' '}
+                      {fusionReport.segmentedAssetCount} SAM objects ·{' '}
+                      {fusionReport.verifiedAssetCount} RF verified ·{' '}
+                      {fusionReport.videoFrameCount > 0
+                        ? `${fusionReport.videoFrameCount} video keyframes`
+                        : `${fusionReport.syncedFrameCount} orbit poses`}
+                    </p>
+                    {(fusionReport.samMode || fusionReport.gsplatMode || fusionReport.rustfsBucket) && (
+                      <p className="text-[10px] font-mono text-slate-600 mt-0.5">
+                        {fusionReport.gsplatMode || '3DGS'} · {fusionReport.samMode || 'SAM'}
+                        {fusionReport.rustfsBucket ? ` · RustFS: ${fusionReport.rustfsBucket}` : ''}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const t = towers.find((x) => x.id === fusionReport.towerId);
+                        if (t) downloadTowerAuditCsv(t, operators, fusionReport);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white/90 hover:bg-white border border-black/[0.08] text-[11px] font-medium text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileText className="w-3 h-3" />
+                      Audit CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const t = towers.find((x) => x.id === fusionReport.towerId);
+                        if (t) {
+                          printOrSaveTowerAuditReport(
+                            t,
+                            operators,
+                            towerMedia[t.id],
+                            'print',
+                            fusionReport
+                          );
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white/90 hover:bg-white border border-black/[0.08] text-[11px] font-medium text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Printer className="w-3 h-3" />
+                      PDF Report
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const t = towers.find((x) => x.id === fusionReport.towerId);
+                        if (t) downloadTowerSplatFile(t, towerMedia[t.id]?.splat, 'splat');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white/90 hover:bg-white border border-black/[0.08] text-[11px] font-medium text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      .SPLAT
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() =>
