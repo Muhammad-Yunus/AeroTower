@@ -1,18 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Box,
-  GitMerge,
-  Home,
+  Cpu,
+  Download,
   LayoutGrid,
   Network,
-  Radio,
   RadioTower,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Trash2,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { useAeroTower } from '../../context/AeroTowerContext';
 import { AppRoute } from '../../types/aerotower';
@@ -37,7 +39,6 @@ const ConcaveFillet: React.FC<{
   corner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 }> = ({ className = '', corner }) => {
   const paths: Record<typeof corner, string> = {
-    // Curve fills outer top-right corner of inner content
     'top-right': 'M 0 0 L 24 0 L 24 24 A 24 24 0 0 0 0 0 Z',
     'top-left': 'M 0 0 L 24 0 A 24 24 0 0 0 0 24 Z',
     'bottom-left': 'M 0 0 A 24 24 0 0 0 24 24 L 0 24 Z',
@@ -62,24 +63,62 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     route,
     navigate,
     towers,
+    rawLogs,
     towerMedia,
     selectedTower,
     setSearchOpen,
+    pipelineConfig,
+    setPipelineConfig,
+    profile,
+    setProfile,
     clearToEmptyWorkspace,
     resetDemoData,
-    pipelineTab,
+    exportWorkspaceBackup,
   } = useAeroTower();
+
   const [profileOpen, setProfileOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [healthResult, setHealthResult] = useState<{
+    status: 'idle' | 'checking' | 'ok' | 'error';
+    detail: string;
+  }>({ status: 'idle', detail: '' });
+
+  const topRightMenuRef = useRef<HTMLDivElement>(null);
+
+  const initials = useMemo(() => {
+    const parts = profile.displayName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return 'RF';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }, [profile.displayName]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSettingsOpen(false);
+        setProfileOpen(false);
         setSearchOpen(true);
+      } else if (e.key === 'Escape') {
+        setSettingsOpen(false);
+        setProfileOpen(false);
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        topRightMenuRef.current &&
+        !topRightMenuRef.current.contains(e.target as Node)
+      ) {
+        setSettingsOpen(false);
+        setProfileOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
   }, [setSearchOpen]);
 
   const isWebGlRoute = route === 'tower-twin';
@@ -92,6 +131,35 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
       navigate('tower-twin', { towerId: selectedTower.id });
     } else {
       navigate('sync-pipeline', { pipelineTab: 'pipeline' });
+    }
+  };
+
+  const handlePingColabHealth = async () => {
+    const base = (pipelineConfig.colabBackendUrl || '').trim().replace(/\/+$/, '');
+    if (!base) {
+      setHealthResult({
+        status: 'error',
+        detail: 'Enter a Colab HTTPS URL first (e.g. https://xxxx.trycloudflare.com).',
+      });
+      return;
+    }
+    setHealthResult({ status: 'checking', detail: `Checking ${base}/health...` });
+    try {
+      const res = await fetch(`${base}/health`, { method: 'GET' });
+      if (!res.ok) {
+        setHealthResult({ status: 'error', detail: `HTTP ${res.status} ${res.statusText}` });
+        return;
+      }
+      const data = await res.json();
+      setHealthResult({
+        status: 'ok',
+        detail: `Online · Device: ${data.device || 'CPU'} · OpenCV ${data.opencv || ''}`,
+      });
+    } catch (err) {
+      setHealthResult({
+        status: 'error',
+        detail: err instanceof Error ? err.message : 'Unable to reach Colab backend.',
+      });
     }
   };
 
@@ -132,8 +200,8 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
           </button>
         </div>
 
-        {/* TOP-RIGHT INVERTED NOTCHED CUTOUT */}
-        <div className="absolute top-0 right-0 z-30 pointer-events-none">
+        {/* TOP-RIGHT INVERTED NOTCHED CUTOUT (SEARCH + SETTINGS + PROFILE) */}
+        <div ref={topRightMenuRef} className="absolute top-0 right-0 z-30 pointer-events-none">
           <div className="relative bg-[#F3F3F3] pl-3 pb-3 pt-1 pr-1 rounded-bl-[24px]">
             {/* Left Concave Corner Fillet */}
             <ConcaveFillet corner="top-right" className="absolute top-0 -left-6" />
@@ -146,58 +214,364 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
             >
               <button
                 type="button"
-                onClick={() => navigate('dashboard')}
-                title="Home — GIS Dashboard"
-                aria-label="Home — GIS Dashboard"
-                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                  route === 'dashboard'
-                    ? 'bg-[#D9F99D] text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
-                }`}
-              >
-                <Home className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => navigate('sync-pipeline', { pipelineTab: 'logs' })}
-                title="Quick RF Sync & Auto-Tagging"
-                aria-label="Quick RF Sync & Auto-Tagging"
-                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                  route === 'sync-pipeline' && pipelineTab === 'logs'
-                    ? 'bg-[#D9F99D] text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
-                }`}
-              >
-                <Radio className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => navigate('sync-pipeline', { pipelineTab: 'pipeline' })}
-                title="Visual Data-Fusion Pipeline"
-                aria-label="Visual Data-Fusion Pipeline"
-                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                  route === 'sync-pipeline' && pipelineTab === 'pipeline'
-                    ? 'bg-[#D9F99D] text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
-                }`}
-              >
-                <GitMerge className="w-4 h-4" />
-              </button>
-
-              <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
-
-              <button
-                type="button"
-                onClick={() => setSearchOpen(true)}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setProfileOpen(false);
+                  setSearchOpen(true);
+                }}
                 title="Global Search (Ctrl+K)"
                 aria-label="Global Search"
                 className="w-9 h-9 rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-900/5 hover:text-slate-900 transition-colors cursor-pointer"
               >
                 <Search className="w-4 h-4" />
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileOpen(false);
+                  setSettingsOpen((v) => !v);
+                }}
+                title="Workspace & Engine Settings"
+                aria-label="Workspace Settings"
+                aria-expanded={settingsOpen}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                  settingsOpen
+                    ? 'bg-[#D9F99D] text-slate-900'
+                    : 'text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
+                }`}
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+
+              <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setProfileOpen((v) => !v);
+                }}
+                title={`${profile.displayName} — Engineer Workspace Profile`}
+                aria-label="Workspace Profile"
+                aria-expanded={profileOpen}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all cursor-pointer ${
+                  profileOpen
+                    ? 'bg-[#D9F99D] ring-2 ring-[#0078D4]'
+                    : 'hover:bg-slate-900/5'
+                }`}
+              >
+                <div className="w-7 h-7 rounded-full bg-slate-900 text-white text-[11px] font-semibold flex items-center justify-center tracking-tight">
+                  {initials}
+                </div>
+              </button>
             </div>
+
+            {/* SETTINGS POPOVER */}
+            {settingsOpen && (
+              <div
+                className={`pointer-events-auto absolute top-14 right-2 w-80 sm:w-96 rounded-2xl p-4 ${surfaceClass} text-left shadow-xl border border-black/[0.08] space-y-3.5 max-h-[82vh] overflow-y-auto`}
+              >
+                <div className="flex items-center justify-between pb-2.5 border-b border-black/[0.06]">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-xl bg-slate-900 text-white flex items-center justify-center">
+                      <Settings className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">Workspace Settings</p>
+                      <p className="text-[11px] text-slate-500">
+                        Engine, calibration & backup persistence
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(false)}
+                    aria-label="Close Settings"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Compute Engine & Colab GPU URL */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5 text-[#0078D4]" />
+                      Colab GPU Backend Offload
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(pipelineConfig.useColabBackend)}
+                      onClick={() =>
+                        setPipelineConfig((prev) => ({
+                          ...prev,
+                          useColabBackend: !prev.useColabBackend,
+                        }))
+                      }
+                      className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                        pipelineConfig.useColabBackend
+                          ? 'bg-[#D9F99D] text-slate-900 border border-[#84CC16]'
+                          : 'bg-white text-slate-600 border border-slate-200'
+                      }`}
+                    >
+                      {pipelineConfig.useColabBackend ? 'Colab GPU ON' : 'Browser WebGL'}
+                    </button>
+                  </div>
+
+                  <div className="flex gap-1.5">
+                    <input
+                      type="url"
+                      value={pipelineConfig.colabBackendUrl || ''}
+                      onChange={(e) => {
+                        setHealthResult({ status: 'idle', detail: '' });
+                        setPipelineConfig((prev) => ({
+                          ...prev,
+                          colabBackendUrl: e.target.value,
+                        }));
+                      }}
+                      placeholder="https://xxxx.trycloudflare.com"
+                      aria-label="Colab Backend URL"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePingColabHealth}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-[#0078D4] text-white text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                    >
+                      <Activity className="w-3 h-3" />
+                      Ping
+                    </button>
+                  </div>
+
+                  {healthResult.status !== 'idle' && (
+                    <p
+                      className={`text-[11px] leading-snug ${
+                        healthResult.status === 'ok'
+                          ? 'text-emerald-700 font-medium'
+                          : healthResult.status === 'error'
+                          ? 'text-red-600'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {healthResult.detail}
+                    </p>
+                  )}
+                </div>
+
+                {/* Global Pipeline Calibration Defaults */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-2.5">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-700">Default Time Drift (Δt)</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {pipelineConfig.timeDriftOffsetSec >= 0
+                          ? `+${pipelineConfig.timeDriftOffsetSec.toFixed(1)}`
+                          : pipelineConfig.timeDriftOffsetSec.toFixed(1)}{' '}
+                        s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-5}
+                      max={5}
+                      step={0.1}
+                      value={pipelineConfig.timeDriftOffsetSec}
+                      onChange={(e) =>
+                        setPipelineConfig((prev) => ({
+                          ...prev,
+                          timeDriftOffsetSec: Number(e.target.value),
+                        }))
+                      }
+                      aria-label="Default Time Drift seconds"
+                      className="w-full accent-[#0078D4] cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-700">Ground Datum (MSL→AGL)</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {pipelineConfig.groundElevationDatumM} m
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={60}
+                      step={1}
+                      value={pipelineConfig.groundElevationDatumM}
+                      onChange={(e) =>
+                        setPipelineConfig((prev) => ({
+                          ...prev,
+                          groundElevationDatumM: Number(e.target.value),
+                        }))
+                      }
+                      aria-label="Default Ground Datum meters"
+                      className="w-full accent-[#0078D4] cursor-pointer"
+                    />
+                  </div>
+                </div>
+
+                {/* Real Data Actions */}
+                <div className="space-y-1.5 pt-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={exportWorkspaceBackup}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white font-medium transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Workspace Backup (.JSON)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearToEmptyWorkspace();
+                      setSettingsOpen(false);
+                      navigate('sync-pipeline', { pipelineTab: 'pipeline' });
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-medium transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear Seed Data (Start Empty)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetDemoData();
+                      setSettingsOpen(false);
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restore Sample Baseline
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* PROFILE POPOVER */}
+            {profileOpen && (
+              <div
+                className={`pointer-events-auto absolute top-14 right-2 w-80 rounded-2xl p-4 ${surfaceClass} text-left shadow-xl border border-black/[0.08]`}
+              >
+                <div className="flex items-center justify-between pb-3 border-b border-black/[0.06]">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-full bg-slate-900 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                      {initials}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">
+                        {profile.displayName || 'RF Lead'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {profile.roleTitle} · {profile.unitCode}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setProfileOpen(false)}
+                    aria-label="Close Profile"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Persisted Engineer Identity Inputs */}
+                <div className="pt-3 space-y-2 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                      Engineer Name
+                    </label>
+                    <input
+                      type="text"
+                      value={profile.displayName}
+                      onChange={(e) =>
+                        setProfile((prev) => ({ ...prev, displayName: e.target.value }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-900 font-medium focus:outline-none focus:border-[#0078D4]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Role
+                      </label>
+                      <input
+                        type="text"
+                        value={profile.roleTitle}
+                        onChange={(e) =>
+                          setProfile((prev) => ({ ...prev, roleTitle: e.target.value }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-[#0078D4]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Unit Callsign
+                      </label>
+                      <input
+                        type="text"
+                        value={profile.unitCode}
+                        onChange={(e) =>
+                          setProfile((prev) => ({ ...prev, unitCode: e.target.value }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Workspace Telemetry */}
+                <div className="mt-3 pt-3 border-t border-black/[0.06] space-y-1.5 text-xs text-slate-600">
+                  <div className="flex items-center justify-between">
+                    <span>Tower Sites</span>
+                    <span className="font-mono font-medium text-slate-900">{towers.length}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>IndexedDB 3DGS Clouds</span>
+                    <span className="font-mono font-medium text-slate-900">
+                      {Object.keys(towerMedia).length}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>RF Scanner Samples</span>
+                    <span className="font-mono font-medium text-slate-900">{rawLogs.length}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Active Twin</span>
+                    <span className="font-mono text-slate-900">
+                      {selectedTower ? selectedTower.code : 'Empty'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="pt-3 flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      navigate('sync-pipeline', { pipelineTab: 'pipeline' });
+                    }}
+                    className="flex-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white font-medium transition-colors cursor-pointer"
+                  >
+                    Open Fusion Pipeline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProfileOpen(false)}
+                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <UserCheck className="w-3.5 h-3.5" />
+                    Done
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -235,92 +609,6 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                 );
               })}
             </nav>
-          </div>
-        </div>
-
-        {/* BOTTOM-LEFT USER PROFILE AVATAR */}
-        <div className="absolute bottom-4 left-4 sm:bottom-5 sm:left-5 z-30">
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setProfileOpen((v) => !v)}
-              title="RF Engineering Workspace Profile"
-              aria-label="Workspace Profile"
-              className={`w-10 h-10 rounded-full ${surfaceClass} p-0.5 flex items-center justify-center overflow-hidden hover:ring-2 hover:ring-[#0078D4] transition-all cursor-pointer`}
-            >
-              <div className="w-full h-full rounded-full bg-slate-900 text-white text-xs font-semibold flex items-center justify-center tracking-tight">
-                RF
-              </div>
-            </button>
-
-            {profileOpen && (
-              <div
-                className={`absolute bottom-12 left-0 w-72 rounded-2xl p-4 ${surfaceClass} text-left`}
-              >
-                <div className="flex items-center gap-3 pb-3 border-b border-black/[0.06]">
-                  <div className="w-9 h-9 rounded-full bg-slate-900 text-white text-xs font-semibold flex items-center justify-center shrink-0">
-                    RF
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-slate-900 truncate">
-                      AeroTower Workspace
-                    </p>
-                    <p className="text-xs text-slate-500 truncate">
-                      3DGS + SAM 3.1 + RF Storage
-                    </p>
-                  </div>
-                </div>
-                <div className="pt-3 space-y-2 text-xs text-slate-600">
-                  <div className="flex items-center justify-between">
-                    <span>Tower Sites</span>
-                    <span className="font-mono font-medium text-slate-900">{towers.length}</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span>IndexedDB 3DGS Clouds</span>
-                    <span className="font-mono font-medium text-slate-900">
-                      {Object.keys(towerMedia).length}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span>Active Twin</span>
-                    <span className="font-mono text-slate-900">
-                      {selectedTower ? selectedTower.code : 'Empty'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearToEmptyWorkspace();
-                      setProfileOpen(false);
-                      navigate('sync-pipeline', { pipelineTab: 'pipeline' });
-                    }}
-                    className="mt-2 w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-medium transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Clear Seed Data (Start Empty)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetDemoData();
-                      setProfileOpen(false);
-                    }}
-                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Restore Sample Baseline
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setProfileOpen(false)}
-                    className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    Close
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
         </div>
       </div>

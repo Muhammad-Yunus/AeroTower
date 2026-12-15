@@ -19,6 +19,7 @@ import {
   TowerAsset,
   TowerMediaBundle,
   TowerSite,
+  WorkspaceProfile,
 } from '../types/aerotower';
 import {
   ExtractedVideoFrame,
@@ -89,6 +90,10 @@ interface AeroTowerContextValue {
   executeFullFusionPipeline: (params: FullFusionParams) => Promise<FusionExecutionReport>;
   clearToEmptyWorkspace: () => void;
   resetDemoData: () => void;
+  exportWorkspaceBackup: () => void;
+  // Workspace Profile
+  profile: WorkspaceProfile;
+  setProfile: React.Dispatch<React.SetStateAction<WorkspaceProfile>>;
   // Global Search Modal
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
@@ -126,9 +131,18 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     persisted?.pipelineConfig || {
       timeDriftOffsetSec: -1.5,
       groundElevationDatumM: 6,
-      targetTowerId: INITIAL_TOWERS[0].id,
+      targetTowerId: INITIAL_TOWERS[0]?.id || 'NEW_FROM_SCAN',
       lastFusionRunAt: null,
       lastMatchedCount: 0,
+      colabBackendUrl: '',
+      useColabBackend: false,
+    }
+  );
+  const [profile, setProfile] = useState<WorkspaceProfile>(
+    persisted?.profile || {
+      displayName: 'RF Lead',
+      roleTitle: 'Airborne 3DGS & RF Engineer',
+      unitCode: 'JKT-OPNAME-01',
     }
   );
   const [towerMedia, setTowerMedia] = useState<Record<string, TowerMediaBundle>>({});
@@ -164,12 +178,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           bands,
           rawLogs,
           pipelineConfig,
+          profile,
         })
       );
     } catch {
       // Ignore storage quota issues
     }
-  }, [towers, selectedTowerId, operators, bands, rawLogs, pipelineConfig]);
+  }, [towers, selectedTowerId, operators, bands, rawLogs, pipelineConfig, profile]);
 
   const selectedTower = useMemo(
     () => towers.find((t) => t.id === selectedTowerId) || towers[0] || null,
@@ -457,6 +472,124 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
+    // Optional real Google Colab GPU FastAPI offload when enabled in Settings
+    const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
+    if (pipelineConfig.useColabBackend && colabUrl && !customSplat) {
+      onStageProgress?.(0, `Uploading scan files to Colab GPU (${colabUrl})...`);
+      const fd = new FormData();
+      if (videoFile) fd.append('video', videoFile);
+      if (srtPoints.length > 0) {
+        const srtText = srtPoints
+          .map(
+            (p, idx) =>
+              `${idx + 1}\n00:00:${String(Math.floor(p.startTimeSec)).padStart(2, '0')},000 --> 00:00:${String(
+                Math.floor(p.endTimeSec)
+              ).padStart(2, '0')},000\n${p.scanTimeIso} [latitude: ${p.lat}] [longitude: ${p.lon}] [rel_alt: ${
+                p.relAltM ?? Math.max(8, p.altitudeMsl - datumM)
+              } abs_alt: ${p.altitudeMsl}]`
+          )
+          .join('\n\n');
+        fd.append('srt', new Blob([srtText], { type: 'text/plain' }), srtFileName || 'flight.srt');
+      }
+      if (activeRfPool.length > 0) {
+        fd.append(
+          'rf_csv',
+          new Blob([JSON.stringify(activeRfPool)], { type: 'application/json' }),
+          rfFileName?.endsWith('.json') ? rfFileName : 'rf_logs.json'
+        );
+      }
+      fd.append('tower_id', targetTower.id);
+      fd.append('tower_name', targetTower.name);
+      fd.append('tower_lat', String(targetTower.lat));
+      fd.append('tower_lon', String(targetTower.lon));
+      fd.append('height_meters', String(targetTower.heightMeters));
+      fd.append('ring_count', String(targetTower.ringCount));
+      fd.append('structure_type', targetTower.structureType);
+      fd.append('time_drift_sec', String(timeDriftSec));
+      fd.append('datum_m', String(datumM));
+      fd.append('operators_json', JSON.stringify(operators));
+      fd.append('bands_json', JSON.stringify(bands));
+
+      onStageProgress?.(3, 'Running PyTorch 3DGS + OpenCV Optical Flow on Colab GPU...');
+      const resp = await fetch(`${colabUrl}/api/fusion/process`, {
+        method: 'POST',
+        body: fd,
+      });
+      if (!resp.ok) {
+        const msg = await resp.text().catch(() => resp.statusText);
+        throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${msg}`);
+      }
+      const data = await resp.json();
+      onStageProgress?.(6, 'Persisting Colab 3DGS cloud & verified SAM assets...');
+
+      const colabSplat: SplatPointCloud = {
+        positions: new Float32Array(data.splat.positions),
+        colors: new Float32Array(data.splat.colors),
+        pointCount: Number(data.splat.pointCount),
+        source: data.splat.source || 'video-3dgs',
+        sourceName: data.splat.sourceName || videoFile?.name || 'Colab GPU 3DGS',
+        generatedAt: data.splat.generatedAt || new Date().toISOString(),
+      };
+
+      const framePreviews: Record<number, string> = {};
+      (data.flightFrames || []).forEach((f: { index: number; framePreviewUrl?: string }) => {
+        if (f.framePreviewUrl) framePreviews[f.index] = f.framePreviewUrl;
+      });
+
+      const bundle: TowerMediaBundle = {
+        towerId: targetTower.id,
+        splat: colabSplat,
+        framePreviews: Object.keys(framePreviews).length > 0 ? framePreviews : undefined,
+        splatPreviewUrl: data.splatPreviewUrl,
+        samMaskUrl: data.samMaskUrl,
+        rfHeatmapUrl: data.rfHeatmapUrl,
+        thumbnailUrl: data.thumbnailUrl || targetTower.thumbnailUrl,
+      };
+      setTowerMedia((prev) => ({
+        ...prev,
+        [targetTower!.id]: { ...prev[targetTower!.id], ...bundle },
+      }));
+      await saveTowerMedia(bundle);
+
+      const colabAssets: TowerAsset[] = data.assets || [];
+      const colabVerified = colabAssets.filter((a) => a.auditStatus === 'Verified').length;
+      const verifiedPct = colabAssets.length > 0 ? Math.round((colabVerified / colabAssets.length) * 100) : 0;
+
+      const updatedTower: TowerSite = {
+        ...targetTower,
+        groundElevationMsl: datumM,
+        opnameProgress: Math.min(100, colabSplat.pointCount >= 1200 ? 99 : 90),
+        rfVerifiedProgress: verifiedPct,
+        lastAuditAt: `Colab GPU 3DGS Synced (${timeDriftSec >= 0 ? '+' : ''}${timeDriftSec.toFixed(1)}s Δt)`,
+        splatPointCount: colabSplat.pointCount,
+        videoSourceName: videoFile?.name || targetTower.videoSourceName,
+        srtSourceName: srtFileName || targetTower.srtSourceName,
+        rfCsvSourceName: rfFileName || targetTower.rfCsvSourceName,
+        assets: colabAssets,
+        flightFrames: data.flightFrames || [],
+        summary: `${targetTower.structureType} digital twin reconstructed via Colab GPU with ${colabSplat.pointCount.toLocaleString()} 3DGS splats and ${colabAssets.length} SAM 3.1 assemblies.`,
+      };
+
+      if (isNewTower) {
+        setTowers((prev) => [updatedTower, ...prev]);
+      } else {
+        setTowers((prev) => prev.map((t) => (t.id === updatedTower.id ? updatedTower : t)));
+      }
+      setSelectedTowerId(updatedTower.id);
+
+      setPipelineConfig((prev) => ({
+        ...prev,
+        timeDriftOffsetSec: timeDriftSec,
+        groundElevationDatumM: datumM,
+        targetTowerId: updatedTower.id,
+        lastFusionRunAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        lastMatchedCount: colabVerified,
+        lastSplatCount: colabSplat.pointCount,
+      }));
+
+      return data.report as FusionExecutionReport;
+    }
+
     // Stage 0: Drone Video Keyframe & Sobel Edge Feature Extraction
     let videoFrames: ExtractedVideoFrame[] = [];
     if (videoFile) {
@@ -563,14 +696,15 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setSelectedTowerId(updatedTower.id);
     }
 
-    setPipelineConfig({
+    setPipelineConfig((prev) => ({
+      ...prev,
       timeDriftOffsetSec: timeDriftSec,
       groundElevationDatumM: datumM,
       targetTowerId: updatedTower.id,
       lastFusionRunAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       lastMatchedCount: fusion.report.verifiedAssetCount,
       lastSplatCount: splat.pointCount,
-    });
+    }));
 
     return fusion.report;
   };
@@ -582,14 +716,15 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setTowers([]);
     setRawLogs([]);
     setSelectedTowerId('');
-    setPipelineConfig({
+    setPipelineConfig((prev) => ({
+      ...prev,
       timeDriftOffsetSec: 0,
       groundElevationDatumM: 6,
       targetTowerId: 'NEW_FROM_SCAN',
       lastFusionRunAt: null,
       lastMatchedCount: 0,
       lastSplatCount: 0,
-    });
+    }));
   };
 
   const resetDemoData = () => {
@@ -601,13 +736,36 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setBands(INITIAL_BANDS);
     setRawLogs(INITIAL_RAW_LOGS);
     setSelectedTowerId(INITIAL_TOWERS[0].id);
-    setPipelineConfig({
+    setPipelineConfig((prev) => ({
+      ...prev,
       timeDriftOffsetSec: -1.5,
       groundElevationDatumM: 6,
       targetTowerId: INITIAL_TOWERS[0].id,
       lastFusionRunAt: null,
       lastMatchedCount: 0,
-    });
+    }));
+  };
+
+  const exportWorkspaceBackup = () => {
+    const compactTowers = towers.map((t) => ({
+      ...t,
+      flightFrames: t.flightFrames.map(({ framePreviewUrl: _omit, ...rest }) => rest),
+    }));
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      profile,
+      pipelineConfig,
+      operators,
+      bands,
+      towers: compactTowers,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aerotower_workspace_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -643,6 +801,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         executeFullFusionPipeline,
         clearToEmptyWorkspace,
         resetDemoData,
+        exportWorkspaceBackup,
+        profile,
+        setProfile,
         searchOpen,
         setSearchOpen,
       }}

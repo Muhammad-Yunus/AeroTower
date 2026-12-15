@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Box,
@@ -165,6 +165,14 @@ export const SyncPipelinePage: React.FC = () => {
   const [targetTowerId, setTargetTowerId] = useState<string>(
     towers.length > 0 ? selectedTowerId || pipelineConfig.targetTowerId : 'NEW_FROM_SCAN'
   );
+
+  useEffect(() => {
+    setTimeDrift(pipelineConfig.timeDriftOffsetSec);
+  }, [pipelineConfig.timeDriftOffsetSec]);
+
+  useEffect(() => {
+    setDatumM(pipelineConfig.groundElevationDatumM);
+  }, [pipelineConfig.groundElevationDatumM]);
   const [newTowerCode, setNewTowerCode] = useState('SCAN-009');
   const [newTowerName, setNewTowerName] = useState('');
   const [newTowerType, setNewTowerType] = useState<StructureType>('SST 4-Leg');

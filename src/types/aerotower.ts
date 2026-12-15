@@ -167,6 +167,12 @@ export interface RawRfLogEntry {
   matchedAssetId?: string;
 }
 
+export interface WorkspaceProfile {
+  displayName: string;
+  roleTitle: string;
+  unitCode: string;
+}
+
 export interface PipelineConfig {
   timeDriftOffsetSec: number;
   groundElevationDatumM: number;
@@ -174,6 +180,8 @@ export interface PipelineConfig {
   lastFusionRunAt: string | null;
   lastMatchedCount: number;
   lastSplatCount?: number;
+  colabBackendUrl?: string;
+  useColabBackend?: boolean;
 }
 
 export interface FusionExecutionReport {
