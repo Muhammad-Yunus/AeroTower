@@ -1,17 +1,17 @@
 <div align="center">
 
-# Aero Tower
+# Aero **Tower**
 
 **Airborne Drone 3D Gaussian Splatting, SAM 3.1 Auto-Segmentation & Multi-Operator RF Asset Intelligence Platform**
 
 [![React](https://img.shields.io/badge/React-19-0f172a?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5%2F7-0f172a?style=for-the-badge&logo=typescript&logoColor=3178C6)](https://www.typescriptlang.org/)
-[![Three.js](https://img.shields.io/badge/Three.js-3DGS_WebGL-0f172a?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5%2B-0f172a?style=for-the-badge&logo=typescript&logoColor=3178C6)](https://www.typescriptlang.org/)
+[![Express](https://img.shields.io/badge/Express-4_%2B_SQLite-0f172a?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
+[![Three.js](https://img.shields.io/badge/Three.js-3DGS_WebGL2-0f172a?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
 [![Google Maps](https://img.shields.io/badge/Google_Maps-JS_API-0f172a?style=for-the-badge&logo=googlemaps&logoColor=4285F4)](https://developers.google.com/maps)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-0f172a?style=for-the-badge&logo=tailwindcss&logoColor=38BDF8)](https://tailwindcss.com/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-Colab_Backend-0f172a?style=for-the-badge&logo=fastapi&logoColor=009688)](https://fastapi.tiangolo.com/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Colab_GPU-0f172a?style=for-the-badge&logo=fastapi&logoColor=009688)](https://fastapi.tiangolo.com/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-CUDA_3DGS-0f172a?style=for-the-badge&logo=pytorch&logoColor=EE4C2C)](https://pytorch.org/)
-[![OpenCV](https://img.shields.io/badge/OpenCV-Optical_Flow-0f172a?style=for-the-badge&logo=opencv&logoColor=5C3EE8)](https://opencv.org/)
 
 <br/>
 
@@ -21,9 +21,9 @@
 
 ---
 
-**Aero Tower** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM`), flight subtitle telemetry (`.SRT`), and airborne handheld RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
+**Aero Tower** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM`), flight subtitle telemetry (`.SRT`), and airborne RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
 
-It runs both **100% in-browser** (WebGL GLSL Gaussian Splats + Sobel/parallax optical flow + IndexedDB cloud persistence) and optionally offloads heavy compute to a **Google Colab T4/L4/A100 GPU FastAPI backend**.
+The application runs as a **full-stack TypeScript + SQLite platform** (`server.ts` + React 19 SPA) with **zero browser-storage dummy injection**, persistent **Node SQLite** & **RustFS (S3-compatible)** binary storage, HTTP `206` Byte-Range drone video streaming, and optional **Google Colab GPU (T4/L4/A100)** offloading via async SSE streaming.
 
 ---
 
@@ -32,12 +32,12 @@ It runs both **100% in-browser** (WebGL GLSL Gaussian Splats + Sobel/parallax op
 | 1. GIS Dashboard & Geospatial RF Map | 2. 3D Twin & SAM 3.1 Inspector |
 | :---: | :---: |
 | ![GIS Dashboard](docs/01-gis-dashboard.png) | ![3D Twin & SAM 3.1 Inspector](docs/02-3d-twin-inspector.png) |
-| Interactive **Google Maps** tower portfolio, RSRP flight path polylines, Bento media collage, and KPI telemetry. | Real-time **Three.js 3DGS Splat Shader**, SAM 3.1 3D bounding boxes, 3D Drone + handheld RF scanner payload, and inline asset-to-telco mapping. |
+| Interactive **Google Maps** tower portfolio, directional tenant sector beams, RSRP flight path polylines, Bento scan thumbnails, and live portfolio KPIs. | **Three.js 3DGS Splat Shader** with quaternion covariance & depth sorting, SAM 3.1 3D boxes, articulated quadcopter + handheld RF scanner, multi-survey diff, and CSV/PDF export. |
 
 | 3. Tower Asset Directory | 4. Operators & Frequency Bands Registry |
 | :---: | :---: |
 | ![Tower Management](docs/03-tower-management.png) | ![Operators & Frequency Bands](docs/04-operators-bands.png) |
-| Multi-site tower catalog (`SST 4-Leg`, `SST 3-Leg`, `Monopole`) with provenance badges, search, registration, and 3D opname progress. | Master **MCC-MNC** cellular operator directory and **EARFCN / NR-ARFCN** spectrum decoder (`B1`, `B3`, `B5`, `B8`, `B40`, `n3`, `n40`). |
+| Backend-backed multi-site tower catalog (`SST 4-Leg`, `SST 3-Leg`, `Monopole`) with provenance badges, search, site CRUD, and opname verification metrics. | Master **MCC-MNC** cellular operator directory and **EARFCN / NR-ARFCN** spectrum decoder (`B1`, `B3`, `B5`, `B8`, `B40`, `n3`, `n40`) synced via SQLite APIs. |
 
 <div align="center">
 
@@ -45,9 +45,30 @@ It runs both **100% in-browser** (WebGL GLSL Gaussian Splats + Sobel/parallax op
 
 ![RF Sync & Data-Fusion Pipeline](docs/05-sync-fusion-pipeline.png)
 
-*6-stage airborne fusion orchestrator accepting Drone Video + `.SRT` + RF `.CSV`/`.JSON` with `Δt` drift & MSL-to-AGL calibration, `.splat`/`.ply` export, and optional Colab GPU offloading.*
+*Interactive **pan-and-zoom DAG flow canvas** (mouse drag-to-pan, cursor-anchored wheel zoom `45%–200%`, Fit/Reset layout, draggable stage nodes) paired with real Video/`.SRT`/RF `.CSV` upload (`0–100%` XHR progress), `Δt` drift & MSL-to-AGL calibration, cooperative cancellation, and optional Colab GPU async SSE execution.*
 
 </div>
+
+---
+
+## Key Architecture & Production Capabilities
+
+- **Backend-Only Source of Truth (Zero `localStorage` / Dummy Seeds)**: Starts cleanly with an empty production SQLite workspace (`towersCount: 0`) populated solely from uploaded drone scans, `.SRT`/`.CSV` ingestion, and authenticated CRUD APIs—no synthetic client-side seed injection or browser storage fallback.
+- **Full-Stack Express + SQLite + RustFS S3 (`server.ts`)**:
+  - `node:sqlite` (`WAL` mode) persists `towers`, `tower_media`, `operators`, `bands`, `rf_logs`, `audit_snapshots`, and workspace `config`.
+  - Optional **RustFS / S3-compatible object storage** (`@aws-sdk/client-s3`) stores `.splat` binaries, drone inspection video, and extracted JPEG frames with automatic local disk fallback and orphan cleanup on tower delete or workspace clear.
+  - **HTTP `206 Partial Content` Byte-Range Streaming** (`GET /api/towers/:id/video`) for instant timeline scrubbing across drone inspection videos, plus `GET /api/towers/:id/cloud.splat` binary downloads.
+- **Security, Workspace Auth & SSRF Guards**:
+  - Supports **first-run Workspace Passcode claim** (`/api/auth/claim` & `/api/auth/login` issuing HMAC-signed Bearer tokens) or server-side `AEROTOWER_API_KEY` protection on mutating routes (`POST`/`PUT`/`PATCH`/`DELETE`), backed by a sliding-window `429` auth rate limiter.
+  - `POST /api/workspace/clear` requires both auth and `X-Confirm-Clear: true`.
+  - Strict filename sanitization, root-confined media resolution, SSRF validation for remote Colab URLs, and CORS allowlist support (`CORS_ALLOW_ORIGINS`).
+- **True 3D Gaussian Splatting (3DGS) & Interactive GIS/3D Inspector**:
+  - Supports standard **32-byte `.splat`** and **`.ply`** files carrying trained quaternions (`aQuat`), per-splat opacity (`aOpacity`), anisotropic scale vectors, **2D view-space covariance eigendecomposition**, and **back-to-front camera-distance depth sorting** in `TowerThreeViewport.tsx`.
+  - Articulated 3D quadcopter + slung handheld RF scanner (`createDronePayloadModel.ts`), real-time video projection frustum, RF sector radiation lobes, **Multi-Survey Audit Snapshots & Diff** (`auditDiff.ts`), and **Audit CSV / Printable PDF** export (`reportGenerator.ts`).
+- **Interactive Pan & Zoom Flow Orchestrator (`SyncPipelinePage.tsx`)**:
+  - Infinite-style dotted grid DAG flow canvas supporting **left-click / middle-click background drag-to-pan**, **cursor-anchored mouse wheel zoom (`45%–200%`)**, **Fit / Reset** view controls, zoom-calibrated node dragging, **0–100% XHR multipart upload tracking**, and cooperative **`AbortController` + backend job cancellation**.
+- **Optional Google Colab GPU Async Pipeline (`colab_backend/`)**:
+  - Offloads heavy compute to FastAPI + PyTorch CUDA + OpenCV (`calcOpticalFlowPyrLK`) + optional gated Hugging Face neural SAM (`HF_TOKEN`) via `POST /api/fusion/jobs` with **authenticated `fetch()` SSE progress streaming (`/events`)**, cooperative **`/cancel`**, SQLite job persistence (`storage_db.py`), RustFS S3 upload/presigned read, and Bearer `COLAB_API_TOKEN` auth.
 
 ---
 
@@ -55,49 +76,56 @@ It runs both **100% in-browser** (WebGL GLSL Gaussian Splats + Sobel/parallax op
 
 ```text
 aerotower/
-├── docs/                                  # Documentation assets & 5-page live screenshots
+├── server.ts                              # Express 4 + Node SQLite (WAL) + RustFS S3 + Auth + 206 Video Streaming
+├── docs/                                  # 5-page verified live screenshots
 │   ├── 01-gis-dashboard.png
 │   ├── 02-3d-twin-inspector.png
 │   ├── 03-tower-management.png
 │   ├── 04-operators-bands.png
 │   └── 05-sync-fusion-pipeline.png
 ├── colab_backend/                         # Standalone Google Colab GPU FastAPI server
-│   ├── AeroTower_Colab_Backend.ipynb      # Ready-to-run Colab T4 GPU notebook
-│   ├── README.md                          # Colab deployment & endpoint reference
+│   ├── AeroTower_Colab_Backend.ipynb      # Ready-to-run Colab T4/L4/A100 GPU notebook
+│   ├── README.md                          # Colab endpoint & secret setup guide
 │   ├── colab_launch.py                    # Uvicorn + automatic Cloudflare / ngrok HTTPS tunnel
-│   ├── fusion_pipeline.py                 # OpenCV LK optical flow, PyTorch 3DGS, SAM 3D clustering & RF fusion
-│   ├── main.py                            # FastAPI REST endpoints (/health, /api/fusion/process, .splat/.ply)
-│   └── requirements.txt                   # FastAPI + Uvicorn + Multipart deps for Colab
+│   ├── fusion_pipeline.py                 # OpenCV LK optical flow, PyTorch/gsplat 3DGS, SAM 2.1 & RF fusion
+│   ├── main.py                            # FastAPI async job queue, SSE events, Bearer auth, .splat/.ply & reports
+│   ├── storage_db.py                      # SQLite persistent job registry & RustFS boto3 S3 client
+│   ├── requirements.txt                   # Colab Python dependencies
+│   └── .env.example                       # Colab backend env template
 ├── src/
-│   ├── assets/images/                     # Bundled baseline visual thumbnails
+│   ├── assets/images/                     # Local UI graphic assets
 │   ├── components/
 │   │   ├── layout/
-│   │   │   ├── FluentShell.tsx            # Fluent acrylic shell, concave notched rails & workspace reset
+│   │   │   ├── FluentShell.tsx            # Fluent glass shell, nav rails, workspace auth & settings drawer
 │   │   │   └── GlobalSearchModal.tsx      # Ctrl+K command palette across towers, PCIs, and operators
 │   │   ├── map/
-│   │   │   └── VectorGisMap.tsx           # Google Maps Platform vector map, tenant arcs & RF flight polyline
+│   │   │   └── VectorGisMap.tsx           # Google Maps Platform vector map, sector beams & RSRP flight polyline
 │   │   └── twin/
-│   │       ├── TowerThreeViewport.tsx     # Three.js tower lattice/monopole, custom GLSL 3DGS shader & SAM boxes
+│   │       ├── TowerThreeViewport.tsx     # Three.js tower lattice/monopole, anisotropic GLSL 3DGS & SAM boxes
 │   │       └── createDronePayloadModel.ts # Articulated quadcopter + slung handheld RF scanner w/ live OLED canvas
 │   ├── context/
-│   │   └── AeroTowerContext.tsx           # Global state, localStorage persistence & IndexedDB 3DGS hydration
-│   ├── data/
-│   │   └── seedData.ts                    # Baseline Indonesian telco sites, operators & spectrum allocations
+│   │   └── AeroTowerContext.tsx           # Backend-hydrated React state, auth token handling & XHR/SSE fusion state
 │   ├── pages/
-│   │   ├── GisDashboardPage.tsx           # Page 1: GIS map + Bento inspector + site telemetry
-│   │   ├── TowerTwinPage.tsx              # Page 2: 3DGS Digital Twin, 4D timeline scrubber & asset audit table
+│   │   ├── GisDashboardPage.tsx           # Page 1: GIS map + Bento media collage + site telemetry
+│   │   ├── TowerTwinPage.tsx              # Page 2: 3DGS Digital Twin, 4D timeline, survey diff & CSV/PDF reports
 │   │   ├── TowerManagementPage.tsx        # Page 3: Tower directory, filters & site CRUD
 │   │   ├── OperatorsRegistryPage.tsx      # Page 4: Telco MCC-MNC & LTE/5G NR ARFCN spectrum registry
-│   │   └── SyncPipelinePage.tsx           # Page 5: Video/.SRT/RF CSV ingestion & Colab/Browser fusion pipeline
+│   │   └── SyncPipelinePage.tsx           # Page 5: Interactive pan/zoom DAG canvas & Video/.SRT/RF CSV uploader
 │   ├── types/
-│   │   └── aerotower.ts                   # Core TypeScript domain models
+│   │   └── aerotower.ts                   # Core TypeScript domain, snapshot diff & API types
 │   ├── utils/
-│   │   ├── fusionEngine.ts                # In-browser .SRT/.CSV parser, Sobel/parallax 3DGS & boresight matcher
-│   │   └── mediaStore.ts                  # IndexedDB binary storage for 3DGS point clouds & frame previews
+│   │   ├── auditDiff.ts                   # Multi-survey asset & RF comparison diff engine
+│   │   ├── fusionEngine.ts                # .SRT/.CSV/.splat/.ply parsers, 3DGS WebGL fusion & boresight matcher
+│   │   ├── previewRenderer.ts             # Server/client 3DGS preview card helpers
+│   │   └── reportGenerator.ts             # Technical audit CSV & printable PDF/HTML report exporter
 │   ├── App.tsx
 │   ├── index.css
 │   └── main.tsx
-├── .env.example                           # Environment template (GMAPS_API_KEY, GEMINI_API_KEY, APP_URL)
+├── tests/
+│   ├── fusionAndPhysics.test.ts           # Vitest suite: .SRT/.CSV/.splat parsers, covariance & survey diff
+│   ├── serverApi.test.ts                  # Vitest suite: Express API, auth/rate-limit, SQLite & 206 streaming
+│   └── test_colab_pipeline.py             # Python unittest suite: Colab async jobs, SSE, cancel, S3 & auth
+├── .env.example                           # Environment template (GMAPS_API_KEY, GEMINI_API_KEY, AUTH, RUSTFS)
 ├── .gitignore
 ├── index.html
 ├── metadata.json
@@ -119,37 +147,39 @@ flowchart LR
     end
 
     subgraph Browser["Aero Tower SPA (React 19 + Vite)"]
-        UI["5-Page Fluent UI & Global Context"]
-        FE["Browser Fusion Engine\n(Sobel + Parallax 3DGS)"]
-        IDB[("IndexedDB\n3DGS Clouds & Previews")]
-        LS[("localStorage\nSites, Assets, Operators")]
-        GM["Google Maps JS API\n(Pins, Tenant Arcs, RF Path)"]
-        TH["Three.js WebGL2\n(GLSL 3DGS Shader + Drone + SAM 3.1)"]
+        UI["5-Page Fluent UI & Pan/Zoom Flow Canvas"]
+        FE["Browser Fusion Engine\n(Sobel + Parallax 3DGS + .SPLAT/.PLY)"]
+        GM["Google Maps JS API\n(Pins, Tenant Beams, RF Path)"]
+        TH["Three.js WebGL2\n(Anisotropic 3DGS + Depth Sort + SAM 3.1)"]
     end
 
-    subgraph Colab["Optional Google Colab T4 GPU Backend"]
-        API["FastAPI + Uvicorn\n(Cloudflare HTTPS Tunnel)"]
-        CV["OpenCV Keyframes &\nLucas-Kanade Optical Flow"]
-        PT["PyTorch CUDA\n3DGS Tensor Refinement"]
-        EXP[".SPLAT / .PLY\nBinary Exporters"]
+    subgraph Server["Express Full-Stack Backend (server.ts)"]
+        API["REST API + Bearer Auth\n& Rate Limiter"]
+        DB[("Node SQLite (WAL)\nSites, Operators, Bands, Snapshots")]
+        OBJ[("RustFS S3 / Local Disk\n.splat, Video 206 Range, Frames")]
+    end
+
+    subgraph Colab["Optional Google Colab GPU Backend (FastAPI)"]
+        CAPI["Async Job Queue + SSE /events\n(Bearer COLAB_API_TOKEN)"]
+        CV["OpenCV Optical Flow +\nPyTorch / gsplat 3DGS + SAM 2.1"]
+        CDB[("Colab SQLite + RustFS S3\n.splat / .ply + Reports")]
     end
 
     V & S & R --> UI
-    UI -->|Local Mode| FE
-    UI -->|GPU Mode HTTPS| API
-    API --> CV --> PT --> EXP
-    EXP -->|JSON + Previews + .splat/.ply| UI
-    FE --> IDB
-    UI --> IDB & LS
-    IDB & LS --> GM & TH
+    UI -->|Browser WebGL Mode| FE --> API
+    UI -->|Colab GPU Mode + SSE| CAPI --> CV --> CDB
+    CDB -->|JSON + .splat + Previews| UI
+    UI -->|Hydrate & Mutate| API
+    API --> DB & OBJ
+    DB & OBJ --> GM & TH
 ```
 
 ### Data Processing Flow
-1. **Ingestion & Calibration**: Parses DJI/Autel/generic `.SRT` GPS + MSL/AGL altitude + gimbal blocks alongside `.CSV`/`.JSON` airborne RF measurements (`lat`, `lon`, `altitude`, `mcc`, `mnc`, `rat`, `arfcn`, `pci`, `rsrp`, `rsrq`, `sinr`) with user-tunable `Δt` time-drift and ground datum offsets.
+1. **Ingestion & Calibration**: Parses DJI/Autel/generic `.SRT` GPS + MSL/AGL altitude + gimbal blocks (`gb_yaw`, `gb_pitch`, `focal_len`) alongside `.CSV`/`.JSON` airborne RF measurements (`lat`, `lon`, `altitude`, `mcc`, `mnc`, `rat`, `arfcn`, `pci`, `rsrp`, `rsrq`, `sinr`) with user-tunable `Δt` drift and ground datum offsets.
 2. **3D Gaussian Splatting Reconstruction**:
-   - **Browser Mode**: Extracts HTML5 canvas video keyframes, detects Sobel edge features + multi-frame parallax disparity, projects splats into 3D world space, and renders them via a custom Three.js GLSL elliptical Gaussian splat shader.
-   - **Colab GPU Mode**: Uses OpenCV `cv2.calcOpticalFlowPyrLK` (Lucas-Kanade pyramidal optical flow) and PyTorch CUDA tensor optimization (`Adam` radial-coherence smoothing), outputting both WebGL float arrays and standard `.splat` / `.ply` files.
-3. **SAM 3.1 Spatial Clustering & RF Boresight Fusion**: Clusters elevated 3D points across tower ring elevations and 30° azimuth sectors (`Sectoral Antenna`, `RRU`, `MW Dish`), decodes operator & band from `MCC-MNC` + `EARFCN`/`NR-ARFCN`, and binds each flight timeline frame to its peak boresight RF reading.
+   - **Browser Mode**: Extracts video keyframes, computes Sobel edge features + multi-frame parallax disparity, generates anisotropic 32-byte `.splat` payloads, and uploads binaries directly to Express (`POST /api/towers/:id/cloud.splat` / `POST /api/towers/:id/media`).
+   - **Colab GPU Mode**: Queues async GPU jobs (`POST /api/fusion/jobs`), streams live stage progress over authenticated SSE (`GET /api/fusion/jobs/:id/events`), runs OpenCV Lucas-Kanade optical flow + PyTorch/gsplat 3DGS optimization + neural SAM 2.1 (when `HF_TOKEN` is set) or spatial 3D clustering, and supports instant `/cancel`.
+3. **SAM 3.1 Clustering, RF Boresight Fusion & Audit Diff**: Groups elevated hardware (`Sectoral Antenna`, `RRU`, `MW Dish`), decodes operator & band via `MCC-MNC` + `EARFCN`/`NR-ARFCN`, visualizes boresight RF peaks along the 4D timeline, diffs historical survey snapshots (`auditDiff.ts`), and exports CSV/printable PDF reports.
 
 ---
 
@@ -157,21 +187,22 @@ flowchart LR
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend UI** | React 19, TypeScript, Tailwind CSS v4, Lucide Icons, Motion (`motion/react`) |
-| **3D & WebGL** | Three.js (`OrbitControls`, custom `ShaderMaterial` 3DGS point renderer, 3D Drone + OLED canvas texture) |
-| **Geospatial & Mapping** | `@vis.gl/react-google-maps`, Google Maps JavaScript API (`Polyline`, `Circle`, `AdvancedMarker`) |
-| **Client Persistence** | IndexedDB (`aerotower-media-v1` for 3DGS float buffers & thumbnails), `localStorage` |
-| **Colab GPU Backend** | Python 3.10+, FastAPI, Uvicorn, OpenCV (`calcOpticalFlowPyrLK`, `Sobel`), PyTorch (CUDA), NumPy, SciPy |
-| **Build & Tooling** | Vite 8, `@vitejs/plugin-react`, `tsc` |
+| **Frontend UI** | React 19, TypeScript, Tailwind CSS v4, Lucide Icons, Motion (`motion/react`), custom pan/zoom DAG flow canvas |
+| **3D & WebGL2** | Three.js (`OrbitControls`, custom anisotropic `ShaderMaterial` 3DGS renderer with camera-distance depth sorting, articulated 3D drone + OLED canvas) |
+| **Geospatial & Mapping** | `@vis.gl/react-google-maps`, Google Maps JavaScript API (`Polyline`, `Polygon`/`Circle`, `AdvancedMarker`) |
+| **Full-Stack Server & DB** | Node.js `>= 22`, Express 4, `node:sqlite` (`DatabaseSync` WAL), Multer, HTTP `206` Byte-Range video streaming |
+| **Object Storage** | Optional RustFS / S3-compatible bucket via `@aws-sdk/client-s3` (Node) & `boto3` (Python), with local disk fallback |
+| **Colab GPU Backend** | Python 3.10+, FastAPI, Uvicorn, OpenCV (`calcOpticalFlowPyrLK`), PyTorch CUDA / `gsplat`, Hugging Face SAM 2.1, NumPy, SciPy |
+| **Testing & Tooling** | Vitest (`npm test`), Python `unittest`, Vite 8, `tsx`, `tsc` |
 
 ---
 
-## How to Build
+## How to Build & Run
 
 ### Prerequisites
-- **Node.js** `>= 20.x` (or **Bun**)
+- **Node.js** `>= 22.0.0` (required for built-in `node:sqlite`)
 - A **Google Maps JavaScript API Key** (with Maps JavaScript API enabled)
-- *(Optional)* **Google Colab** runtime with **T4 GPU** for remote Python backend acceleration
+- *(Optional)* **RustFS** (or any S3-compatible object store) and/or **Google Colab** runtime with **T4/L4/A100 GPU**
 
 ### 1. Clone & Install Dependencies
 
@@ -183,58 +214,80 @@ npm install
 
 ### 2. Configure Environment Variables
 
-Copy `.env.example` to `.env` and populate your API key:
+Copy `.env.example` to `.env` and populate the values you need:
 
 ```bash
 cp .env.example .env
 ```
 
 ```env
+# Google Maps Platform (required for interactive map on GIS Dashboard)
 GMAPS_API_KEY="YOUR_GOOGLE_MAPS_API_KEY"
 GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 APP_URL="http://localhost:3000"
+
+# Optional Server-Side API Protection (leave blank for first-run UI workspace passcode claim)
+AEROTOWER_API_KEY=""
+COLAB_API_TOKEN=""
+CORS_ALLOW_ORIGINS=""
+
+# Optional RustFS / S3-Compatible Object Storage (.splat, drone videos, frame JPEGs)
+RUSTFS_ENDPOINT=""
+RUSTFS_ACCESS_KEY=""
+RUSTFS_SECRET_KEY=""
+RUSTFS_BUCKET="aerotower-scans"
+RUSTFS_REGION="us-east-1"
 ```
 
-> `vite.config.ts` automatically forwards `GMAPS_API_KEY` (or `VITE_GMAPS_API_KEY`) into `import.meta.env.VITE_GMAPS_API_KEY` during dev and production builds.
+> `vite.config.ts` forwards `GMAPS_API_KEY` (or `VITE_GMAPS_API_KEY`) into `import.meta.env.VITE_GMAPS_API_KEY` during dev and production builds. Leave `AEROTOWER_API_KEY` blank to claim a workspace passcode interactively on first write, or set `AEROTOWER_API_KEY` to lock mutations immediately.
 
-### 3. Run Development Server & Verify Build
+### 3. Run Development Server, Tests & Build
 
 ```bash
-# Start Vite dev server on http://localhost:3000
+# Start full-stack Express + Vite middleware dev server on http://localhost:3000
 npm run dev
 
 # Type-check TypeScript
 npm run lint
 
-# Build production static bundle into dist/
+# Run Vitest frontend + backend API integration suite
+npm test
+
+# Run Colab Python pipeline & auth unit tests
+python3 -m unittest tests/test_colab_pipeline.py
+
+# Build production client bundle into dist/
 npm run build
 
-# Preview production build locally
-npm run preview
+# Start production Express server (serves dist/ + /api/* on port 3000)
+npm start
 ```
 
 ---
 
 ## How to Deploy
 
-### Option A: Deploy Frontend (Static / Cloud Run / Vercel / Netlify)
+### Option A: Deploy Full-Stack App (Cloud Run / VPS / Docker / Node.js)
 
-The frontend builds into a self-contained static bundle in `dist/`:
+Aero Tower runs as a single Node.js service (`server.ts`) serving both `/api/*` and the compiled `dist/` frontend:
 
 ```bash
+npm ci
 npm run build
+NODE_ENV=production PORT=3000 npm start
 ```
 
-- **Vercel / Netlify / Cloudflare Pages**: Set build command to `npm run build`, output directory to `dist`, and add `GMAPS_API_KEY` as a build-time environment variable.
-- **Google Cloud Run / Nginx**: Serve the compiled `dist/` directory on port `3000` or `8080` after running `npm run build` with `GMAPS_API_KEY` injected at build time.
+- Mount persistent storage at `AEROTOWER_DATA_DIR` (defaults to `./data`, holding `aerotower.db` and media) or connect **RustFS** (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`) for stateless container deployments.
+- Set `GMAPS_API_KEY` at build time (`npm run build`), plus `SESSION_SECRET`, `AEROTOWER_API_KEY` (optional), and `CORS_ALLOW_ORIGINS` at runtime.
 
 ### Option B: Deploy GPU Backend on Google Colab
 
 <a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
-1. Click **Launch in Google Colab** above (or point directly to your GitHub fork via `https://colab.research.google.com/github/<OWNER>/<REPO>/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb`), switch runtime to **Runtime → Change runtime type → T4 GPU**, and open/upload `colab_backend/AeroTower_Colab_Backend.ipynb`.
-2. Upload the contents of `colab_backend/` (`main.py`, `fusion_pipeline.py`, `colab_launch.py`, `requirements.txt`) into `/content/colab_backend/`.
-3. Run the notebook cells (or execute in Colab terminal):
+1. Open `colab_backend/AeroTower_Colab_Backend.ipynb` in **Google Colab** and set **Runtime → Change runtime type → T4 GPU**.
+2. Upload the `colab_backend/` directory into `/content/colab_backend/`.
+3. *(Optional)* Configure **Colab Secrets** for `COLAB_API_TOKEN`, `HF_TOKEN` (for gated `facebook/sam2.1-hiera-large`), and `RUSTFS_*` object storage credentials.
+4. Run the notebook cells (or in terminal):
 
 ```bash
 cd /content/colab_backend
@@ -242,5 +295,4 @@ pip install -q -r requirements.txt
 python colab_launch.py
 ```
 
-4. Copy the generated public HTTPS URL (`https://xxxx.trycloudflare.com`), verify `<URL>/health`, or open `<URL>/docs` for interactive Swagger API documentation.
-5. Paste the Colab URL into the **Colab GPU Backend** option inside Aero Tower's **Settings** or **RF Sync & Data-Fusion Pipeline** page (or submit directly via `POST /api/fusion/process`).
+5. Copy the generated `https://xxxx.trycloudflare.com` URL (and `COLAB_API_TOKEN` if enabled) into **Settings → Colab GPU Backend** inside Aero Tower. See [`colab_backend/README.md`](colab_backend/README.md) for the complete endpoint reference.
