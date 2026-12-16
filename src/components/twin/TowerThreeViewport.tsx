@@ -19,7 +19,13 @@ interface TowerThreeViewportProps {
   frameIndex: number;
   currentFramePreview?: string;
   onSelectFrame: (index: number) => void;
-  uploadedSplatPoints: { positions: Float32Array; colors: Float32Array; scales?: Float32Array } | null;
+  uploadedSplatPoints: {
+    positions: Float32Array;
+    colors: Float32Array;
+    scales?: Float32Array;
+    quats?: Float32Array;
+    opacities?: Float32Array;
+  } | null;
   splatPreviewUrl?: string;
   cameraPresetTrigger: { mode: 'overview' | 'top' | 'focus' | 'drone'; seq: number };
 }
@@ -876,8 +882,11 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       }
     };
 
+    let splatSorter: ((force?: boolean) => void) | null = null;
+
     // Rebuild 3D Gaussian Splatting Point-Cloud Shell (or uploaded .splat/.ply)
     const rebuildSplat = () => {
+      splatSorter = null;
       while (splatGroup.children.length > 0) {
         const child = splatGroup.children[0];
         splatGroup.remove(child);
@@ -912,26 +921,90 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       const count = Math.floor(splatData.positions.length / 3);
       if (count === 0) return;
 
-      const scaleTriples = new Float32Array(count * 3);
+      const srcPos = new Float32Array(splatData.positions.subarray(0, count * 3));
+      const srcCol = new Float32Array(splatData.colors.subarray(0, count * 3));
+      const srcScale = new Float32Array(count * 3);
       if (splatData.scales && splatData.scales.length >= count * 3) {
         for (let i = 0; i < count * 3; i++) {
-          scaleTriples[i] = THREE.MathUtils.clamp(splatData.scales[i], 0.03, 0.28);
+          srcScale[i] = THREE.MathUtils.clamp(splatData.scales[i], 0.03, 0.28);
         }
       } else {
-        scaleTriples.fill(0.085);
+        srcScale.fill(0.085);
       }
 
-      const quadGeom = new THREE.PlaneGeometry(2, 2);
+      const srcQuat = new Float32Array(count * 4);
+      if (splatData.quats && splatData.quats.length >= count * 4) {
+        for (let i = 0; i < count; i++) {
+          let qw = splatData.quats[i * 4];
+          let qx = splatData.quats[i * 4 + 1];
+          let qy = splatData.quats[i * 4 + 2];
+          let qz = splatData.quats[i * 4 + 3];
+          const qLen = Math.hypot(qw, qx, qy, qz);
+          if (qLen > 1e-4) {
+            qw /= qLen;
+            qx /= qLen;
+            qy /= qLen;
+            qz /= qLen;
+          } else {
+            qw = 1;
+            qx = 0;
+            qy = 0;
+            qz = 0;
+          }
+          srcQuat[i * 4] = qw;
+          srcQuat[i * 4 + 1] = qx;
+          srcQuat[i * 4 + 2] = qy;
+          srcQuat[i * 4 + 3] = qz;
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          srcQuat[i * 4] = 1;
+        }
+      }
+
+      const srcOpacity = new Float32Array(count);
+      if (splatData.opacities && splatData.opacities.length >= count) {
+        for (let i = 0; i < count; i++) {
+          srcOpacity[i] = THREE.MathUtils.clamp(splatData.opacities[i], 0.05, 1.0);
+        }
+      } else {
+        srcOpacity.fill(0.92);
+      }
+
+      // Destination sorted attribute buffers
+      const dstPos = new Float32Array(srcPos);
+      const dstCol = new Float32Array(srcCol);
+      const dstScale = new Float32Array(srcScale);
+      const dstQuat = new Float32Array(srcQuat);
+      const dstOpacity = new Float32Array(srcOpacity);
+
       const instGeom = new THREE.InstancedBufferGeometry();
-      instGeom.index = quadGeom.index;
-      instGeom.attributes.position = quadGeom.attributes.position;
-      instGeom.attributes.uv = quadGeom.attributes.uv;
-      instGeom.setAttribute('aOffset', new THREE.InstancedBufferAttribute(splatData.positions, 3));
-      instGeom.setAttribute('aColor', new THREE.InstancedBufferAttribute(splatData.colors, 3));
-      instGeom.setAttribute('aScale3', new THREE.InstancedBufferAttribute(scaleTriples, 3));
+      const quadPos = new Float32Array([-1, 1, 0, 1, 1, 0, -1, -1, 0, 1, -1, 0]);
+      const quadUv = new Float32Array([0, 1, 1, 1, 0, 0, 1, 0]);
+      instGeom.setIndex([0, 2, 1, 2, 3, 1]);
+      instGeom.setAttribute('position', new THREE.BufferAttribute(quadPos, 3));
+      instGeom.setAttribute('uv', new THREE.BufferAttribute(quadUv, 2));
+
+      const offsetAttr = new THREE.InstancedBufferAttribute(dstPos, 3);
+      const colorAttr = new THREE.InstancedBufferAttribute(dstCol, 3);
+      const scaleAttr = new THREE.InstancedBufferAttribute(dstScale, 3);
+      const quatAttr = new THREE.InstancedBufferAttribute(dstQuat, 4);
+      const opacityAttr = new THREE.InstancedBufferAttribute(dstOpacity, 1);
+
+      offsetAttr.setUsage(THREE.DynamicDrawUsage);
+      colorAttr.setUsage(THREE.DynamicDrawUsage);
+      scaleAttr.setUsage(THREE.DynamicDrawUsage);
+      quatAttr.setUsage(THREE.DynamicDrawUsage);
+      opacityAttr.setUsage(THREE.DynamicDrawUsage);
+
+      instGeom.setAttribute('aOffset', offsetAttr);
+      instGeom.setAttribute('aColor', colorAttr);
+      instGeom.setAttribute('aScale3', scaleAttr);
+      instGeom.setAttribute('aQuat', quatAttr);
+      instGeom.setAttribute('aOpacity', opacityAttr);
       instGeom.instanceCount = count;
 
-      const baseAlpha = customSplat ? 0.86 : 0.7;
+      const baseAlpha = customSplat ? 0.9 : 0.75;
       const scaleMult = customSplat ? 1.55 : 1.75;
       const mat = new THREE.ShaderMaterial({
         uniforms: {
@@ -942,33 +1015,77 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           attribute vec3 aOffset;
           attribute vec3 aColor;
           attribute vec3 aScale3;
+          attribute vec4 aQuat;
+          attribute float aOpacity;
           varying vec3 vColor;
           varying vec2 vQuad;
+          varying float vOpacity;
           uniform float uScaleMult;
+
+          mat3 quatToMat3(vec4 q) {
+            float w = q.x;
+            float x = q.y;
+            float y = q.z;
+            float z = q.w;
+            float xx = x * x;
+            float yy = y * y;
+            float zz = z * z;
+            float xy = x * y;
+            float xz = x * z;
+            float yz = y * z;
+            float wx = w * x;
+            float wy = w * y;
+            float wz = w * z;
+            return mat3(
+              1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz),       2.0 * (xz - wy),
+              2.0 * (xy - wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx),
+              2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (xx + yy)
+            );
+          }
+
           void main() {
             vColor = aColor;
             vQuad = position.xy;
+            vOpacity = aOpacity;
 
-            // Project 3D anisotropic Gaussian axes into view-space billboard extents
+            // Project 3D rotated anisotropic Gaussian ellipsoid into view-space 2D covariance
             vec4 mvCenter = modelViewMatrix * vec4(aOffset, 1.0);
-            vec3 viewRight = vec3(modelViewMatrix[0][0], modelViewMatrix[1][0], modelViewMatrix[2][0]);
-            vec3 viewUp    = vec3(modelViewMatrix[0][1], modelViewMatrix[1][1], modelViewMatrix[2][1]);
-            float rx = length(vec3(viewRight.x * aScale3.x, viewRight.y * aScale3.y, viewRight.z * aScale3.z));
-            float ry = length(vec3(viewUp.x * aScale3.x, viewUp.y * aScale3.y, viewUp.z * aScale3.z));
+            mat3 rotMat = quatToMat3(aQuat);
+            mat3 T = mat3(modelViewMatrix) * rotMat;
+            vec3 t0 = T[0] * aScale3.x;
+            vec3 t1 = T[1] * aScale3.y;
+            vec3 t2 = T[2] * aScale3.z;
 
-            mvCenter.xy += position.xy * vec2(max(0.035, rx), max(0.035, ry)) * uScaleMult;
+            float cxx = t0.x * t0.x + t1.x * t1.x + t2.x * t2.x;
+            float cxy = t0.x * t0.y + t1.x * t1.y + t2.x * t2.y;
+            float cyy = t0.y * t0.y + t1.y * t1.y + t2.y * t2.y;
+            float mid = 0.5 * (cxx + cyy);
+            float det = cxx * cyy - cxy * cxy;
+            float disc = sqrt(max(1e-6, mid * mid - det));
+            float l1 = max(0.0012, mid + disc);
+            float l2 = max(0.0012, mid - disc);
+            float r1 = max(0.035, sqrt(l1)) * uScaleMult;
+            float r2 = max(0.035, sqrt(l2)) * uScaleMult;
+
+            vec2 eigDir = abs(cxy) > 1e-6
+              ? normalize(vec2(cxy, l1 - cxx))
+              : (cxx >= cyy ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+            vec2 eigPerp = vec2(-eigDir.y, eigDir.x);
+
+            mvCenter.xy += position.x * r1 * eigDir + position.y * r2 * eigPerp;
             gl_Position = projectionMatrix * mvCenter;
           }
         `,
         fragmentShader: `
           varying vec3 vColor;
           varying vec2 vQuad;
+          varying float vOpacity;
           uniform float uOpacity;
           void main() {
             float r2 = dot(vQuad, vQuad);
             if (r2 > 1.0) discard;
             float gauss = exp(-r2 * 3.1);
-            gl_FragColor = vec4(vColor, gauss * uOpacity);
+            gl_FragColor = vec4(vColor, gauss * uOpacity * vOpacity);
           }
         `,
         transparent: true,
@@ -978,6 +1095,64 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       const splatMesh = new THREE.Mesh(instGeom, mat);
       splatMesh.frustumCulled = false;
       splatGroup.add(splatMesh);
+
+      // Pre-allocated camera back-to-front depth sorter (re-sorts when camera moves > 0.5m world)
+      const sortOrder = new Int32Array(count);
+      const sortDistSq = new Float32Array(count);
+      for (let i = 0; i < count; i++) sortOrder[i] = i;
+      const lastSortCamPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+
+      splatSorter = (force = false) => {
+        if (!stateRef.current.splatVisible) return;
+        if (!force && camera.position.distanceToSquared(lastSortCamPos) < 0.25) return;
+        lastSortCamPos.copy(camera.position);
+
+        const cx = camera.position.x;
+        const cy = camera.position.y;
+        const cz = camera.position.z;
+        for (let i = 0; i < count; i++) {
+          const dx = srcPos[i * 3] - cx;
+          const dy = srcPos[i * 3 + 1] - cy;
+          const dz = srcPos[i * 3 + 2] - cz;
+          sortDistSq[i] = dx * dx + dy * dy + dz * dz;
+          sortOrder[i] = i;
+        }
+        sortOrder.sort((a, b) => sortDistSq[b] - sortDistSq[a]);
+
+        for (let k = 0; k < count; k++) {
+          const idx = sortOrder[k];
+          const k3 = k * 3;
+          const i3 = idx * 3;
+          dstPos[k3] = srcPos[i3];
+          dstPos[k3 + 1] = srcPos[i3 + 1];
+          dstPos[k3 + 2] = srcPos[i3 + 2];
+
+          dstCol[k3] = srcCol[i3];
+          dstCol[k3 + 1] = srcCol[i3 + 1];
+          dstCol[k3 + 2] = srcCol[i3 + 2];
+
+          dstScale[k3] = srcScale[i3];
+          dstScale[k3 + 1] = srcScale[i3 + 1];
+          dstScale[k3 + 2] = srcScale[i3 + 2];
+
+          const k4 = k * 4;
+          const i4 = idx * 4;
+          dstQuat[k4] = srcQuat[i4];
+          dstQuat[k4 + 1] = srcQuat[i4 + 1];
+          dstQuat[k4 + 2] = srcQuat[i4 + 2];
+          dstQuat[k4 + 3] = srcQuat[i4 + 3];
+
+          dstOpacity[k] = srcOpacity[idx];
+        }
+
+        offsetAttr.needsUpdate = true;
+        colorAttr.needsUpdate = true;
+        scaleAttr.needsUpdate = true;
+        quatAttr.needsUpdate = true;
+        opacityAttr.needsUpdate = true;
+      };
+
+      splatSorter(true);
     };
 
     // Update SAM visibility, RF Beams, Video Frustum, Drone Pose, Boresight Laser & Asset Highlight
@@ -1301,6 +1476,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         if (targetReticle.visible) {
           targetReticle.lookAt(camera.position);
         }
+        splatSorter?.(false);
 
         renderer.render(scene, camera);
         projectRingTags();

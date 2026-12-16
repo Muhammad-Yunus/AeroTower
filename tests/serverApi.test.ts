@@ -1,0 +1,250 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+describe('Aero Tower Express SQLite & Media API Integration', () => {
+  let tmpDir = '';
+  let server: http.Server | null = null;
+  let baseUrl = '';
+  let authToken = '';
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aerotower-api-test-'));
+    process.env.AEROTOWER_NO_LISTEN = '1';
+    process.env.AEROTOWER_API_ONLY = '1';
+    process.env.AEROTOWER_DATA_DIR = tmpDir;
+    process.env.AEROTOWER_DB_PATH = path.join(tmpDir, 'test_aerotower.db');
+
+    const { createAeroTowerApp } = await import('../server');
+    const app = await createAeroTowerApp();
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        const addr = server?.address();
+        if (addr && typeof addr === 'object') {
+          baseUrl = `http://127.0.0.1:${addr.port}`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server?.close(() => resolve()));
+    }
+    if (tmpDir && fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves health, auth status, and storage status on an empty isolated database', async () => {
+    const [healthRes, authRes, storageRes] = await Promise.all([
+      fetch(`${baseUrl}/api/health`),
+      fetch(`${baseUrl}/api/auth/status`),
+      fetch(`${baseUrl}/api/storage/status`),
+    ]);
+
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as { status: string; towersCount: number };
+    expect(health.status).toBe('ok');
+    expect(health.towersCount).toBe(0);
+
+    expect(authRes.status).toBe(200);
+    const auth = (await authRes.json()) as { authRequired: boolean; claimed: boolean };
+    expect(auth.claimed).toBe(false);
+    expect(auth.authRequired).toBe(false);
+
+    expect(storageRes.status).toBe(200);
+    const storage = (await storageRes.json()) as { backend: string };
+    expect(['local-disk', 'rustfs-s3']).toContain(storage.backend);
+  });
+
+  it('claims workspace passcode, blocks unauthenticated mutations, enforces login rate limiting, and issues Bearer session', async () => {
+    const claimRes = await fetch(`${baseUrl}/api/auth/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.10.1' },
+      body: JSON.stringify({ passcode: 'StrongTestPass#2026' }),
+    });
+    expect(claimRes.status).toBe(200);
+    const claimBody = (await claimRes.json()) as { ok: boolean; token: string; claimed: boolean };
+    expect(claimBody.ok).toBe(true);
+    expect(claimBody.claimed).toBe(true);
+    expect(typeof claimBody.token).toBe('string');
+
+    // Double-claim must fail with 409 Conflict
+    const doubleClaim = await fetch(`${baseUrl}/api/auth/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.10.2' },
+      body: JSON.stringify({ passcode: 'AnotherPass#999' }),
+    });
+    expect(doubleClaim.status).toBe(409);
+
+    // Protected mutation without token must be rejected with 401
+    const unauthPost = await fetch(`${baseUrl}/api/towers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'tw-fail', name: 'No Auth', lat: -6.2, lon: 106.8 }),
+    });
+    expect(unauthPost.status).toBe(401);
+
+    // Rate limit brute-force attempts from a single IP (12 max in window, 13th triggers 429)
+    let got429 = false;
+    for (let i = 0; i < 14; i++) {
+      const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '192.0.2.77' },
+        body: JSON.stringify({ passcode: `wrong-pass-${i}` }),
+      });
+      if (badLogin.status === 429) {
+        got429 = true;
+        expect(badLogin.headers.get('retry-after')).toBeTruthy();
+        break;
+      }
+      expect(badLogin.status).toBe(401);
+    }
+    expect(got429).toBe(true);
+
+    // Valid login from normal client IP succeeds and provides session Bearer token
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.10.1' },
+      body: JSON.stringify({ passcode: 'StrongTestPass#2026' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginBody = (await loginRes.json()) as { ok: boolean; token: string };
+    expect(loginBody.ok).toBe(true);
+    authToken = loginBody.token;
+    expect(authToken.length).toBeGreaterThan(20);
+  });
+
+  it('persists tower CRUD, snapshots, multipart media (.splat + JPEG frame + HTTP 206 Range video), and cleans artifacts on delete', async () => {
+    const authHeaders = { Authorization: `Bearer ${authToken}` };
+    const towerId = 'tw-api-01';
+
+    // 1. Create tower
+    const createRes = await fetch(`${baseUrl}/api/towers`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: towerId,
+        code: 'API-01',
+        name: 'API Integration Tower',
+        region: 'Jakarta',
+        address: 'Jl. Gatot Subroto',
+        lat: -6.22,
+        lon: 106.82,
+        structureType: 'SST 4-Leg',
+        heightMeters: 64,
+        ringCount: 16,
+        groundElevationMsl: 6,
+        lastAuditAt: '2026-12-16T10:00:00Z',
+        opnameProgress: 95,
+        rfVerifiedProgress: 100,
+        assets: [
+          {
+            id: 'a1',
+            towerId,
+            type: 'Sectoral Antenna',
+            ringNumber: 14,
+            heightMeters: 56,
+            azimuth: 120,
+            mechanicalTilt: 2,
+            electricalTilt: 4,
+            operatorId: 'op-1',
+            rat: '5G NR',
+            band: 'n40',
+            frequencyLabel: '2300 MHz',
+            arfcn: 465210,
+            pci: 101,
+            peakRsrp: -53.2,
+            confidence: 0.96,
+            auditStatus: 'Verified',
+            mountAngleDeg: 120,
+            radialOffset: 2.0,
+          },
+        ],
+        flightFrames: [],
+      }),
+    });
+    expect(createRes.status).toBe(200);
+
+    // 2. Snapshot audit history
+    const snapRes = await fetch(`${baseUrl}/api/towers/${towerId}/snapshots`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceLabel: 'Integration Snapshot' }),
+    });
+    expect(snapRes.status).toBe(200);
+    const snapBody = (await snapRes.json()) as { ok: boolean; snapshots: Array<{ id: string }> };
+    expect(snapBody.ok).toBe(true);
+    expect(snapBody.snapshots.length).toBe(1);
+
+    // 3. Multipart upload: video + 32-byte .splat + JPEG frame
+    const fd = new FormData();
+    const fakeVideoBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09]);
+    const fakeSplatBytes = new Uint8Array(32);
+    fakeSplatBytes[27] = 230;
+    fakeSplatBytes[28] = 255;
+    fakeSplatBytes[29] = 128;
+    fakeSplatBytes[30] = 128;
+    fakeSplatBytes[31] = 128;
+    const fakeFrameBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+
+    fd.append('video', new Blob([fakeVideoBytes], { type: 'video/mp4' }), 'drone_scan.mp4');
+    fd.append('splat', new Blob([fakeSplatBytes], { type: 'application/octet-stream' }), `${towerId}.splat`);
+    fd.append('frames', new Blob([fakeFrameBytes], { type: 'image/jpeg' }), 'frame_0.jpg');
+    fd.append('frameIndices', JSON.stringify([0]));
+
+    const uploadRes = await fetch(`${baseUrl}/api/towers/${towerId}/media-upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: fd,
+    });
+    expect(uploadRes.status).toBe(200);
+    const uploadJson = (await uploadRes.json()) as { ok: boolean; framePreviews: Record<string, string> };
+    expect(uploadJson.ok).toBe(true);
+    expect(uploadJson.framePreviews['0']).toBe(`/api/towers/${towerId}/frames/0`);
+
+    // 4. Verify .splat binary, frame image, and HTTP 206 Byte-Range streaming on video
+    const splatRes = await fetch(`${baseUrl}/api/towers/${towerId}/cloud.splat`);
+    expect(splatRes.status).toBe(200);
+    expect((await splatRes.arrayBuffer()).byteLength).toBe(32);
+
+    const frameRes = await fetch(`${baseUrl}/api/towers/${towerId}/frames/0`);
+    expect(frameRes.status).toBe(200);
+    expect((await frameRes.arrayBuffer()).byteLength).toBe(4);
+
+    const rangeRes = await fetch(`${baseUrl}/api/towers/${towerId}/video`, {
+      headers: { Range: 'bytes=2-6' },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('content-range')).toBe('bytes 2-6/10');
+    const slice = new Uint8Array(await rangeRes.arrayBuffer());
+    expect(Array.from(slice)).toEqual([0x02, 0x03, 0x04, 0x05, 0x06]);
+
+    // 5. Delete tower and verify media files are cleaned from disk and endpoints return 404
+    const delRes = await fetch(`${baseUrl}/api/towers/${towerId}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    expect(delRes.status).toBe(200);
+
+    const missingVideo = await fetch(`${baseUrl}/api/towers/${towerId}/video`);
+    expect(missingVideo.status).toBe(404);
+
+    // 6. Workspace clear confirmation header enforcement + clear verification
+    const clearNoHdr = await fetch(`${baseUrl}/api/workspace/clear`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(clearNoHdr.status).toBe(400);
+
+    const clearOk = await fetch(`${baseUrl}/api/workspace/clear`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'X-Confirm-Clear': 'true' },
+    });
+    expect(clearOk.status).toBe(200);
+  });
+});

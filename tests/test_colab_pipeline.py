@@ -64,16 +64,23 @@ class TestColabFusionAndStorage(unittest.TestCase):
         )
         self.assertGreater(cloud["pointCount"], 500)
         self.assertEqual(cloud["scales"].shape, (cloud["pointCount"], 3))
+        self.assertEqual(cloud["quats"].shape, (cloud["pointCount"], 4))
+        self.assertEqual(cloud["opacities"].shape, (cloud["pointCount"],))
 
         splat_bytes = fp.encode_splat_binary(
-            cloud["positions"], cloud["colors"], cloud["scales"]
+            cloud["positions"],
+            cloud["colors"],
+            cloud["scales"],
+            cloud.get("quats"),
+            cloud.get("opacities"),
         )
         self.assertEqual(len(splat_bytes), cloud["pointCount"] * 32)
-        x, y, z, sx, sy, sz, r, g, b, a = struct.unpack("<6f4B", splat_bytes[:28])
+        x, y, z, sx, sy, sz, r, g, b, a, qw, qx, qy, qz = struct.unpack("<6f8B", splat_bytes[:32])
         self.assertGreater(sx, 0.0)
         self.assertGreater(sy, 0.0)
         self.assertGreater(sz, 0.0)
-        self.assertEqual(a, 235)
+        self.assertGreater(a, 100)
+        self.assertGreater(qw, 200)
 
         ply_bytes = fp.encode_ply_text(cloud["positions"], cloud["colors"]).decode("utf-8")
         self.assertIn("format ascii 1.0", ply_bytes)

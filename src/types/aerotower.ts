@@ -102,6 +102,8 @@ export interface SplatPointCloud {
   positions: Float32Array;
   colors: Float32Array;
   scales?: Float32Array;
+  quats?: Float32Array;
+  opacities?: Float32Array;
   pointCount: number;
   source: 'video-3dgs' | 'uploaded-file' | 'photogrammetry';
   sourceName: string;

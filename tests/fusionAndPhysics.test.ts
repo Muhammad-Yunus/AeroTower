@@ -89,6 +89,20 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
       sourceName: 'unit-test.srt',
     });
 
+    const count = splat.pointCount;
+    const customQuats = new Float32Array(count * 4);
+    const customOpacities = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      // Normalized 45-deg Y-axis rotation quaternion (w=cos(22.5°), y=sin(22.5°))
+      customQuats[i * 4] = 0.9239;
+      customQuats[i * 4 + 1] = 0;
+      customQuats[i * 4 + 2] = 0.3827;
+      customQuats[i * 4 + 3] = 0;
+      customOpacities[i] = i % 2 === 0 ? 0.8 : 0.45;
+    }
+    splat.quats = customQuats;
+    splat.opacities = customOpacities;
+
     expect(splat.pointCount).toBeGreaterThan(500);
     expect(splat.scales?.length).toBe(splat.pointCount * 3);
 
@@ -99,6 +113,12 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(parsed).not.toBeNull();
     expect(parsed!.positions.length / 3).toBe(splat.pointCount);
     expect(parsed!.scales?.length).toBe(splat.pointCount * 3);
+    expect(parsed!.quats?.length).toBe(splat.pointCount * 4);
+    expect(parsed!.opacities?.length).toBe(splat.pointCount);
+    expect(parsed!.quats![0]).toBeCloseTo(0.9239, 1);
+    expect(parsed!.quats![2]).toBeCloseTo(0.3827, 1);
+    expect(parsed!.opacities![0]).toBeCloseTo(0.8, 1);
+    expect(parsed!.opacities![1]).toBeCloseTo(0.45, 1);
 
     const ply = encodePlyText(splat);
     expect(ply).toContain('format ascii 1.0');

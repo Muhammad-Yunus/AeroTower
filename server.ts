@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -16,10 +19,10 @@ import multer from 'multer';
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.AEROTOWER_DATA_DIR || path.join(process.cwd(), 'data'));
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const TMP_UPLOAD_DIR = path.resolve(DATA_DIR, 'tmp_uploads');
-const DB_PATH = path.resolve(DATA_DIR, 'aerotower.db');
+const DB_PATH = path.resolve(process.env.AEROTOWER_DB_PATH || path.join(DATA_DIR, 'aerotower.db'));
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -296,6 +299,29 @@ function requireMutationAuth(req: Request, res: Response, next: NextFunction) {
   return next();
 }
 
+function createAuthRateLimiter(maxAttempts = 12, windowMs = 5 * 60 * 1000) {
+  const hits = new Map<string, number[]>();
+  return {
+    check(ip: string): { allowed: boolean; retryAfterSec: number } {
+      const now = Date.now();
+      const recent = (hits.get(ip) || []).filter((t) => now - t < windowMs);
+      if (recent.length >= maxAttempts) {
+        const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+        hits.set(ip, recent);
+        return { allowed: false, retryAfterSec };
+      }
+      recent.push(now);
+      hits.set(ip, recent);
+      return { allowed: true, retryAfterSec: 0 };
+    },
+    clear(ip: string) {
+      hits.delete(ip);
+    },
+  };
+}
+
+const authRateLimiter = createAuthRateLimiter(12, 5 * 60 * 1000);
+
 // ---------- RustFS / S3-Compatible Object Storage Adapter ----------
 
 class RustFSAdapter {
@@ -415,9 +441,118 @@ class RustFSAdapter {
       return null;
     }
   }
+
+  async headObjectSize(key: string): Promise<number | null> {
+    if (!key) return null;
+    const client = this.getClient();
+    if (!client) return null;
+    try {
+      const resp = await client.send(
+        new HeadObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        })
+      );
+      return typeof resp.ContentLength === 'number' ? resp.ContentLength : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getObjectRangeStream(
+    key: string,
+    rangeHeader?: string
+  ): Promise<{ stream: Readable; contentLength?: number; contentRange?: string } | null> {
+    if (!key) return null;
+    const client = this.getClient();
+    if (!client) return null;
+    try {
+      const resp = await client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
+        })
+      );
+      if (!resp.Body) return null;
+      const nodeStream =
+        resp.Body instanceof Readable
+          ? resp.Body
+          : Readable.fromWeb(resp.Body.transformToWebStream() as Parameters<typeof Readable.fromWeb>[0]);
+      return {
+        stream: nodeStream,
+        contentLength: resp.ContentLength,
+        contentRange: resp.ContentRange,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteObject(key: string): Promise<boolean> {
+    if (!key) return false;
+    const client = this.getClient();
+    if (!client) return false;
+    try {
+      await client.send(
+        new DeleteObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 const rustfs = new RustFSAdapter();
+
+function parseByteRange(rangeHeader: string | undefined, totalSize: number): { start: number; end: number } | null {
+  if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
+  const spec = rangeHeader.slice(6).split(',')[0].trim();
+  const [startStr, endStr] = spec.split('-');
+  let start = startStr ? Number(startStr) : NaN;
+  let end = endStr ? Number(endStr) : NaN;
+  if (!Number.isFinite(start) && Number.isFinite(end)) {
+    const suffixLen = Math.max(1, end);
+    start = Math.max(0, totalSize - suffixLen);
+    end = totalSize - 1;
+  } else {
+    if (!Number.isFinite(start)) start = 0;
+    if (!Number.isFinite(end) || end >= totalSize) end = totalSize - 1;
+  }
+  if (start < 0 || start > end || start >= totalSize) return null;
+  return { start, end };
+}
+
+async function cleanupTowerMediaArtifacts(mediaRow: Record<string, unknown> | undefined) {
+  if (!mediaRow) return;
+  const localPaths = [mediaRow.splat_path, mediaRow.video_path].map((v) => String(v || ''));
+  const s3Keys = [mediaRow.rustfs_splat_key, mediaRow.rustfs_video_key].map((v) => String(v || ''));
+
+  try {
+    const frameKeys = JSON.parse(String(mediaRow.frame_keys_json || '{}')) as Record<string, string>;
+    Object.values(frameKeys).forEach((ref) => {
+      if (ref.startsWith('disk:')) localPaths.push(ref.slice(5));
+      else if (ref.startsWith('s3:')) s3Keys.push(ref.slice(3));
+    });
+  } catch {
+    // ignore malformed frame_keys_json
+  }
+
+  for (const p of localPaths) {
+    if (p && p.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(p)) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  await Promise.all(s3Keys.filter(Boolean).map((k) => rustfs.deleteObject(k)));
+}
 
 // ---------- Database Query Helpers ----------
 
@@ -689,7 +824,7 @@ function cleanupTempFiles(files: Express.Multer.File[]) {
   }
 }
 
-async function startServer() {
+async function buildExpressApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '16mb' }));
@@ -721,6 +856,14 @@ async function startServer() {
   });
 
   app.post('/api/auth/claim', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'local';
+    const rl = authRateLimiter.check(clientIp);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many authentication attempts. Try again in ${rl.retryAfterSec}s.`,
+      });
+    }
     const policy = getAuthPolicy();
     if (policy.envConfigured || policy.claimed) {
       return res.status(409).json({
@@ -731,6 +874,7 @@ async function startServer() {
     if (passcode.length < 6) {
       return res.status(400).json({ error: 'Workspace passcode must be at least 6 characters.' });
     }
+    authRateLimiter.clear(clientIp);
     const hash = hashPasscode(passcode);
     const nowIso = new Date().toISOString();
     const current = getSettingsRow();
@@ -755,8 +899,17 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'local';
+    const rl = authRateLimiter.check(clientIp);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many login attempts. Try again in ${rl.retryAfterSec}s.`,
+      });
+    }
     const policy = getAuthPolicy();
     if (!policy.authRequired) {
+      authRateLimiter.clear(clientIp);
       const session = signSessionToken();
       return res.json({ ok: true, ...session });
     }
@@ -764,6 +917,7 @@ async function startServer() {
     if (!verifyWorkspacePasscode(passcode)) {
       return res.status(401).json({ error: 'Invalid workspace passcode or API key.' });
     }
+    authRateLimiter.clear(clientIp);
     const session = signSessionToken();
     return res.json({ ok: true, ...session });
   });
@@ -829,13 +983,15 @@ async function startServer() {
     res.json({ ok: true, selectedTowerId, pipelineConfig: nextPipelineConfig, profile });
   });
 
-  app.post('/api/workspace/clear', requireMutationAuth, (req: Request, res: Response) => {
-    const policy = getAuthPolicy();
-    if (!policy.authRequired && String(req.headers['x-confirm-clear'] || '') !== 'true') {
+  app.post('/api/workspace/clear', requireMutationAuth, async (req: Request, res: Response) => {
+    if (String(req.headers['x-confirm-clear'] || '') !== 'true') {
       return res.status(400).json({
         error: 'Explicit confirmation header (X-Confirm-Clear: true) is required to clear workspace records.',
       });
     }
+    const mediaRows = db.prepare('SELECT * FROM tower_media').all() as Record<string, unknown>[];
+    await Promise.all(mediaRows.map((row) => cleanupTowerMediaArtifacts(row)));
+
     db.exec(`
       DELETE FROM towers;
       DELETE FROM tower_media;
@@ -845,13 +1001,15 @@ async function startServer() {
       DELETE FROM audit_snapshots;
       UPDATE workspace_settings SET selected_tower_id = '' WHERE id = 'default';
     `);
-    try {
-      for (const f of fs.readdirSync(MEDIA_DIR)) {
-        const target = resolveConfinedPath(MEDIA_DIR, f);
-        if (fs.statSync(target).isFile()) fs.unlinkSync(target);
+    for (const dir of [MEDIA_DIR, TMP_UPLOAD_DIR]) {
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          const target = resolveConfinedPath(dir, f);
+          if (fs.statSync(target).isFile()) fs.unlinkSync(target);
+        }
+      } catch {
+        // ignore missing files
       }
-    } catch {
-      // ignore missing files
     }
     res.json({ ok: true });
   });
@@ -871,22 +1029,15 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/towers/:id', requireMutationAuth, (req: Request, res: Response) => {
+  app.delete('/api/towers/:id', requireMutationAuth, async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
+    const mediaRow = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    await cleanupTowerMediaArtifacts(mediaRow);
+
     db.prepare('DELETE FROM towers WHERE id = ?').run(id);
     db.prepare('DELETE FROM audit_snapshots WHERE tower_id = ?').run(id);
-    const mediaRow = db.prepare('SELECT splat_path, video_path FROM tower_media WHERE tower_id = ?').get(id) as
-      | { splat_path?: string; video_path?: string }
-      | undefined;
-    for (const p of [mediaRow?.splat_path, mediaRow?.video_path]) {
-      if (p && p.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(p)) {
-        try {
-          fs.unlinkSync(p);
-        } catch {
-          // ignore
-        }
-      }
-    }
     db.prepare('DELETE FROM tower_media WHERE tower_id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1008,10 +1159,19 @@ async function startServer() {
           const uploadedS3 = await rustfs.putObject(s3Key, videoBuf, videoUpload.mimetype || 'video/mp4');
           if (uploadedS3) {
             rustfsVideoKey = s3Key;
+            if (localVideoPath && localVideoPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(localVideoPath)) {
+              try {
+                fs.unlinkSync(localVideoPath);
+              } catch {
+                // ignore
+              }
+            }
+            localVideoPath = '';
           } else {
             const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}_video${ext}`);
             fs.writeFileSync(diskPath, videoBuf);
             localVideoPath = diskPath;
+            rustfsVideoKey = '';
           }
         }
 
@@ -1023,10 +1183,19 @@ async function startServer() {
           const uploadedS3 = await rustfs.putObject(s3Key, splatBuf, 'application/octet-stream');
           if (uploadedS3) {
             rustfsSplatKey = s3Key;
+            if (localSplatPath && localSplatPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(localSplatPath)) {
+              try {
+                fs.unlinkSync(localSplatPath);
+              } catch {
+                // ignore
+              }
+            }
+            localSplatPath = '';
           } else {
             const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}.splat`);
             fs.writeFileSync(diskPath, splatBuf);
             localSplatPath = diskPath;
+            rustfsSplatKey = '';
           }
         }
 
@@ -1135,22 +1304,64 @@ async function startServer() {
     return res.status(404).end();
   });
 
-  // Serve uploaded drone video from RustFS or confined local disk
+  // Serve uploaded drone video with HTTP Byte-Range (206 Partial Content) streaming
   app.get('/api/towers/:id/video', async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     const row = db
       .prepare('SELECT rustfs_video_key, video_path FROM tower_media WHERE tower_id = ?')
       .get(id) as { rustfs_video_key?: string; video_path?: string } | undefined;
 
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+
     if (row?.rustfs_video_key) {
-      const buf = await rustfs.getObjectBuffer(row.rustfs_video_key);
-      if (buf) {
-        res.setHeader('Content-Type', 'video/mp4');
-        return res.send(buf);
+      const totalSize = await rustfs.headObjectSize(row.rustfs_video_key);
+      if (totalSize !== null) {
+        const range = parseByteRange(rangeHeader, totalSize);
+        if (rangeHeader && !range) {
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          return res.status(416).end();
+        }
+        const s3Range = range ? `bytes=${range.start}-${range.end}` : undefined;
+        const obj = await rustfs.getObjectRangeStream(row.rustfs_video_key, s3Range);
+        if (obj) {
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', 'video/mp4');
+          if (range) {
+            res.status(206);
+            res.setHeader('Content-Range', obj.contentRange || `bytes ${range.start}-${range.end}/${totalSize}`);
+            res.setHeader('Content-Length', String(range.end - range.start + 1));
+          } else {
+            res.status(200);
+            res.setHeader('Content-Length', String(totalSize));
+          }
+          obj.stream.pipe(res);
+          return;
+        }
       }
     }
+
     if (row?.video_path && row.video_path.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(row.video_path)) {
-      return res.sendFile(row.video_path);
+      const stat = fs.statSync(row.video_path);
+      const totalSize = stat.size;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', 'video/mp4');
+
+      const range = parseByteRange(rangeHeader, totalSize);
+      if (rangeHeader && !range) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        return res.status(416).end();
+      }
+      if (range) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalSize}`);
+        res.setHeader('Content-Length', String(range.end - range.start + 1));
+        fs.createReadStream(row.video_path, { start: range.start, end: range.end }).pipe(res);
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Length', String(totalSize));
+      fs.createReadStream(row.video_path).pipe(res);
+      return;
     }
     return res.status(404).json({ error: 'Drone video stream not found' });
   });
@@ -1441,14 +1652,14 @@ async function startServer() {
   });
 
   // Dev Vite middleware or Production Static Build
-  if (!IS_PROD) {
+  if (!IS_PROD && process.env.AEROTOWER_API_ONLY !== '1') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (IS_PROD && process.env.AEROTOWER_API_ONLY !== '1') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.use((_req: Request, res: Response) => {
@@ -1456,9 +1667,20 @@ async function startServer() {
     });
   }
 
+  return app;
+}
+
+export async function createAeroTowerApp() {
+  return buildExpressApp();
+}
+
+async function startServer() {
+  const app = await buildExpressApp();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Aero Tower full-stack server running at http://localhost:${PORT}`);
   });
 }
 
-startServer();
+if (process.env.AEROTOWER_NO_LISTEN !== '1') {
+  startServer();
+}

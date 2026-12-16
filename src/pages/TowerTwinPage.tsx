@@ -210,6 +210,8 @@ export const TowerTwinPage: React.FC = () => {
         positions: parsed.positions,
         colors: parsed.colors,
         ...(parsed.scales ? { scales: parsed.scales } : {}),
+        ...(parsed.quats ? { quats: parsed.quats } : {}),
+        ...(parsed.opacities ? { opacities: parsed.opacities } : {}),
         pointCount: parsed.positions.length / 3,
         source: 'uploaded-file',
         sourceName: file.name,
@@ -257,6 +259,8 @@ export const TowerTwinPage: React.FC = () => {
                     positions: activeMedia.splat.positions,
                     colors: activeMedia.splat.colors,
                     scales: activeMedia.splat.scales,
+                    quats: activeMedia.splat.quats,
+                    opacities: activeMedia.splat.opacities,
                   }
                 : null
             }

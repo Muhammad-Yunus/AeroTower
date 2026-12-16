@@ -590,7 +590,7 @@ def _pytorch_refine_gaussians(
     base_r: float = 1.45,
     top_r: float = 0.55,
     cam_views: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
     """
     Runs differentiable 3D Gaussian optimization:
     - When CUDA + gsplat + RGB keyframes are ready: executes gsplat.rasterization photometric L1 training.
@@ -598,9 +598,12 @@ def _pytorch_refine_gaussians(
     """
     n_pts = len(positions)
     default_scales = np.full((n_pts, 3), 0.085, dtype=np.float32)
+    default_quats = np.zeros((n_pts, 4), dtype=np.float32)
+    default_quats[:, 0] = 1.0
+    default_opacities = np.full((n_pts,), 0.92, dtype=np.float32)
 
     if not HAS_TORCH or n_pts < 32:
-        return positions, colors, default_scales, "photogrammetry-3dgs"
+        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pts = torch.tensor(positions, dtype=torch.float32, device=device)
@@ -614,7 +617,7 @@ def _pytorch_refine_gaussians(
     cols = cols[mask]
 
     if len(pts) < 16:
-        return positions, colors, default_scales, "photogrammetry-3dgs"
+        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs"
 
     # Full differentiable gsplat photometric pass when CUDA + gsplat + RGB keyframes exist
     if HAS_GSPLAT and gsplat is not None and torch.cuda.is_available() and cam_views:
@@ -655,6 +658,7 @@ def _pytorch_refine_gaussians(
                     [
                         {"params": [means], "lr": 0.008},
                         {"params": [log_scales], "lr": 0.015},
+                        {"params": [quats], "lr": 0.01},
                         {"params": [rgb_logits], "lr": 0.02},
                         {"params": [opacities], "lr": 0.02},
                     ]
@@ -682,7 +686,9 @@ def _pytorch_refine_gaussians(
                 refined_pos = means.detach().cpu().numpy().astype(np.float32)
                 refined_col = torch.sigmoid(rgb_logits).detach().cpu().numpy().astype(np.float32)
                 refined_scales = torch.exp(torch.clamp(log_scales, math.log(0.03), math.log(0.24))).detach().cpu().numpy().astype(np.float32)
-                return refined_pos, refined_col, refined_scales, "gsplat-photometric-cuda"
+                refined_quats = (quats / (quats.norm(dim=-1, keepdim=True) + 1e-6)).detach().cpu().numpy().astype(np.float32)
+                refined_opacities = torch.sigmoid(opacities).detach().cpu().numpy().astype(np.float32)
+                return refined_pos, refined_col, refined_scales, refined_quats, refined_opacities, "gsplat-photometric-cuda"
         except Exception:
             pass
 
@@ -721,8 +727,11 @@ def _pytorch_refine_gaussians(
         except Exception:
             pass
 
+    fallback_quats = np.zeros((len(refined_pos), 4), dtype=np.float32)
+    fallback_quats[:, 0] = 1.0
+    fallback_opacities = np.full((len(refined_pos),), 0.92, dtype=np.float32)
     mode = "pytorch-cuda-3dgs" if torch.cuda.is_available() else "pytorch-cpu-3dgs"
-    return refined_pos, refined_col, scales, mode
+    return refined_pos, refined_col, scales, fallback_quats, fallback_opacities, mode
 
 
 def _camera_pose_basis(
@@ -878,7 +887,7 @@ def reconstruct_3dgs_splats(
     pos_np = np.array(pos_rows, dtype=np.float32)
     col_np = np.array(col_rows, dtype=np.float32)
 
-    pos_np, col_np, scales_np, gsplat_mode = _pytorch_refine_gaussians(
+    pos_np, col_np, scales_np, quats_np, opacities_np, gsplat_mode = _pytorch_refine_gaussians(
         pos_np, col_np, height_meters, base_r=base_r, top_r=top_r, cam_views=cam_views
     )
 
@@ -886,6 +895,8 @@ def reconstruct_3dgs_splats(
         "positions": pos_np,
         "colors": col_np,
         "scales": scales_np,
+        "quats": quats_np,
+        "opacities": opacities_np,
         "gsplatMode": gsplat_mode,
         "pointCount": int(len(pos_np)),
         "source": "video-3dgs" if video_frames else "photogrammetry",
@@ -895,9 +906,13 @@ def reconstruct_3dgs_splats(
 
 
 def encode_splat_binary(
-    positions: np.ndarray, colors: np.ndarray, scales: Optional[np.ndarray] = None
+    positions: np.ndarray,
+    colors: np.ndarray,
+    scales: Optional[np.ndarray] = None,
+    quats: Optional[np.ndarray] = None,
+    opacities: Optional[np.ndarray] = None,
 ) -> bytes:
-    """Packs standard 32-byte Gaussian Splatting binary format (.splat) with anisotropic scales."""
+    """Packs standard 32-byte Gaussian Splatting binary format (.splat) with scales, quaternions, and opacity."""
     buf = io.BytesIO()
     for i in range(len(positions)):
         x, y, z = float(positions[i, 0]), float(positions[i, 1]), float(positions[i, 2])
@@ -907,7 +922,15 @@ def encode_splat_binary(
         r = int(np.clip(colors[i, 0] * 255.0, 0, 255))
         g = int(np.clip(colors[i, 1] * 255.0, 0, 255))
         b = int(np.clip(colors[i, 2] * 255.0, 0, 255))
-        buf.write(struct.pack("<6f8B", x, y, z, sx, sy, sz, r, g, b, 235, 255, 128, 128, 128))
+        a = int(np.clip((float(opacities[i]) if opacities is not None else 0.92) * 255.0, 1, 255))
+        if quats is not None:
+            qw = int(np.clip(round(float(quats[i, 0]) * 128.0 + 128.0), 0, 255))
+            qx = int(np.clip(round(float(quats[i, 1]) * 128.0 + 128.0), 0, 255))
+            qy = int(np.clip(round(float(quats[i, 2]) * 128.0 + 128.0), 0, 255))
+            qz = int(np.clip(round(float(quats[i, 3]) * 128.0 + 128.0), 0, 255))
+        else:
+            qw, qx, qy, qz = 255, 128, 128, 128
+        buf.write(struct.pack("<6f8B", x, y, z, sx, sy, sz, r, g, b, a, qw, qx, qy, qz))
     return buf.getvalue()
 
 

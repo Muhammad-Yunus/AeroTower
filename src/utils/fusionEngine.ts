@@ -1201,11 +1201,19 @@ export function parsePointCloudFile(
   buffer: ArrayBuffer,
   filename: string,
   targetTowerHeightM = 64
-): { positions: Float32Array; colors: Float32Array; scales?: Float32Array } | null {
+): {
+  positions: Float32Array;
+  colors: Float32Array;
+  scales?: Float32Array;
+  quats?: Float32Array;
+  opacities?: Float32Array;
+} | null {
   const lower = filename.toLowerCase();
   let positions: Float32Array | null = null;
   let colors: Float32Array | null = null;
   let scales: Float32Array | null = null;
+  let quats: Float32Array | null = null;
+  let opacities: Float32Array | null = null;
 
   if (lower.endsWith('.splat')) {
     const count = Math.min(24000, Math.floor(buffer.byteLength / 32));
@@ -1214,6 +1222,8 @@ export function parsePointCloudFile(
     positions = new Float32Array(count * 3);
     colors = new Float32Array(count * 3);
     scales = new Float32Array(count * 3);
+    quats = new Float32Array(count * 4);
+    opacities = new Float32Array(count);
     for (let i = 0; i < count; i++) {
       const off = i * 32;
       positions[i * 3] = view.getFloat32(off, true);
@@ -1228,6 +1238,28 @@ export function parsePointCloudFile(
       colors[i * 3] = view.getUint8(off + 24) / 255;
       colors[i * 3 + 1] = view.getUint8(off + 25) / 255;
       colors[i * 3 + 2] = view.getUint8(off + 26) / 255;
+      opacities[i] = Math.min(1, Math.max(0.05, view.getUint8(off + 27) / 255));
+
+      let qw = (view.getUint8(off + 28) - 128) / 128;
+      let qx = (view.getUint8(off + 29) - 128) / 128;
+      let qy = (view.getUint8(off + 30) - 128) / 128;
+      let qz = (view.getUint8(off + 31) - 128) / 128;
+      const qNorm = Math.hypot(qw, qx, qy, qz);
+      if (qNorm > 1e-4) {
+        qw /= qNorm;
+        qx /= qNorm;
+        qy /= qNorm;
+        qz /= qNorm;
+      } else {
+        qw = 1;
+        qx = 0;
+        qy = 0;
+        qz = 0;
+      }
+      quats[i * 4] = qw;
+      quats[i * 4 + 1] = qx;
+      quats[i * 4 + 2] = qy;
+      quats[i * 4 + 3] = qz;
     }
   } else if (lower.endsWith('.ply')) {
     const text = new TextDecoder().decode(buffer.slice(0, Math.min(buffer.byteLength, 4000000)));
@@ -1302,7 +1334,13 @@ export function parsePointCloudFile(
     }
   }
 
-  return { positions, colors, ...(scales ? { scales } : {}) };
+  return {
+    positions,
+    colors,
+    ...(scales ? { scales } : {}),
+    ...(quats ? { quats } : {}),
+    ...(opacities ? { opacities } : {}),
+  };
 }
 
 /**
@@ -1323,11 +1361,32 @@ export function encodeSplatBinary(splat: SplatPointCloud): Uint8Array {
     view.setUint8(off + 24, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255))));
     view.setUint8(off + 25, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255))));
     view.setUint8(off + 26, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255))));
-    view.setUint8(off + 27, 235);
-    view.setUint8(off + 28, 255);
-    view.setUint8(off + 29, 128);
-    view.setUint8(off + 30, 128);
-    view.setUint8(off + 31, 128);
+    const alpha = splat.opacities && Number.isFinite(splat.opacities[i]) ? splat.opacities[i] : 0.92;
+    view.setUint8(off + 27, Math.min(255, Math.max(0, Math.round(alpha * 255))));
+
+    let qw = 1, qx = 0, qy = 0, qz = 0;
+    if (splat.quats && splat.quats.length >= i * 4 + 4) {
+      qw = splat.quats[i * 4];
+      qx = splat.quats[i * 4 + 1];
+      qy = splat.quats[i * 4 + 2];
+      qz = splat.quats[i * 4 + 3];
+      const qNorm = Math.hypot(qw, qx, qy, qz);
+      if (qNorm > 1e-4) {
+        qw /= qNorm;
+        qx /= qNorm;
+        qy /= qNorm;
+        qz /= qNorm;
+      } else {
+        qw = 1;
+        qx = 0;
+        qy = 0;
+        qz = 0;
+      }
+    }
+    view.setUint8(off + 28, Math.min(255, Math.max(0, Math.round(qw * 128 + 128))));
+    view.setUint8(off + 29, Math.min(255, Math.max(0, Math.round(qx * 128 + 128))));
+    view.setUint8(off + 30, Math.min(255, Math.max(0, Math.round(qy * 128 + 128))));
+    view.setUint8(off + 31, Math.min(255, Math.max(0, Math.round(qz * 128 + 128))));
   }
   return new Uint8Array(buf);
 }

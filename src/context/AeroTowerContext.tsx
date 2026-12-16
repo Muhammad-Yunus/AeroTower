@@ -51,6 +51,9 @@ export interface FullFusionParams {
   customSplat?: SplatPointCloud | null;
   timeDriftSec: number;
   datumM: number;
+  signal?: AbortSignal;
+  onUploadProgress?: (pct: number) => void;
+  onJobCreated?: (jobId: string) => void;
   onStageProgress?: (stepIndex: number, detail: string) => void;
 }
 
@@ -84,6 +87,7 @@ interface AeroTowerContextValue {
   autoTagRawLogs: (datumOffsetM?: number) => number;
   applyTaggedLogsToTowers: () => number;
   executeFullFusionPipeline: (params: FullFusionParams) => Promise<FusionExecutionReport>;
+  cancelColabFusionJob: (jobId: string) => Promise<void>;
   syncFromColabBackend: (overrideUrl?: string) => Promise<number>;
   clearToEmptyWorkspace: () => Promise<void>;
   exportWorkspaceBackup: () => void;
@@ -199,9 +203,69 @@ function dataUrlToBlob(dataUrl: string): Blob | null {
   return new Blob([arr], { type: mime });
 }
 
+function uploadFormDataWithProgress(
+  url: string,
+  body: FormData,
+  headers: Record<string, string>,
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
+): Promise<{ status: number; ok: boolean; text: string }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Pipeline cancelled by operator.', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    Object.entries(headers).forEach(([k, v]) => {
+      if (v) xhr.setRequestHeader(k, v);
+    });
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Pipeline cancelled by operator.', 'AbortError'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        const pct = Math.min(100, Math.max(0, Math.round((ev.loaded / Math.max(1, ev.total)) * 100)));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve({
+        status: xhr.status,
+        ok: xhr.status >= 200 && xhr.status < 300,
+        text: xhr.responseText || '',
+      });
+    };
+
+    xhr.onerror = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(new Error(`Network error uploading to ${url}`));
+    };
+
+    xhr.onabort = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(new DOMException('Pipeline cancelled by operator.', 'AbortError'));
+    };
+
+    xhr.send(body);
+  });
+}
+
 async function persistMediaToBackend(
   bundle: TowerMediaBundle,
-  videoFile?: File | null
+  videoFile?: File | null,
+  onUploadProgress?: (pct: number) => void,
+  signal?: AbortSignal
 ): Promise<Record<string, string> | undefined> {
   const { towerId, splat, framePreviews, splatPreviewUrl, samMaskUrl, rfHeatmapUrl, thumbnailUrl } =
     bundle;
@@ -245,13 +309,23 @@ async function persistMediaToBackend(
   }
 
   if (hasMultipart) {
-    const upRes = await apiFetch(`/api/towers/${encodeURIComponent(towerId)}/media-upload`, {
-      method: 'POST',
-      body: fd,
-    });
-    if (upRes.ok) {
-      const upJson = (await upRes.json()) as { framePreviews?: Record<string, string> };
-      uploadedFrameUrls = upJson.framePreviews;
+    const upRes = await uploadFormDataWithProgress(
+      `/api/towers/${encodeURIComponent(towerId)}/media-upload`,
+      fd,
+      buildAuthHeaders(),
+      onUploadProgress,
+      signal
+    );
+    if (upRes.status === 401 && _onUnauthorizedCallback) {
+      _onUnauthorizedCallback();
+    }
+    if (upRes.ok && upRes.text) {
+      try {
+        const upJson = JSON.parse(upRes.text) as { framePreviews?: Record<string, string> };
+        uploadedFrameUrls = upJson.framePreviews;
+      } catch {
+        // ignore JSON parse errors
+      }
     }
   }
 
@@ -417,47 +491,62 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }));
   }, []);
 
-  const loadSplatFromBackend = useCallback(async (towerId: string, heightMeters = 60, sourceUrl?: string) => {
-    if (!towerId || splatFetchInFlight.current.has(towerId)) return;
-    splatFetchInFlight.current.add(towerId);
-    try {
-      const targetUrl = sourceUrl || `/api/towers/${encodeURIComponent(towerId)}/cloud.splat`;
-      const res = await fetch(targetUrl);
-      if (!res.ok) return;
-      const buf = await res.arrayBuffer();
-      const parsed = parsePointCloudFile(buf, `${towerId}.splat`, heightMeters);
-      if (!parsed) return;
-      const meta = splatMetaIndex.current[towerId];
-      const splat: SplatPointCloud = {
-        positions: parsed.positions,
-        colors: parsed.colors,
-        ...(parsed.scales ? { scales: parsed.scales } : {}),
-        pointCount: parsed.positions.length / 3,
-        source: meta?.splatSource || 'photogrammetry',
-        sourceName: meta?.splatSourceName || `${towerId}.splat`,
-        generatedAt: meta?.splatGeneratedAt || '',
-      };
-      setTowerMedia((prev) => ({
-        ...prev,
-        [towerId]: {
-          ...prev[towerId],
-          towerId,
-          splat,
-        },
-      }));
-    } catch {
-      // ignore fetch abort
-    } finally {
-      splatFetchInFlight.current.delete(towerId);
-    }
-  }, []);
+  const loadSplatFromBackend = useCallback(
+    async (
+      towerId: string,
+      heightMeters = 60,
+      sourceUrl?: string,
+      headers?: Record<string, string>
+    ) => {
+      if (!towerId || splatFetchInFlight.current.has(towerId)) return;
+      splatFetchInFlight.current.add(towerId);
+      try {
+        const targetUrl = sourceUrl || `/api/towers/${encodeURIComponent(towerId)}/cloud.splat`;
+        const res = await fetch(targetUrl, headers ? { headers } : undefined);
+        if (!res.ok) return;
+        const buf = await res.arrayBuffer();
+        const parsed = parsePointCloudFile(buf, `${towerId}.splat`, heightMeters);
+        if (!parsed) return;
+        const meta = splatMetaIndex.current[towerId];
+        const splat: SplatPointCloud = {
+          positions: parsed.positions,
+          colors: parsed.colors,
+          ...(parsed.scales ? { scales: parsed.scales } : {}),
+          ...(parsed.quats ? { quats: parsed.quats } : {}),
+          ...(parsed.opacities ? { opacities: parsed.opacities } : {}),
+          pointCount: parsed.positions.length / 3,
+          source: meta?.splatSource || 'photogrammetry',
+          sourceName: meta?.splatSourceName || `${towerId}.splat`,
+          generatedAt: meta?.splatGeneratedAt || '',
+        };
+        setTowerMedia((prev) => ({
+          ...prev,
+          [towerId]: {
+            ...prev[towerId],
+            towerId,
+            splat,
+          },
+        }));
+      } catch {
+        // ignore fetch abort
+      } finally {
+        splatFetchInFlight.current.delete(towerId);
+      }
+    },
+    []
+  );
 
   const syncFromColabBackend = useCallback(
     async (overrideUrl?: string): Promise<number> => {
       const baseUrl = (overrideUrl ?? pipelineConfig.colabBackendUrl ?? '').trim().replace(/\/+$/, '');
       if (!baseUrl) return 0;
 
-      const res = await fetch(`${baseUrl}/api/towers`);
+      const colabHeaders: Record<string, string> = {};
+      if (colabApiToken.trim()) {
+        colabHeaders.Authorization = `Bearer ${colabApiToken.trim()}`;
+      }
+
+      const res = await fetch(`${baseUrl}/api/towers`, { headers: colabHeaders });
       if (!res.ok) {
         throw new Error(`Colab backend /api/towers HTTP ${res.status}`);
       }
@@ -516,7 +605,12 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         await persistMediaToBackend(mediaBundle).catch(() => undefined);
 
         if (rt.downloadSplatPath) {
-          void loadSplatFromBackend(t.id, t.heightMeters, `${baseUrl}${rt.downloadSplatPath}`);
+          void loadSplatFromBackend(
+            t.id,
+            t.heightMeters,
+            `${baseUrl}${rt.downloadSplatPath}`,
+            colabHeaders
+          );
         }
       }
 
@@ -531,7 +625,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setSelectedTowerIdState((prev) => prev || normalized[0]?.id || '');
       return normalized.length;
     },
-    [pipelineConfig.colabBackendUrl, operators, loadSplatFromBackend]
+    [pipelineConfig.colabBackendUrl, colabApiToken, operators, loadSplatFromBackend]
   );
 
   // Hydrate ALL workspace state strictly from backend SQLite on startup
@@ -1026,6 +1120,22 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return updatedAssetsCount;
   };
 
+  const cancelColabFusionJob = useCallback(
+    async (jobId: string): Promise<void> => {
+      const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
+      if (!colabUrl || !jobId) return;
+      const colabHeaders: Record<string, string> = {};
+      if (colabApiToken.trim()) {
+        colabHeaders.Authorization = `Bearer ${colabApiToken.trim()}`;
+      }
+      await fetch(`${colabUrl}/api/fusion/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: colabHeaders,
+      }).catch(() => undefined);
+    },
+    [pipelineConfig.colabBackendUrl, colabApiToken]
+  );
+
   const executeFullFusionPipeline = async (
     params: FullFusionParams
   ): Promise<FusionExecutionReport> => {
@@ -1040,8 +1150,18 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       customSplat,
       timeDriftSec,
       datumM,
+      signal,
+      onUploadProgress,
+      onJobCreated,
       onStageProgress,
     } = params;
+
+    const assertNotAborted = () => {
+      if (signal?.aborted) {
+        throw new DOMException('Pipeline cancelled by operator.', 'AbortError');
+      }
+    };
+    assertNotAborted();
 
     const pause = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
     const activeRfPool = rfLogsOverride && rfLogsOverride.length > 0 ? rfLogsOverride : rawLogs;
@@ -1154,37 +1274,84 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         colabHeaders.Authorization = `Bearer ${colabApiToken.trim()}`;
       }
 
-      // Prefer non-blocking async job queue + SSE/polling; fall back to synchronous /process if 404
+      // Prefer non-blocking async job queue + authenticated fetch() SSE/polling; fall back to /process if 404
       let data: Record<string, any> | null = null;
-      const queueResp = await fetch(`${colabUrl}/api/fusion/jobs`, {
-        method: 'POST',
-        headers: colabHeaders,
-        body: fd,
-      });
+      const queueResp = await uploadFormDataWithProgress(
+        `${colabUrl}/api/fusion/jobs`,
+        fd,
+        colabHeaders,
+        (pct) => {
+          onUploadProgress?.(pct);
+          onStageProgress?.(0, `Uploading scan files to Colab GPU (${pct}%)...`);
+        },
+        signal
+      );
+      onUploadProgress?.(100);
 
       if (queueResp.status === 202 || queueResp.ok) {
-        const queued = (await queueResp.json()) as { jobId: string; detail?: string };
+        const queued = JSON.parse(queueResp.text || '{}') as { jobId: string; detail?: string };
         const asyncJobId = queued.jobId;
+        onJobCreated?.(asyncJobId);
         onStageProgress?.(0, queued.detail || `Job ${asyncJobId} queued on Colab GPU...`);
 
-        // Stream live progress via EventSource (with HTTP polling fallback)
+        // Stream live progress via authenticated fetch() ReadableStream (with HTTP polling fallback)
         data = await new Promise<Record<string, any>>((resolve, reject) => {
           let settled = false;
           let pollTimer: number | undefined;
-          let es: EventSource | null = null;
+          const sseAbort = new AbortController();
+
+          const onExternalAbort = () => {
+            void fetch(`${colabUrl}/api/fusion/jobs/${encodeURIComponent(asyncJobId)}/cancel`, {
+              method: 'POST',
+              headers: colabHeaders,
+            }).catch(() => undefined);
+            finish(() => reject(new DOMException('Pipeline cancelled by operator.', 'AbortError')));
+          };
 
           const finish = (fn: () => void) => {
             if (settled) return;
             settled = true;
             if (pollTimer) window.clearInterval(pollTimer);
-            if (es) es.close();
+            signal?.removeEventListener('abort', onExternalAbort);
+            sseAbort.abort();
             fn();
           };
 
+          if (signal) {
+            if (signal.aborted) {
+              onExternalAbort();
+              return;
+            }
+            signal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+
+          const handleStatusEvent = (st: {
+            status: string;
+            stageIndex?: number;
+            detail?: string;
+            error?: string;
+            result?: Record<string, any>;
+          }) => {
+            onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
+            if (st.status === 'completed') {
+              if (st.result) {
+                finish(() => resolve(st.result!));
+              } else {
+                void checkStatusPoll();
+              }
+            } else if (st.status === 'cancelled') {
+              finish(() => reject(new DOMException(st.detail || 'Colab job cancelled.', 'AbortError')));
+            } else if (st.status === 'failed') {
+              finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
+            }
+          };
+
           const checkStatusPoll = async () => {
+            if (settled) return;
             try {
               const stRes = await fetch(`${colabUrl}/api/fusion/jobs/${asyncJobId}/status`, {
                 headers: colabHeaders,
+                signal: sseAbort.signal,
               });
               if (!stRes.ok) return;
               const st = (await stRes.json()) as {
@@ -1194,51 +1361,50 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 error?: string;
                 result?: Record<string, any>;
               };
-              onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
-              if (st.status === 'completed' && st.result) {
-                finish(() => resolve(st.result!));
-              } else if (st.status === 'failed') {
-                finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
-              }
+              handleStatusEvent(st);
             } catch {
               // retry on next tick
             }
           };
 
-          try {
-            es = new EventSource(`${colabUrl}/api/fusion/jobs/${asyncJobId}/events`);
-            es.onmessage = (ev) => {
-              try {
-                const st = JSON.parse(ev.data) as {
-                  status: string;
-                  stageIndex: number;
-                  detail: string;
-                  error?: string;
-                  result?: Record<string, any>;
-                };
-                onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
-                if (st.status === 'completed') {
-                  if (st.result) {
-                    finish(() => resolve(st.result!));
-                  } else {
-                    void checkStatusPoll();
+          // Authenticated fetch() SSE stream so Bearer token is never leaked in URLs
+          void (async () => {
+            try {
+              const streamRes = await fetch(`${colabUrl}/api/fusion/jobs/${asyncJobId}/events`, {
+                headers: {
+                  ...colabHeaders,
+                  Accept: 'text/event-stream',
+                },
+                signal: sseAbort.signal,
+              });
+              if (!streamRes.ok || !streamRes.body) return;
+              const reader = streamRes.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+
+              while (!settled) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split(/\r?\n/);
+                buffer = lines.pop() ?? '';
+                for (const rawLine of lines) {
+                  const line = rawLine.trim();
+                  if (!line.startsWith('data:')) continue;
+                  const jsonStr = line.slice(5).trim();
+                  if (!jsonStr) continue;
+                  try {
+                    const parsed = JSON.parse(jsonStr);
+                    handleStatusEvent(parsed);
+                  } catch {
+                    // ignore partial SSE payload
                   }
-                } else if (st.status === 'failed') {
-                  finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
                 }
-              } catch {
-                // ignore malformed SSE chunk
               }
-            };
-            es.onerror = () => {
-              if (es) {
-                es.close();
-                es = null;
-              }
-            };
-          } catch {
-            // EventSource unavailable
-          }
+            } catch {
+              // Fallback polling interval continues seamlessly
+            }
+          })();
 
           pollTimer = window.setInterval(() => {
             void checkStatusPoll();
@@ -1246,19 +1412,19 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
       } else if (queueResp.status === 404) {
         onStageProgress?.(3, 'Running PyTorch 3DGS + OpenCV Optical Flow on Colab GPU...');
-        const resp = await fetch(`${colabUrl}/api/fusion/process`, {
-          method: 'POST',
-          headers: colabHeaders,
-          body: fd,
-        });
+        const resp = await uploadFormDataWithProgress(
+          `${colabUrl}/api/fusion/process`,
+          fd,
+          colabHeaders,
+          onUploadProgress,
+          signal
+        );
         if (!resp.ok) {
-          const msg = await resp.text().catch(() => resp.statusText);
-          throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${msg}`);
+          throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${resp.text}`);
         }
-        data = await resp.json();
+        data = JSON.parse(resp.text || '{}');
       } else {
-        const msg = await queueResp.text().catch(() => queueResp.statusText);
-        throw new Error(`Colab GPU Backend HTTP ${queueResp.status}: ${msg}`);
+        throw new Error(`Colab GPU Backend HTTP ${queueResp.status}: ${queueResp.text}`);
       }
       if (!data || !data.splat) {
         throw new Error('Colab GPU backend returned an empty fusion payload.');
@@ -1270,6 +1436,12 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         colors: new Float32Array(data.splat.colors),
         ...(Array.isArray(data.splat.scales)
           ? { scales: new Float32Array(data.splat.scales) }
+          : {}),
+        ...(Array.isArray(data.splat.quats)
+          ? { quats: new Float32Array(data.splat.quats) }
+          : {}),
+        ...(Array.isArray(data.splat.opacities)
+          ? { opacities: new Float32Array(data.splat.opacities) }
           : {}),
         pointCount: Number(data.splat.pointCount),
         source: data.splat.source || 'video-3dgs',
@@ -1337,7 +1509,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       await Promise.all([
         apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
-        persistMediaToBackend(bundle, videoFile),
+        persistMediaToBackend(bundle, videoFile, onUploadProgress, signal),
       ]);
 
       // Automatically record an audit snapshot for multi-survey time-series tracking
@@ -1405,9 +1577,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     onStageProgress?.(1, `Validating ${activeRfPool.length} RF scanner records...`);
     await pause(180);
+    assertNotAborted();
 
     onStageProgress?.(2, `Aligning Δt ${timeDriftSec.toFixed(1)}s & datum ${datumM}m MSL...`);
     await pause(180);
+    assertNotAborted();
 
     onStageProgress?.(3, 'Reconstructing volumetric 3DGS splat cloud...');
     const splat =
@@ -1423,6 +1597,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         sourceName: videoFile?.name || srtFileName || `${targetTower.code} 3DGS`,
       });
     await pause(180);
+    assertNotAborted();
 
     onStageProgress?.(4, 'Running SAM 3.1 elevation & azimuth clustering...');
     await pause(180);
@@ -1499,7 +1674,12 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
     }));
 
-    const uploadedFrameMap = await persistMediaToBackend(bundle, videoFile);
+    const uploadedFrameMap = await persistMediaToBackend(
+      bundle,
+      videoFile,
+      onUploadProgress,
+      signal
+    );
     const syncedFlightFrames = uploadedFrameMap
       ? updatedTower.flightFrames.map((f) => ({
           ...f,
@@ -1642,6 +1822,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         autoTagRawLogs,
         applyTaggedLogsToTowers,
         executeFullFusionPipeline,
+        cancelColabFusionJob,
         syncFromColabBackend,
         clearToEmptyWorkspace,
         exportWorkspaceBackup,

@@ -255,7 +255,13 @@ def _execute_fusion_pipeline(
     if progress_cb:
         progress_cb(6, 90, "Persisting .splat binary, SQLite DB & RustFS object store...")
 
-    splat_bytes = encode_splat_binary(splat["positions"], splat["colors"], scales=splat.get("scales"))
+    splat_bytes = encode_splat_binary(
+        splat["positions"],
+        splat["colors"],
+        scales=splat.get("scales"),
+        quats=splat.get("quats"),
+        opacities=splat.get("opacities"),
+    )
     ply_bytes = encode_ply_text(splat["positions"], splat["colors"])
     _store_job_cloud(job_id, splat_bytes, ply_bytes)
 
@@ -300,6 +306,8 @@ def _execute_fusion_pipeline(
             "positions": splat["positions"].flatten().tolist(),
             "colors": splat["colors"].flatten().tolist(),
             "scales": splat["scales"].flatten().tolist() if splat.get("scales") is not None else None,
+            "quats": splat["quats"].flatten().tolist() if splat.get("quats") is not None else None,
+            "opacities": splat["opacities"].flatten().tolist() if splat.get("opacities") is not None else None,
             "pointCount": splat["pointCount"],
             "source": splat["source"],
             "sourceName": splat["sourceName"],
@@ -414,6 +422,7 @@ async def enqueue_fusion_job(
         ASYNC_JOBS[job_id] = {
             "jobId": job_id,
             "status": "queued",
+            "cancelled": False,
             "stageIndex": 0,
             "progressPct": 5,
             "detail": "Queued for Colab GPU 3DGS + SAM pipeline...",
@@ -423,9 +432,21 @@ async def enqueue_fusion_job(
         while len(ASYNC_JOBS) > 30:
             ASYNC_JOBS.popitem(last=False)
 
+    def _is_cancelled() -> bool:
+        with ASYNC_LOCK:
+            return bool(ASYNC_JOBS.get(job_id, {}).get("cancelled"))
+
     def _worker() -> None:
+        if _is_cancelled():
+            _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+            return
         _update_async_job(job_id, status="running", stage_index=0, progress_pct=10, detail="Starting scan pipeline...")
         try:
+            def _progress(stg: int, pct: int, msg: str) -> None:
+                if _is_cancelled():
+                    raise RuntimeError("Cancelled by user.")
+                _update_async_job(job_id, status="running", stage_index=stg, progress_pct=pct, detail=msg)
+
             res = _execute_fusion_pipeline(
                 job_id=job_id,
                 raw_video_bytes=raw_video_bytes,
@@ -448,10 +469,11 @@ async def enqueue_fusion_job(
                 datum_m=datum_m,
                 operators=operators,
                 bands=bands,
-                progress_cb=lambda stg, pct, msg: _update_async_job(
-                    job_id, status="running", stage_index=stg, progress_pct=pct, detail=msg
-                ),
+                progress_cb=_progress,
             )
+            if _is_cancelled():
+                _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+                return
             _update_async_job(
                 job_id,
                 status="completed",
@@ -461,6 +483,9 @@ async def enqueue_fusion_job(
                 result=res,
             )
         except Exception as exc:
+            if _is_cancelled():
+                _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+                return
             _update_async_job(
                 job_id,
                 status="failed",
@@ -479,7 +504,20 @@ async def enqueue_fusion_job(
     }
 
 
-@app.get("/api/fusion/jobs/{job_id}/status")
+@app.post("/api/fusion/jobs/{job_id}/cancel", dependencies=[Depends(verify_colab_token)])
+def cancel_async_job(job_id: str) -> Dict[str, Any]:
+    with ASYNC_LOCK:
+        entry = ASYNC_JOBS.get(job_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Async fusion job not found.")
+        entry["cancelled"] = True
+        if entry["status"] == "queued":
+            entry["status"] = "cancelled"
+            entry["detail"] = "Cancelled by user."
+        return {"ok": True, "jobId": job_id, "status": entry["status"]}
+
+
+@app.get("/api/fusion/jobs/{job_id}/status", dependencies=[Depends(verify_colab_token)])
 def get_async_job_status(job_id: str) -> Dict[str, Any]:
     with ASYNC_LOCK:
         entry = ASYNC_JOBS.get(job_id)
@@ -488,7 +526,7 @@ def get_async_job_status(job_id: str) -> Dict[str, Any]:
         return dict(entry)
 
 
-@app.get("/api/fusion/jobs/{job_id}/events")
+@app.get("/api/fusion/jobs/{job_id}/events", dependencies=[Depends(verify_colab_token)])
 async def stream_async_job_events(job_id: str) -> StreamingResponse:
     async def _event_gen():
         last_sig = None
@@ -507,7 +545,7 @@ async def stream_async_job_events(job_id: str) -> StreamingResponse:
                     k: v for k, v in snapshot.items() if k != "result"
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
-            if snapshot["status"] in ("completed", "failed"):
+            if snapshot["status"] in ("completed", "failed", "cancelled"):
                 break
             await asyncio.sleep(0.35)
 
@@ -588,7 +626,7 @@ async def process_fusion(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/towers")
+@app.get("/api/towers", dependencies=[Depends(verify_colab_token)])
 def get_towers_endpoint() -> Dict[str, Any]:
     return {"towers": list_towers_with_latest_jobs()}
 
@@ -608,12 +646,12 @@ def delete_tower_endpoint(tower_id: str) -> Dict[str, Any]:
     return {"ok": True, "deleted": deleted}
 
 
-@app.get("/api/jobs")
+@app.get("/api/jobs", dependencies=[Depends(verify_colab_token)])
 def get_jobs_endpoint(limit: int = 25) -> Dict[str, Any]:
     return {"jobs": list_fusion_jobs(limit=max(1, min(100, limit)))}
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(verify_colab_token)])
 def get_job_endpoint(job_id: str) -> Dict[str, Any]:
     job = get_fusion_job(job_id)
     if not job:
@@ -621,7 +659,7 @@ def get_job_endpoint(job_id: str) -> Dict[str, Any]:
     return job
 
 
-@app.get("/api/jobs/{job_id}/cloud.splat")
+@app.get("/api/jobs/{job_id}/cloud.splat", dependencies=[Depends(verify_colab_token)])
 def download_splat(job_id: str) -> Response:
     item = JOB_CACHE.get(job_id)
     data = item["splat"] if item else load_cloud_bytes(job_id, "splat")
@@ -634,7 +672,7 @@ def download_splat(job_id: str) -> Response:
     )
 
 
-@app.get("/api/jobs/{job_id}/cloud.ply")
+@app.get("/api/jobs/{job_id}/cloud.ply", dependencies=[Depends(verify_colab_token)])
 def download_ply(job_id: str) -> Response:
     item = JOB_CACHE.get(job_id)
     data = item["ply"] if item else load_cloud_bytes(job_id, "ply")
@@ -647,7 +685,7 @@ def download_ply(job_id: str) -> Response:
     )
 
 
-@app.get("/api/jobs/{job_id}/report.csv")
+@app.get("/api/jobs/{job_id}/report.csv", dependencies=[Depends(verify_colab_token)])
 def download_report_csv(job_id: str) -> Response:
     job = get_fusion_job(job_id)
     if not job:
@@ -722,7 +760,11 @@ def download_report_csv(job_id: str) -> Response:
     )
 
 
-@app.get("/api/jobs/{job_id}/report.html", response_class=HTMLResponse)
+@app.get(
+    "/api/jobs/{job_id}/report.html",
+    response_class=HTMLResponse,
+    dependencies=[Depends(verify_colab_token)],
+)
 def download_report_html(job_id: str) -> HTMLResponse:
     job = get_fusion_job(job_id)
     if not job:
