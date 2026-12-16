@@ -278,4 +278,46 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(changedItem?.tiltDeltaDeg).toBeCloseTo(1.5, 1);
     expect(changedItem?.rsrpDeltaDbm).toBeCloseTo(3.0, 1);
   });
+
+  it('preserves 0m coastal altitude in CSV, handles malformed RF JSON gracefully, and filters NaN .splat vertices', () => {
+    const coastalCsv = `scan_time,lat,lon,altitude,mcc,mnc,operator_name,rat,band,arfcn,pci,rsrp,sinr
+2026-12-14T09:41:12Z,-6.10000,106.80000,0,510,10,Telkomsel,LTE,B3,1850,0,-58.0,20.0`;
+    const csvRes = parseRfCsvOrJson(coastalCsv, 'coastal.csv');
+    expect(csvRes.entries).toHaveLength(1);
+    expect(csvRes.entries[0].altitude).toBe(0);
+    expect(csvRes.entries[0].pci).toBe(0);
+
+    const badJsonRes = parseRfCsvOrJson('{"not": "valid-json', 'broken.json');
+    expect(badJsonRes.entries).toHaveLength(0);
+    expect(badJsonRes.warnings.length).toBeGreaterThan(0);
+
+    // Build 2-vertex .splat where vertex 0 has NaN position and vertex 1 is valid
+    const buf = new ArrayBuffer(64);
+    const view = new DataView(buf);
+    view.setFloat32(0, Number.NaN, true);
+    view.setFloat32(4, 1.0, true);
+    view.setFloat32(8, 2.0, true);
+
+    view.setFloat32(32, 1.5, true);
+    view.setFloat32(36, 4.0, true);
+    view.setFloat32(40, -1.5, true);
+    view.setFloat32(44, 0.1, true);
+    view.setFloat32(48, 0.1, true);
+    view.setFloat32(52, 0.1, true);
+    view.setUint8(56, 200);
+    view.setUint8(57, 220);
+    view.setUint8(58, 240);
+    view.setUint8(59, 255);
+    view.setUint8(60, 255);
+    view.setUint8(61, 128);
+    view.setUint8(62, 128);
+    view.setUint8(63, 128);
+
+    const parsed = parsePointCloudFile(buf, 'partial_nan.splat', 40);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.positions.length).toBe(3);
+    expect(Number.isFinite(parsed!.positions[0])).toBe(true);
+    expect(Number.isFinite(parsed!.positions[1])).toBe(true);
+    expect(Number.isFinite(parsed!.positions[2])).toBe(true);
+  });
 });

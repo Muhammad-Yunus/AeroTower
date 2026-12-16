@@ -30,7 +30,7 @@ if _BACKEND_DIR not in sys.path:
 
 import cv2
 import numpy as np
-from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
@@ -115,6 +115,7 @@ def verify_colab_token(authorization: Optional[str] = Header(default=None)) -> N
 
 # Keep up to 12 most recent generated .splat / .ply clouds in RAM for zero-latency reads
 JOB_CACHE: "OrderedDict[str, Dict[str, bytes]]" = OrderedDict()
+CACHE_LOCK = threading.Lock()
 MAX_CACHED_JOBS = 12
 
 # Async Job Queue State
@@ -124,9 +125,26 @@ JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aerotower-3
 
 
 def _store_job_cloud(job_id: str, splat_bytes: bytes, ply_bytes: bytes) -> None:
-    JOB_CACHE[job_id] = {"splat": splat_bytes, "ply": ply_bytes}
-    while len(JOB_CACHE) > MAX_CACHED_JOBS:
-        JOB_CACHE.popitem(last=False)
+    with CACHE_LOCK:
+        JOB_CACHE[job_id] = {"splat": splat_bytes, "ply": ply_bytes}
+        while len(JOB_CACHE) > MAX_CACHED_JOBS:
+            JOB_CACHE.popitem(last=False)
+
+
+def _get_cached_cloud(job_id: str, kind: str) -> Optional[bytes]:
+    with CACHE_LOCK:
+        item = JOB_CACHE.get(job_id)
+        return item.get(kind) if item else None
+
+
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json(v) for v in value]
+    return value
 
 
 def _update_async_job(
@@ -327,6 +345,8 @@ def health() -> Dict[str, Any]:
     cuda_ok = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
     gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
     db_info = init_db()
+    with CACHE_LOCK:
+        cached_count = len(JOB_CACHE)
     return {
         "status": "ok",
         "cuda": cuda_ok,
@@ -338,7 +358,7 @@ def health() -> Dict[str, Any]:
         "database": db_info,
         "rustfs": RUSTFS.check_health(),
         "authRequired": bool(os.environ.get("COLAB_API_TOKEN", "").strip()),
-        "cachedJobs": len(JOB_CACHE),
+        "cachedJobs": cached_count,
     }
 
 
@@ -357,7 +377,10 @@ async def parse_rf_endpoint(
 
     if rf_csv is not None:
         rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
-        rf_entries, warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        try:
+            rf_entries, warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid RF log file: {exc}") from exc
 
     return {
         "srtPoints": srt_points,
@@ -396,7 +419,10 @@ async def enqueue_fusion_job(
     rf_warnings: List[str] = []
     if rf_csv is not None:
         rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
-        rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        try:
+            rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid RF log file: {exc}") from exc
 
     raw_video_bytes: Optional[bytes] = None
     video_name: Optional[str] = None
@@ -414,7 +440,9 @@ async def enqueue_fusion_job(
     try:
         operators = json.loads(operators_json) if operators_json else []
         bands = json.loads(bands_json) if bands_json else []
-    except json.JSONDecodeError as exc:
+        if not isinstance(operators, list) or not isinstance(bands, list):
+            raise ValueError("operators_json and bands_json must be JSON arrays")
+    except (json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
 
     job_id = uuid.uuid4().hex[:12]
@@ -527,10 +555,12 @@ def get_async_job_status(job_id: str) -> Dict[str, Any]:
 
 
 @app.get("/api/fusion/jobs/{job_id}/events", dependencies=[Depends(verify_colab_token)])
-async def stream_async_job_events(job_id: str) -> StreamingResponse:
+async def stream_async_job_events(job_id: str, request: Request) -> StreamingResponse:
     async def _event_gen():
         last_sig = None
         while True:
+            if await request.is_disconnected():
+                break
             with ASYNC_LOCK:
                 entry = ASYNC_JOBS.get(job_id)
                 snapshot = dict(entry) if entry else None
@@ -544,7 +574,7 @@ async def stream_async_job_events(job_id: str) -> StreamingResponse:
                 payload = snapshot if snapshot["status"] == "completed" else {
                     k: v for k, v in snapshot.items() if k != "result"
                 }
-                yield f"data: {json.dumps(payload)}\n\n"
+                yield f"data: {json.dumps(_sanitize_json(payload), allow_nan=False)}\n\n"
             if snapshot["status"] in ("completed", "failed", "cancelled"):
                 break
             await asyncio.sleep(0.35)
@@ -582,7 +612,10 @@ async def process_fusion(
     rf_warnings: List[str] = []
     if rf_csv is not None:
         rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
-        rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        try:
+            rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid RF log file: {exc}") from exc
 
     raw_video_bytes: Optional[bytes] = None
     video_name: Optional[str] = None
@@ -594,7 +627,9 @@ async def process_fusion(
     try:
         operators = json.loads(operators_json) if operators_json else []
         bands = json.loads(bands_json) if bands_json else []
-    except json.JSONDecodeError as exc:
+        if not isinstance(operators, list) or not isinstance(bands, list):
+            raise ValueError("operators_json and bands_json must be JSON arrays")
+    except (json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
 
     job_id = uuid.uuid4().hex[:12]
@@ -661,8 +696,7 @@ def get_job_endpoint(job_id: str) -> Dict[str, Any]:
 
 @app.get("/api/jobs/{job_id}/cloud.splat", dependencies=[Depends(verify_colab_token)])
 def download_splat(job_id: str) -> Response:
-    item = JOB_CACHE.get(job_id)
-    data = item["splat"] if item else load_cloud_bytes(job_id, "splat")
+    data = _get_cached_cloud(job_id, "splat") or load_cloud_bytes(job_id, "splat")
     if not data:
         raise HTTPException(status_code=404, detail="Job cloud expired or not found.")
     return Response(
@@ -674,8 +708,7 @@ def download_splat(job_id: str) -> Response:
 
 @app.get("/api/jobs/{job_id}/cloud.ply", dependencies=[Depends(verify_colab_token)])
 def download_ply(job_id: str) -> Response:
-    item = JOB_CACHE.get(job_id)
-    data = item["ply"] if item else load_cloud_bytes(job_id, "ply")
+    data = _get_cached_cloud(job_id, "ply") or load_cloud_bytes(job_id, "ply")
     if not data:
         raise HTTPException(status_code=404, detail="Job cloud expired or not found.")
     return Response(

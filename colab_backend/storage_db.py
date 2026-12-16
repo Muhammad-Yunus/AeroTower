@@ -7,6 +7,7 @@ job/report history, and boto3 S3 client for RustFS object storage.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -35,10 +36,26 @@ def _ensure_dirs() -> None:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _connect(row_factory: Optional[Any] = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    return conn
+
+
+def _safe_json_loads(raw: Any, fallback: Any) -> Any:
+    if not isinstance(raw, str) or not raw.strip():
+        return fallback
+    try:
+        return json.loads(raw)
+    except Exception:
+        return fallback
+
+
 def init_db() -> Dict[str, Any]:
     """Initializes persistent SQLite tables for towers and 3DGS/RF fusion jobs."""
     _ensure_dirs()
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = _connect()
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
@@ -264,7 +281,7 @@ def persist_fusion_job(
         for f in flight_frames
     ]
 
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = _connect()
     try:
         summary_text = tower_meta.get("summary") or (
             f"{tower_meta['structureType']} digital twin reconstructed with "
@@ -359,8 +376,7 @@ def persist_fusion_job(
 
 def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
     init_db()
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
+    conn = _connect(sqlite3.Row)
     try:
         rows = conn.execute(
             """
@@ -385,7 +401,7 @@ def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
                     "rustfsBucket": r["rustfs_bucket"],
                     "rustfsSplatKey": r["rustfs_splat_key"],
                     "rustfsPlyKey": r["rustfs_ply_key"],
-                    "report": json.loads(r["report_json"]),
+                    "report": _safe_json_loads(r["report_json"], {}),
                 }
             )
         return out
@@ -395,8 +411,7 @@ def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
 
 def get_fusion_job(job_id: str) -> Optional[Dict[str, Any]]:
     init_db()
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
+    conn = _connect(sqlite3.Row)
     try:
         r = conn.execute("SELECT * FROM fusion_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not r:
@@ -414,10 +429,10 @@ def get_fusion_job(job_id: str) -> Optional[Dict[str, Any]]:
             "rustfsSplatKey": r["rustfs_splat_key"],
             "rustfsPlyKey": r["rustfs_ply_key"],
             "rustfsReportKey": r["rustfs_report_key"],
-            "report": json.loads(r["report_json"]),
-            "assets": json.loads(r["assets_json"]),
-            "flightFrames": json.loads(r["flight_frames_json"]),
-            "previews": json.loads(r["previews_json"]),
+            "report": _safe_json_loads(r["report_json"], {}),
+            "assets": _safe_json_loads(r["assets_json"], []),
+            "flightFrames": _safe_json_loads(r["flight_frames_json"], []),
+            "previews": _safe_json_loads(r["previews_json"], {}),
         }
     finally:
         conn.close()
@@ -445,8 +460,35 @@ def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
     if not tower_id:
         raise ValueError("tower id is required")
 
-    assets = tower.get("assets") or []
-    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        lat = float(tower.get("lat", -6.18))
+        lon = float(tower.get("lon", 106.84))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("tower lat and lon must be numeric") from exc
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise ValueError("tower lat and lon must be finite coordinates")
+
+    try:
+        height_m = float(tower.get("heightMeters", 60.0))
+        if not math.isfinite(height_m) or height_m <= 0:
+            height_m = 60.0
+    except (TypeError, ValueError):
+        height_m = 60.0
+
+    try:
+        ring_cnt = max(4, int(tower.get("ringCount", 15)))
+    except (TypeError, ValueError):
+        ring_cnt = 15
+
+    try:
+        ground_msl = float(tower.get("groundElevationMsl", 6.0))
+        if not math.isfinite(ground_msl):
+            ground_msl = 6.0
+    except (TypeError, ValueError):
+        ground_msl = 6.0
+
+    assets = tower.get("assets") if isinstance(tower.get("assets"), list) else []
+    conn = _connect()
     try:
         conn.execute(
             """
@@ -473,16 +515,16 @@ def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
             (
                 tower_id,
                 str(tower.get("name") or tower.get("towerName") or tower_id),
-                float(tower.get("lat", -6.18)),
-                float(tower.get("lon", 106.84)),
-                float(tower.get("heightMeters", 60.0)),
-                int(tower.get("ringCount", 15)),
+                lat,
+                lon,
+                height_m,
+                ring_cnt,
                 str(tower.get("structureType") or "SST 4-Leg"),
                 now_iso,
                 str(tower.get("code") or tower_id.upper()[:10]),
                 str(tower.get("region") or "Field Scan"),
                 str(tower.get("address") or ""),
-                float(tower.get("groundElevationMsl", 6.0)),
+                ground_msl,
                 str(tower.get("summary") or ""),
                 json.dumps(assets),
             ),
@@ -495,7 +537,7 @@ def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
 
 def delete_tower_record(tower_id: str) -> bool:
     init_db()
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = _connect()
     try:
         cur = conn.execute("DELETE FROM towers WHERE tower_id = ?", (tower_id,))
         conn.execute("DELETE FROM fusion_jobs WHERE tower_id = ?", (tower_id,))
@@ -508,8 +550,7 @@ def delete_tower_record(tower_id: str) -> bool:
 def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
     """Returns all towers stored in SQLite hydrated with their latest 3DGS/RF fusion job."""
     init_db()
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
+    conn = _connect(sqlite3.Row)
     try:
         tower_rows = conn.execute(
             """
@@ -530,7 +571,9 @@ def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
                 (tid,),
             ).fetchone()
 
-            tower_assets = json.loads(tr["assets_json"] or "[]")
+            tower_assets = _safe_json_loads(tr["assets_json"], [])
+            if not isinstance(tower_assets, list):
+                tower_assets = []
             flight_frames: List[Dict[str, Any]] = []
             previews: Dict[str, Any] = {}
             splat_point_count = 0
@@ -545,9 +588,12 @@ def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
                 gsplat_mode = job_row["gsplat_mode"]
                 splat_point_count = int(job_row["splat_point_count"] or 0)
                 if not tower_assets:
-                    tower_assets = json.loads(job_row["assets_json"] or "[]")
-                flight_frames = json.loads(job_row["flight_frames_json"] or "[]")
-                previews = json.loads(job_row["previews_json"] or "{}")
+                    loaded_assets = _safe_json_loads(job_row["assets_json"], [])
+                    tower_assets = loaded_assets if isinstance(loaded_assets, list) else []
+                loaded_frames = _safe_json_loads(job_row["flight_frames_json"], [])
+                flight_frames = loaded_frames if isinstance(loaded_frames, list) else []
+                loaded_previews = _safe_json_loads(job_row["previews_json"], {})
+                previews = loaded_previews if isinstance(loaded_previews, dict) else {}
                 last_audit_at = f"Colab DB Synced · {job_row['created_at'][:16].replace('T', ' ')} UTC"
 
             verified_count = sum(1 for a in tower_assets if a.get("auditStatus") == "Verified")

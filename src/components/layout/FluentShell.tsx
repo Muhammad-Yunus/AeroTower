@@ -99,6 +99,8 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     status: 'idle' | 'checking' | 'ok' | 'error';
     detail: string;
   }>({ status: 'idle', detail: '' });
+  const [clearingDb, setClearingDb] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const topRightMenuRef = useRef<HTMLDivElement>(null);
 
@@ -535,16 +537,35 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      void clearToEmptyWorkspace();
-                      setSettingsOpen(false);
-                      navigate('sync-pipeline', { pipelineTab: 'pipeline' });
+                    disabled={clearingDb}
+                    onClick={async () => {
+                      setClearingDb(true);
+                      setClearError(null);
+                      try {
+                        await clearToEmptyWorkspace();
+                        setSettingsOpen(false);
+                        navigate('sync-pipeline', { pipelineTab: 'pipeline' });
+                      } catch (err) {
+                        const msg =
+                          err instanceof Error ? err.message : 'Failed to clear workspace database.';
+                        if (/auth|401|passcode/i.test(msg)) {
+                          setSettingsOpen(false);
+                          setAuthModalOpen(true);
+                        } else {
+                          setClearError(msg);
+                        }
+                      } finally {
+                        setClearingDb(false);
+                      }
                     }}
-                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-medium transition-colors cursor-pointer"
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-medium transition-colors cursor-pointer disabled:opacity-50"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    Clear Database Records
+                    {clearingDb ? 'Clearing Database...' : 'Clear Database Records'}
                   </button>
+                  {clearError && (
+                    <p className="text-[11px] text-red-600 leading-snug pt-0.5">{clearError}</p>
+                  )}
                 </div>
               </div>
             )}

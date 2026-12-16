@@ -210,6 +210,33 @@ export const SyncPipelinePage: React.FC = () => {
   const [targetTowerId, setTargetTowerId] = useState<string>(
     towers.length > 0 ? selectedTowerId || pipelineConfig.targetTowerId : 'NEW_FROM_SCAN'
   );
+  const didAutoSelectTargetRef = useRef(towers.length > 0);
+
+  useEffect(() => {
+    if (towers.length === 0) {
+      didAutoSelectTargetRef.current = false;
+      if (targetTowerId !== 'NEW_FROM_SCAN') {
+        setTargetTowerId('NEW_FROM_SCAN');
+      }
+      return;
+    }
+    if (!didAutoSelectTargetRef.current) {
+      didAutoSelectTargetRef.current = true;
+      setTargetTowerId(
+        selectedTowerId && towers.some((t) => t.id === selectedTowerId)
+          ? selectedTowerId
+          : towers[0].id
+      );
+      return;
+    }
+    if (targetTowerId !== 'NEW_FROM_SCAN' && !towers.some((t) => t.id === targetTowerId)) {
+      setTargetTowerId(
+        selectedTowerId && towers.some((t) => t.id === selectedTowerId)
+          ? selectedTowerId
+          : towers[0].id
+      );
+    }
+  }, [towers, selectedTowerId, targetTowerId]);
 
   useEffect(() => {
     setTimeDrift(pipelineConfig.timeDriftOffsetSec);
@@ -294,23 +321,32 @@ export const SyncPipelinePage: React.FC = () => {
   const handleUploadSrtFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    const parsed = parseDroneSrt(text);
-    setSrtName(file.name);
-    setSrtPoints(parsed);
-    if (parsed.length > 0) {
-      const alts = parsed.map((p) => p.relAltM ?? p.altitudeMsl);
+    try {
+      const text = await file.text();
+      const parsed = parseDroneSrt(text);
+      setSrtName(file.name);
+      setSrtPoints(parsed);
+      if (parsed.length > 0) {
+        const alts = parsed.map((p) => p.relAltM ?? p.altitudeMsl);
+        setTagNotice(
+          `Parsed ${parsed.length} GPS telemetry poses from ${file.name} (Alt ${Math.min(...alts).toFixed(
+            1
+          )}m – ${Math.max(...alts).toFixed(1)}m).`
+        );
+      } else {
+        setTagNotice(
+          `No valid GPS/altitude subtitle blocks found in ${file.name}. Please verify DJI .SRT telemetry format.`
+        );
+      }
+    } catch (err) {
       setTagNotice(
-        `Parsed ${parsed.length} GPS telemetry poses from ${file.name} (Alt ${Math.min(...alts).toFixed(
-          1
-        )}m – ${Math.max(...alts).toFixed(1)}m).`
+        `Failed to read telemetry file "${file.name}": ${
+          err instanceof Error ? err.message : 'Unknown error'
+        }`
       );
-    } else {
-      setTagNotice(
-        `No valid GPS/altitude subtitle blocks found in ${file.name}. Please verify DJI .SRT telemetry format.`
-      );
+    } finally {
+      e.target.value = '';
     }
-    e.target.value = '';
   };
 
   const handleUploadRfFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -563,6 +599,11 @@ export const SyncPipelinePage: React.FC = () => {
       return;
     }
     e.stopPropagation();
+    try {
+      canvasRef.current?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore if pointer capture is unavailable
+    }
     setSelectedNodeId(node.id);
     dragState.current = {
       mode: 'node',
@@ -979,7 +1020,7 @@ export const SyncPipelinePage: React.FC = () => {
             onPointerUp={handleCanvasPointerUp}
             onPointerCancel={handleCanvasPointerUp}
             onPointerLeave={handleCanvasPointerUp}
-            className={`lg:col-span-7 xl:col-span-8 relative rounded-2xl bg-white border border-black/[0.08] overflow-hidden select-none touch-none ${
+            className={`lg:col-span-7 xl:col-span-8 min-h-[400px] lg:min-h-0 relative rounded-2xl bg-white border border-black/[0.08] overflow-hidden select-none touch-none ${
               isPanning ? 'cursor-grabbing' : 'cursor-grab'
             }`}
             style={{

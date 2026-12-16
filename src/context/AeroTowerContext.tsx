@@ -319,7 +319,17 @@ async function persistMediaToBackend(
     if (upRes.status === 401 && _onUnauthorizedCallback) {
       _onUnauthorizedCallback();
     }
-    if (upRes.ok && upRes.text) {
+    if (!upRes.ok) {
+      let errMsg = `Media upload failed (HTTP ${upRes.status})`;
+      try {
+        const parsed = JSON.parse(upRes.text || '{}') as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        if (upRes.text) errMsg = `${errMsg}: ${upRes.text.slice(0, 140)}`;
+      }
+      throw new Error(errMsg);
+    }
+    if (upRes.text) {
       try {
         const upJson = JSON.parse(upRes.text) as { framePreviews?: Record<string, string> };
         uploadedFrameUrls = upJson.framePreviews;
@@ -376,6 +386,21 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
   const [colabApiToken, setColabApiToken] = useState<string>('');
   const [auditSnapshots, setAuditSnapshots] = useState<Record<string, AuditSnapshot[]>>({});
+
+  const towersRef = useRef(towers);
+  towersRef.current = towers;
+  const selectedTowerIdRef = useRef(selectedTowerId);
+  selectedTowerIdRef.current = selectedTowerId;
+  const operatorsRef = useRef(operators);
+  operatorsRef.current = operators;
+  const bandsRef = useRef(bands);
+  bandsRef.current = bands;
+  const rawLogsRef = useRef(rawLogs);
+  rawLogsRef.current = rawLogs;
+  const pipelineConfigRef = useRef(pipelineConfig);
+  pipelineConfigRef.current = pipelineConfig;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
 
   const splatFetchInFlight = useRef<Set<string>>(new Set());
   const splatMetaIndex = useRef<Record<string, { hasSplatBinary?: boolean; splatSource?: SplatPointCloud['source']; splatSourceName?: string; splatGeneratedAt?: string; heightMeters?: number }>>({});
@@ -537,10 +562,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const syncFromColabBackend = useCallback(
-    async (overrideUrl?: string): Promise<number> => {
-      const baseUrl = (overrideUrl ?? pipelineConfig.colabBackendUrl ?? '').trim().replace(/\/+$/, '');
+    async (overrideUrl?: string, opsOverride?: TelcoOperator[]): Promise<number> => {
+      const baseUrl = (overrideUrl ?? pipelineConfigRef.current.colabBackendUrl ?? '').trim().replace(/\/+$/, '');
       if (!baseUrl) return 0;
 
+      const opsList = opsOverride ?? operatorsRef.current;
       const colabHeaders: Record<string, string> = {};
       if (colabApiToken.trim()) {
         colabHeaders.Authorization = `Bearer ${colabApiToken.trim()}`;
@@ -580,9 +606,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           opnameProgress: Number(rt.opnameProgress || 0),
           rfVerifiedProgress: Number(rt.rfVerifiedProgress || 0),
           summary: rt.summary || '',
-          thumbnailUrl: rt.thumbnailUrl || renderDataDrivenOrbitSvg(rt, operators),
-          splatPreviewUrl: previews.splatPreviewUrl || rt.splatPreviewUrl || renderDataDrivenSplatSvg(rt, operators),
-          samMaskUrl: previews.samMaskUrl || rt.samMaskUrl || renderDataDrivenSamSvg(rt, operators),
+          thumbnailUrl: rt.thumbnailUrl || renderDataDrivenOrbitSvg(rt, opsList),
+          splatPreviewUrl: previews.splatPreviewUrl || rt.splatPreviewUrl || renderDataDrivenSplatSvg(rt, opsList),
+          samMaskUrl: previews.samMaskUrl || rt.samMaskUrl || renderDataDrivenSamSvg(rt, opsList),
           rfHeatmapUrl: previews.rfHeatmapUrl || rt.rfHeatmapUrl || renderDataDrivenRfHeatmapSvg(rt),
           splatPointCount: Number(rt.splatPointCount || 0),
           assets: rt.assets || [],
@@ -620,12 +646,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         prev.forEach((pt) => {
           if (!map.has(pt.id)) map.set(pt.id, pt);
         });
-        return Array.from(map.values());
+        const nextList = Array.from(map.values());
+        towersRef.current = nextList;
+        return nextList;
       });
       setSelectedTowerIdState((prev) => prev || normalized[0]?.id || '');
       return normalized.length;
     },
-    [pipelineConfig.colabBackendUrl, colabApiToken, operators, loadSplatFromBackend]
+    [colabApiToken, loadSplatFromBackend]
   );
 
   // Hydrate ALL workspace state strictly from backend SQLite on startup
@@ -653,17 +681,32 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }>('/api/bootstrap');
 
         if (!active) return;
-        setTowers(data.towers || []);
-        setOperators(data.operators || []);
-        setBands(data.bands || []);
-        setRawLogsState(data.rawLogs || []);
-        setPipelineConfigState(data.pipelineConfig || DEFAULT_CONFIG);
-        setProfileState(data.profile || DEFAULT_PROFILE);
+        const bootTowers = data.towers || [];
+        const bootOps = data.operators || [];
+        const bootBands = data.bands || [];
+        const bootLogs = data.rawLogs || [];
+        const bootCfg = data.pipelineConfig || DEFAULT_CONFIG;
+        const bootProfile = data.profile || DEFAULT_PROFILE;
+
+        towersRef.current = bootTowers;
+        operatorsRef.current = bootOps;
+        bandsRef.current = bootBands;
+        rawLogsRef.current = bootLogs;
+        pipelineConfigRef.current = bootCfg;
+        profileRef.current = bootProfile;
+
+        setTowers(bootTowers);
+        setOperators(bootOps);
+        setBands(bootBands);
+        setRawLogsState(bootLogs);
+        setPipelineConfigState(bootCfg);
+        setProfileState(bootProfile);
 
         const initialTowerId =
-          data.selectedTowerId && data.towers.some((t) => t.id === data.selectedTowerId)
+          data.selectedTowerId && bootTowers.some((t) => t.id === data.selectedTowerId)
             ? data.selectedTowerId
-            : data.towers[0]?.id || '';
+            : bootTowers[0]?.id || '';
+        selectedTowerIdRef.current = initialTowerId;
         setSelectedTowerIdState(initialTowerId);
 
         const bundles: Record<string, TowerMediaBundle> = {};
@@ -685,8 +728,8 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         void refreshStorageStatus();
 
         // If Colab backend offload is configured in SQLite settings, sync remote Colab DB too
-        if (data.pipelineConfig?.useColabBackend && data.pipelineConfig?.colabBackendUrl) {
-          void syncFromColabBackend(data.pipelineConfig.colabBackendUrl).catch(() => undefined);
+        if (bootCfg.useColabBackend && bootCfg.colabBackendUrl) {
+          void syncFromColabBackend(bootCfg.colabBackendUrl, bootOps).catch(() => undefined);
         }
       } catch {
         // Backend unreachable
@@ -731,6 +774,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const setSelectedTowerId = useCallback(
     (id: string) => {
+      selectedTowerIdRef.current = id;
       setSelectedTowerIdState(id);
       persistConfig({ selectedTowerId: id });
     },
@@ -739,36 +783,34 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const setPipelineConfig: React.Dispatch<React.SetStateAction<PipelineConfig>> = useCallback(
     (updater) => {
-      setPipelineConfigState((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater;
-        persistConfig({ pipelineConfig: next });
-        return next;
-      });
+      const next =
+        typeof updater === 'function' ? updater(pipelineConfigRef.current) : updater;
+      pipelineConfigRef.current = next;
+      setPipelineConfigState(next);
+      persistConfig({ pipelineConfig: next });
     },
     [persistConfig]
   );
 
   const setProfile: React.Dispatch<React.SetStateAction<WorkspaceProfile>> = useCallback(
     (updater) => {
-      setProfileState((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater;
-        persistConfig({ profile: next });
-        return next;
-      });
+      const next = typeof updater === 'function' ? updater(profileRef.current) : updater;
+      profileRef.current = next;
+      setProfileState(next);
+      persistConfig({ profile: next });
     },
     [persistConfig]
   );
 
   const setRawLogs: React.Dispatch<React.SetStateAction<RawRfLogEntry[]>> = useCallback(
     (updater) => {
-      setRawLogsState((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater;
-        void apiJson('/api/rf-logs', {
-          method: 'PUT',
-          body: JSON.stringify({ rawLogs: next }),
-        }).catch(() => undefined);
-        return next;
-      });
+      const next = typeof updater === 'function' ? updater(rawLogsRef.current) : updater;
+      rawLogsRef.current = next;
+      setRawLogsState(next);
+      void apiJson('/api/rf-logs', {
+        method: 'PUT',
+        body: JSON.stringify({ rawLogs: next }),
+      }).catch(() => undefined);
     },
     []
   );
@@ -780,8 +822,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         body: JSON.stringify(tower),
       }).catch(() => undefined);
 
-      const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
-      if (pipelineConfig.useColabBackend && colabUrl) {
+      const cfg = pipelineConfigRef.current;
+      const colabUrl = cfg.colabBackendUrl?.trim().replace(/\/+$/, '');
+      if (cfg.useColabBackend && colabUrl) {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (colabApiToken.trim()) headers.Authorization = `Bearer ${colabApiToken.trim()}`;
         void fetch(`${colabUrl}/api/towers`, {
@@ -791,7 +834,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }).catch(() => undefined);
       }
     },
-    [pipelineConfig.useColabBackend, pipelineConfig.colabBackendUrl, colabApiToken]
+    [colabApiToken]
   );
 
   const navigate = (
@@ -819,32 +862,46 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   };
 
+  const mncMatches = (a: unknown, b: unknown): boolean => {
+    const sa = String(a ?? '').trim();
+    const sb = String(b ?? '').trim();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    const na = Number(sa);
+    const nb = Number(sb);
+    return Number.isFinite(na) && Number.isFinite(nb) && na === nb;
+  };
+
   const updateTowerAsset = (towerId: string, assetId: string, patch: Partial<TowerAsset>) => {
-    setTowers((prev) =>
-      prev.map((t) => {
-        if (t.id !== towerId) return t;
-        const updatedAssets = t.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a));
-        const nextTower = recomputeTowerProgress({ ...t, assets: updatedAssets });
-        syncTowerToActiveBackends(nextTower);
-        return nextTower;
-      })
-    );
+    let changedTower: TowerSite | null = null;
+    const nextList = towersRef.current.map((t) => {
+      if (t.id !== towerId) return t;
+      const updatedAssets = t.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a));
+      changedTower = recomputeTowerProgress({ ...t, assets: updatedAssets });
+      return changedTower;
+    });
+    towersRef.current = nextList;
+    setTowers(nextList);
+    if (changedTower) {
+      syncTowerToActiveBackends(changedTower);
+    }
   };
 
   const addTower = (tower: TowerSite) => {
-    setTowers((prev) => [tower, ...prev]);
+    const nextList = [tower, ...towersRef.current];
+    towersRef.current = nextList;
+    setTowers(nextList);
     setSelectedTowerId(tower.id);
     syncTowerToActiveBackends(tower);
   };
 
   const deleteTower = (id: string) => {
-    setTowers((prev) => {
-      const next = prev.filter((t) => t.id !== id);
-      if (selectedTowerId === id) {
-        setSelectedTowerId(next[0]?.id || '');
-      }
-      return next;
-    });
+    const nextList = towersRef.current.filter((t) => t.id !== id);
+    towersRef.current = nextList;
+    setTowers(nextList);
+    if (selectedTowerIdRef.current === id) {
+      setSelectedTowerId(nextList[0]?.id || '');
+    }
     setTowerMedia((prev) => {
       if (!prev[id]) return prev;
       const copy = { ...prev };
@@ -852,8 +909,9 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return copy;
     });
     void apiFetch(`/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
-    const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
-    if (pipelineConfig.useColabBackend && colabUrl) {
+    const cfg = pipelineConfigRef.current;
+    const colabUrl = cfg.colabBackendUrl?.trim().replace(/\/+$/, '');
+    if (cfg.useColabBackend && colabUrl) {
       const headers: Record<string, string> = {};
       if (colabApiToken.trim()) headers.Authorization = `Bearer ${colabApiToken.trim()}`;
       void fetch(`${colabUrl}/api/towers/${encodeURIComponent(id)}`, {
@@ -864,65 +922,79 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addOperator = (op: TelcoOperator) => {
-    setOperators((prev) => [...prev, op]);
+    const nextOps = [...operatorsRef.current, op];
+    operatorsRef.current = nextOps;
+    setOperators(nextOps);
     void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(op) }).catch(() => undefined);
   };
 
   const updateOperator = (id: string, patch: Partial<TelcoOperator>) => {
-    setOperators((prev) =>
-      prev.map((o) => {
-        if (o.id !== id) return o;
-        const updated = { ...o, ...patch };
-        void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(updated) }).catch(
-          () => undefined
-        );
-        return updated;
-      })
-    );
+    let updatedOp: TelcoOperator | null = null;
+    const nextOps = operatorsRef.current.map((o) => {
+      if (o.id !== id) return o;
+      updatedOp = { ...o, ...patch };
+      return updatedOp;
+    });
+    operatorsRef.current = nextOps;
+    setOperators(nextOps);
+    if (updatedOp) {
+      void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(updatedOp) }).catch(
+        () => undefined
+      );
+    }
   };
 
   const deleteOperator = (id: string) => {
-    setOperators((prev) => prev.filter((o) => o.id !== id));
-    setBands((prev) => prev.filter((b) => b.operatorId !== id));
+    const nextOps = operatorsRef.current.filter((o) => o.id !== id);
+    const nextBands = bandsRef.current.filter((b) => b.operatorId !== id);
+    operatorsRef.current = nextOps;
+    bandsRef.current = nextBands;
+    setOperators(nextOps);
+    setBands(nextBands);
     void apiFetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
   const addBand = (band: FrequencyBand) => {
-    setBands((prev) => [...prev, band]);
+    const nextBands = [...bandsRef.current, band];
+    bandsRef.current = nextBands;
+    setBands(nextBands);
     void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(band) }).catch(() => undefined);
   };
 
   const updateBand = (id: string, patch: Partial<FrequencyBand>) => {
-    setBands((prev) =>
-      prev.map((b) => {
-        if (b.id !== id) return b;
-        const updated = { ...b, ...patch };
-        void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(updated) }).catch(
-          () => undefined
-        );
-        return updated;
-      })
-    );
+    let updatedBand: FrequencyBand | null = null;
+    const nextBands = bandsRef.current.map((b) => {
+      if (b.id !== id) return b;
+      updatedBand = { ...b, ...patch };
+      return updatedBand;
+    });
+    bandsRef.current = nextBands;
+    setBands(nextBands);
+    if (updatedBand) {
+      void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(updatedBand) }).catch(
+        () => undefined
+      );
+    }
   };
 
   const deleteBand = (id: string) => {
-    setBands((prev) => prev.filter((b) => b.id !== id));
+    const nextBands = bandsRef.current.filter((b) => b.id !== id);
+    bandsRef.current = nextBands;
+    setBands(nextBands);
     void apiFetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
   // Auto-discover operators & bands from real uploaded RF CSV telemetry so a clean SQLite DB needs zero manual pre-seeding
   const ensureOperatorsAndBandsFromLogs = (logs: RawRfLogEntry[]) => {
-    let nextOps = [...operators];
-    let nextBands = [...bands];
+    const nextOps = [...operatorsRef.current];
+    const nextBands = [...bandsRef.current];
 
     logs.forEach((log) => {
       const mcc = String(log.mcc || '').trim();
       const mnc = String(log.mnc || '').trim();
       if (!mcc || !mnc) return;
 
-      let op = nextOps.find(
-        (o) => o.mcc === mcc && (o.mnc === mnc || Number(o.mnc) === Number(mnc))
-      );
+      let op = nextOps.find((o) => o.mcc === mcc && mncMatches(o.mnc, mnc));
       if (!op) {
         const name = log.operator_name?.trim() || `Carrier ${mcc}-${mnc}`;
         op = {
@@ -961,13 +1033,19 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     });
 
-    if (nextOps.length !== operators.length) setOperators(nextOps);
-    if (nextBands.length !== bands.length) setBands(nextBands);
+    if (nextOps.length !== operatorsRef.current.length) {
+      operatorsRef.current = nextOps;
+      setOperators(nextOps);
+    }
+    if (nextBands.length !== bandsRef.current.length) {
+      bandsRef.current = nextBands;
+      setBands(nextBands);
+    }
     return { nextOps, nextBands };
   };
 
   const saveTowerSplat = async (towerId: string, splat: SplatPointCloud) => {
-    const target = towers.find((t) => t.id === towerId);
+    const target = towersRef.current.find((t) => t.id === towerId);
     const previewUrl = renderSplatPreviewImage(splat, target?.heightMeters || 64);
 
     const bundle: TowerMediaBundle = {
@@ -990,30 +1068,35 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }));
     await persistMediaToBackend(bundle);
 
-    setTowers((prev) =>
-      prev.map((t) => {
-        if (t.id !== towerId) return t;
-        const nextTower: TowerSite = {
-          ...t,
-          splatPointCount: splat.pointCount,
-          splatPreviewUrl: previewUrl,
-          opnameProgress: Math.max(t.opnameProgress, 96),
-          lastAuditAt: `3DGS Cloud Loaded (${splat.pointCount.toLocaleString()} splats)`,
-        };
-        syncTowerToActiveBackends(nextTower);
-        return nextTower;
-      })
-    );
+    let updatedTower: TowerSite | null = null;
+    const nextList = towersRef.current.map((t) => {
+      if (t.id !== towerId) return t;
+      updatedTower = {
+        ...t,
+        splatPointCount: splat.pointCount,
+        splatPreviewUrl: previewUrl,
+        opnameProgress: Math.max(t.opnameProgress, 96),
+        lastAuditAt: `3DGS Cloud Loaded (${splat.pointCount.toLocaleString()} splats)`,
+      };
+      return updatedTower;
+    });
+    towersRef.current = nextList;
+    setTowers(nextList);
+    if (updatedTower) {
+      syncTowerToActiveBackends(updatedTower);
+    }
   };
 
   const autoTagRawLogs = (datumOffsetM?: number): number => {
-    const { nextOps, nextBands } = ensureOperatorsAndBandsFromLogs(rawLogs);
+    const currentLogs = rawLogsRef.current;
+    const currentTowers = towersRef.current;
+    const { nextOps, nextBands } = ensureOperatorsAndBandsFromLogs(currentLogs);
     let matchedCount = 0;
-    const tagged = rawLogs.map((log) => {
+    const tagged = currentLogs.map((log) => {
       let bestTower: TowerSite | null = null;
       let bestDist = Infinity;
 
-      for (const t of towers) {
+      for (const t of currentTowers) {
         const d = haversineMeters(log.lat, log.lon, t.lat, t.lon);
         if (d < bestDist) {
           bestDist = d;
@@ -1021,9 +1104,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      const decodedOp = nextOps.find(
-        (o) => o.mcc === log.mcc && (o.mnc === log.mnc || Number(o.mnc) === Number(log.mnc))
-      );
+      const decodedOp = nextOps.find((o) => o.mcc === log.mcc && mncMatches(o.mnc, log.mnc));
       const decodedBand = nextBands.find(
         (b) =>
           (!decodedOp || b.operatorId === decodedOp.id) &&
@@ -1072,51 +1153,56 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const applyTaggedLogsToTowers = (): number => {
+    const currentLogs = rawLogsRef.current;
+    const currentOps = operatorsRef.current;
+    const currentBands = bandsRef.current;
     let updatedAssetsCount = 0;
-    setTowers((prev) =>
-      prev.map((tower) => {
-        const logsForTower = rawLogs.filter((l) => l.matchedTowerId === tower.id);
-        if (logsForTower.length === 0) return tower;
+    const changedTowers: TowerSite[] = [];
 
-        const nextAssets = tower.assets.map((asset) => {
-          const matchedLog = logsForTower.find(
-            (l) => l.matchedAssetId === asset.id || (l.arfcn === asset.arfcn && l.pci === asset.pci)
-          );
-          if (!matchedLog) return asset;
-          updatedAssetsCount++;
-          const op = operators.find(
-            (o) =>
-              o.mcc === matchedLog.mcc &&
-              (o.mnc === matchedLog.mnc || Number(o.mnc) === Number(matchedLog.mnc))
-          );
-          const band = bands.find(
-            (b) =>
-              (!op || b.operatorId === op.id) &&
-              matchedLog.arfcn >= b.arfcnMin &&
-              matchedLog.arfcn <= b.arfcnMax
-          );
-          return {
-            ...asset,
-            operatorId: op?.id || asset.operatorId,
-            rat: matchedLog.rat,
-            band: band?.band || matchedLog.bandHint || asset.band,
-            frequencyLabel: band?.frequencyLabel || asset.frequencyLabel,
-            arfcn: matchedLog.arfcn,
-            pci: matchedLog.pci,
-            peakRsrp: Math.max(asset.peakRsrp, matchedLog.rsrp),
-            auditStatus: 'Verified' as const,
-          };
-        });
+    const nextList = towersRef.current.map((tower) => {
+      const logsForTower = currentLogs.filter((l) => l.matchedTowerId === tower.id);
+      if (logsForTower.length === 0) return tower;
 
-        const nextTower = recomputeTowerProgress({
-          ...tower,
-          lastAuditAt: 'Just now · Auto-Tagged RF Sync',
-          assets: nextAssets,
-        });
-        syncTowerToActiveBackends(nextTower);
-        return nextTower;
-      })
-    );
+      const nextAssets = tower.assets.map((asset) => {
+        const matchedLog = logsForTower.find(
+          (l) => l.matchedAssetId === asset.id || (l.arfcn === asset.arfcn && l.pci === asset.pci)
+        );
+        if (!matchedLog) return asset;
+        updatedAssetsCount++;
+        const op = currentOps.find(
+          (o) => o.mcc === matchedLog.mcc && mncMatches(o.mnc, matchedLog.mnc)
+        );
+        const band = currentBands.find(
+          (b) =>
+            (!op || b.operatorId === op.id) &&
+            matchedLog.arfcn >= b.arfcnMin &&
+            matchedLog.arfcn <= b.arfcnMax
+        );
+        return {
+          ...asset,
+          operatorId: op?.id || asset.operatorId,
+          rat: matchedLog.rat,
+          band: band?.band || matchedLog.bandHint || asset.band,
+          frequencyLabel: band?.frequencyLabel || asset.frequencyLabel,
+          arfcn: matchedLog.arfcn,
+          pci: matchedLog.pci,
+          peakRsrp: Math.max(asset.peakRsrp, matchedLog.rsrp),
+          auditStatus: 'Verified' as const,
+        };
+      });
+
+      const nextTower = recomputeTowerProgress({
+        ...tower,
+        lastAuditAt: 'Just now · Auto-Tagged RF Sync',
+        assets: nextAssets,
+      });
+      changedTowers.push(nextTower);
+      return nextTower;
+    });
+
+    towersRef.current = nextList;
+    setTowers(nextList);
+    changedTowers.forEach((nt) => syncTowerToActiveBackends(nt));
     return updatedAssetsCount;
   };
 
@@ -1230,12 +1316,20 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const fd = new FormData();
       if (videoFile) fd.append('video', videoFile);
       if (srtPoints.length > 0) {
+        const formatSrtTs = (totalSec: number) => {
+          const clamped = Math.max(0, Number.isFinite(totalSec) ? totalSec : 0);
+          const wholeMs = Math.round(clamped * 1000);
+          const ms = wholeMs % 1000;
+          const totalWholeSec = Math.floor(wholeMs / 1000);
+          const s = totalWholeSec % 60;
+          const m = Math.floor(totalWholeSec / 60) % 60;
+          const h = Math.floor(totalWholeSec / 3600);
+          return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+        };
         const srtText = srtPoints
           .map(
             (p, idx) =>
-              `${idx + 1}\n00:00:${String(Math.floor(p.startTimeSec)).padStart(2, '0')},000 --> 00:00:${String(
-                Math.floor(p.endTimeSec)
-              ).padStart(2, '0')},000\n${p.scanTimeIso} [latitude: ${p.lat}] [longitude: ${p.lon}] [rel_alt: ${
+              `${idx + 1}\n${formatSrtTs(p.startTimeSec)} --> ${formatSrtTs(p.endTimeSec)}\n${p.scanTimeIso} [latitude: ${p.lat}] [longitude: ${p.lon}] [rel_alt: ${
                 p.relAltM ?? Math.max(8, p.altitudeMsl - datumM)
               } abs_alt: ${p.altitudeMsl}]${
                 p.gimbalYawDeg !== undefined ? ` [gb_yaw: ${p.gimbalYawDeg}]` : ''
@@ -1532,11 +1626,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         })
         .catch(() => undefined);
 
-      if (isNewTower) {
-        setTowers((prev) => [updatedTower, ...prev]);
-      } else {
-        setTowers((prev) => prev.map((t) => (t.id === updatedTower.id ? updatedTower : t)));
-      }
+      const nextList = isNewTower
+        ? [updatedTower, ...towersRef.current]
+        : towersRef.current.map((t) => (t.id === updatedTower.id ? updatedTower : t));
+      towersRef.current = nextList;
+      setTowers(nextList);
       setSelectedTowerId(updatedTower.id);
 
       setPipelineConfig((prev) => ({
@@ -1567,9 +1661,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let videoFrames: ExtractedVideoFrame[] = [];
     if (videoFile) {
       onStageProgress?.(0, `Decoding ${videoFile.name} keyframes...`);
-      videoFrames = await extractVideoFramesForSrt(videoFile, srtPoints, (pct) => {
-        onStageProgress?.(0, `Extracting video frames (${pct}%)...`);
-      });
+      videoFrames = await extractVideoFramesForSrt(
+        videoFile,
+        srtPoints,
+        (pct) => {
+          onStageProgress?.(0, `Extracting video frames (${pct}%)...`);
+        },
+        signal
+      );
     } else {
       onStageProgress?.(0, `Using ${srtPoints.length || targetTower.flightFrames.length} telemetry poses`);
       await pause(180);
@@ -1724,11 +1823,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       })
       .catch(() => undefined);
 
-    if (isNewTower) {
-      setTowers((prev) => [finalSavedTower, ...prev]);
-    } else {
-      setTowers((prev) => prev.map((t) => (t.id === finalSavedTower.id ? finalSavedTower : t)));
-    }
+    const nextList = isNewTower
+      ? [finalSavedTower, ...towersRef.current]
+      : towersRef.current.map((t) => (t.id === finalSavedTower.id ? finalSavedTower : t));
+    towersRef.current = nextList;
+    setTowers(nextList);
     setSelectedTowerId(finalSavedTower.id);
 
     setPipelineConfig((prev) => ({
@@ -1750,6 +1849,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       headers: { 'X-Confirm-Clear': 'true' },
     });
     splatMetaIndex.current = {};
+    towersRef.current = [];
+    operatorsRef.current = [];
+    bandsRef.current = [];
+    rawLogsRef.current = [];
     setTowerMedia({});
     setAuditSnapshots({});
     setTowers([]);

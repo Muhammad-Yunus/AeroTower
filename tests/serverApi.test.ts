@@ -224,7 +224,71 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     const slice = new Uint8Array(await rangeRes.arrayBuffer());
     expect(Array.from(slice)).toEqual([0x02, 0x03, 0x04, 0x05, 0x06]);
 
-    // 5. Delete tower and verify media files are cleaned from disk and endpoints return 404
+    // 5. Malformed JSON, unexpected Multer field, .webm video MIME & non-numeric payload sanitization
+    const badJsonRes = await fetch(`${baseUrl}/api/bands`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: '{"broken": ',
+    });
+    expect(badJsonRes.status).toBe(400);
+    const badJsonBody = (await badJsonRes.json()) as { error: string };
+    expect(badJsonBody.error).toContain('Malformed JSON');
+
+    const badFd = new FormData();
+    badFd.append('unexpected_field', new Blob([fakeFrameBytes], { type: 'image/jpeg' }), 'x.jpg');
+    const badUploadRes = await fetch(`${baseUrl}/api/towers/${towerId}/media-upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: badFd,
+    });
+    expect(badUploadRes.status).toBe(400);
+    const badUploadJson = (await badUploadRes.json()) as { error: string };
+    expect(badUploadJson.error).toContain('Upload rejected');
+
+    const webmFd = new FormData();
+    webmFd.append('video', new Blob([fakeVideoBytes], { type: 'video/webm' }), 'orbit.webm');
+    const webmUpRes = await fetch(`${baseUrl}/api/towers/${towerId}/media-upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: webmFd,
+    });
+    expect(webmUpRes.status).toBe(200);
+
+    const webmGetRes = await fetch(`${baseUrl}/api/towers/${towerId}/video`);
+    expect(webmGetRes.status).toBe(200);
+    expect(webmGetRes.headers.get('content-type')).toContain('video/webm');
+
+    const bandRes = await fetch(`${baseUrl}/api/bands`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'b-nan-test',
+        operatorId: 'op-1',
+        rat: 'LTE',
+        band: 'B3',
+        frequencyLabel: '1800 MHz',
+        arfcnMin: 'not-a-number',
+        arfcnMax: null,
+        bandwidthMhz: 'bad',
+        spectrumOffsetPct: undefined,
+        spectrumWidthPct: 'bad',
+      }),
+    });
+    expect(bandRes.status).toBe(200);
+
+    const snapNanRes = await fetch(`${baseUrl}/api/towers/${towerId}/snapshots`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceLabel: 'Non-Numeric Guard Snapshot',
+        opnameProgress: 'NaN',
+        rfVerifiedProgress: 'invalid',
+        splatPointCount: 'bad',
+      }),
+    });
+    expect(snapNanRes.status).toBe(200);
+
+    // 6. Delete tower and verify media files are cleaned from disk and endpoints return 404
     const delRes = await fetch(`${baseUrl}/api/towers/${towerId}`, {
       method: 'DELETE',
       headers: authHeaders,
@@ -234,7 +298,7 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     const missingVideo = await fetch(`${baseUrl}/api/towers/${towerId}/video`);
     expect(missingVideo.status).toBe(404);
 
-    // 6. Workspace clear confirmation header enforcement + clear verification
+    // 7. Workspace clear confirmation header enforcement + clear verification
     const clearNoHdr = await fetch(`${baseUrl}/api/workspace/clear`, {
       method: 'POST',
       headers: authHeaders,

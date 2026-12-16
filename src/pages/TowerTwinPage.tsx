@@ -68,17 +68,21 @@ export const TowerTwinPage: React.FC = () => {
   const [baselineSnapId, setBaselineSnapId] = useState<string>('');
   const [compareSnapId, setCompareSnapId] = useState<string>('LIVE');
   const [savingSnap, setSavingSnap] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastLoadedTowerIdRef = useRef<string>('');
   const activeMedia = selectedTower ? towerMedia[selectedTower.id] : undefined;
   const towerSnapshots = useMemo(
     () => (selectedTower ? auditSnapshots[selectedTower.id] || [] : []),
     [auditSnapshots, selectedTower]
   );
 
-  // Sync selected asset and fetch audit snapshots when switching tower
+  // Sync selected asset and fetch audit snapshots ONLY when switching tower ID
   useEffect(() => {
+    const nextId = selectedTower?.id || '';
     if (!selectedTower) {
+      lastLoadedTowerIdRef.current = '';
       setSelectedAssetId('');
       setFrameIndex(0);
       setIsPlaying(false);
@@ -86,10 +90,27 @@ export const TowerTwinPage: React.FC = () => {
       setCompareSnapId('LIVE');
       return;
     }
-    setSelectedAssetId(selectedTower.assets[0]?.id || '');
-    setFrameIndex(Math.min(14, Math.max(0, selectedTower.flightFrames.length - 1)));
-    setIsPlaying(false);
-    void loadSnapshotsForTower(selectedTower.id);
+
+    if (nextId !== lastLoadedTowerIdRef.current) {
+      lastLoadedTowerIdRef.current = nextId;
+      setSelectedAssetId(selectedTower.assets[0]?.id || '');
+      setFrameIndex(Math.min(14, Math.max(0, selectedTower.flightFrames.length - 1)));
+      setIsPlaying(false);
+      setActionError(null);
+      void loadSnapshotsForTower(nextId);
+      return;
+    }
+
+    setSelectedAssetId((prev) =>
+      prev && selectedTower.assets.some((a) => a.id === prev)
+        ? prev
+        : selectedTower.assets[0]?.id || ''
+    );
+    setFrameIndex((prev) =>
+      selectedTower.flightFrames.length === 0
+        ? 0
+        : Math.min(prev, selectedTower.flightFrames.length - 1)
+    );
   }, [selectedTower, loadSnapshotsForTower]);
 
   // Keep baseline/compare snapshot selectors valid when snapshot list updates
@@ -136,13 +157,14 @@ export const TowerTwinPage: React.FC = () => {
   }, [selectedTower, towerSnapshots, baselineSnapId, compareSnapId, activeMedia]);
 
   // 4D Flight Playback loop
+  const frameCount = selectedTower?.flightFrames.length ?? 0;
   useEffect(() => {
-    if (!isPlaying || !selectedTower || selectedTower.flightFrames.length === 0) return;
+    if (!isPlaying || !selectedTower?.id || frameCount === 0) return;
     const timer = window.setInterval(() => {
-      setFrameIndex((prev) => (prev + 1) % (selectedTower.flightFrames.length || 1));
+      setFrameIndex((prev) => (prev + 1) % frameCount);
     }, 180);
     return () => window.clearInterval(timer);
-  }, [isPlaying, selectedTower]);
+  }, [isPlaying, selectedTower?.id, frameCount]);
 
   const activeAsset = useMemo(
     () =>
@@ -203,9 +225,14 @@ export const TowerTwinPage: React.FC = () => {
   const handleSplatUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const buffer = await file.arrayBuffer();
-    const parsed = parsePointCloudFile(buffer, file.name, selectedTower.heightMeters);
-    if (parsed) {
+    setActionError(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = parsePointCloudFile(buffer, file.name, selectedTower.heightMeters);
+      if (!parsed || parsed.positions.length === 0) {
+        setActionError(`Unable to parse valid 3D Gaussian vertices from "${file.name}".`);
+        return;
+      }
       await saveTowerSplat(selectedTower.id, {
         positions: parsed.positions,
         colors: parsed.colors,
@@ -218,8 +245,13 @@ export const TowerTwinPage: React.FC = () => {
         generatedAt: new Date().toISOString(),
       });
       setSplatVisible(true);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : `Failed to upload point cloud "${file.name}".`
+      );
+    } finally {
+      e.target.value = '';
     }
-    e.target.value = '';
   };
 
   const handleSelectAssetAndFocus = (assetId: string) => {
@@ -236,6 +268,19 @@ export const TowerTwinPage: React.FC = () => {
       <div className="relative flex-1 min-h-0 flex">
         {/* 3D VIEWPORT STAGE */}
         <div className="relative flex-1 min-w-0 h-full">
+          {actionError && (
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 max-w-md px-3.5 py-2 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs shadow-md flex items-center gap-2">
+              <span className="truncate">{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                aria-label="Dismiss error"
+                className="p-0.5 rounded hover:bg-red-100 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           <TowerThreeViewport
             tower={selectedTower}
             operators={operators}
@@ -745,11 +790,19 @@ export const TowerTwinPage: React.FC = () => {
               type="button"
               onClick={async () => {
                 setSavingSnap(true);
-                await createAuditSnapshot(
-                  selectedTower.id,
-                  `Manual Audit (${selectedTower.assets.length} assets)`
-                );
-                setSavingSnap(false);
+                setActionError(null);
+                try {
+                  await createAuditSnapshot(
+                    selectedTower.id,
+                    `Manual Audit (${selectedTower.assets.length} assets)`
+                  );
+                } catch (err) {
+                  setActionError(
+                    err instanceof Error ? err.message : 'Failed to save audit snapshot.'
+                  );
+                } finally {
+                  setSavingSnap(false);
+                }
               }}
               disabled={savingSnap}
               title="Save an immutable time-series audit snapshot to SQLite"
@@ -975,11 +1028,19 @@ export const TowerTwinPage: React.FC = () => {
                   type="button"
                   onClick={async () => {
                     setSavingSnap(true);
-                    await createAuditSnapshot(
-                      selectedTower.id,
-                      `Survey Capture (${selectedTower.assets.length} assets)`
-                    );
-                    setSavingSnap(false);
+                    setActionError(null);
+                    try {
+                      await createAuditSnapshot(
+                        selectedTower.id,
+                        `Survey Capture (${selectedTower.assets.length} assets)`
+                      );
+                    } catch (err) {
+                      setActionError(
+                        err instanceof Error ? err.message : 'Failed to capture audit snapshot.'
+                      );
+                    } finally {
+                      setSavingSnap(false);
+                    }
                   }}
                   disabled={savingSnap}
                   className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"

@@ -22,6 +22,26 @@ interface VectorGisMapProps {
 const DEFAULT_CENTER = { lat: -6.205, lng: 106.825 };
 const DEFAULT_ZOOM = 12;
 
+function hasValidCoords(lat: unknown, lon: unknown): lat is number {
+  return (
+    typeof lat === 'number' &&
+    typeof lon === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lon) <= 180
+  );
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function destinationPoint(
   lat: number,
   lng: number,
@@ -103,13 +123,16 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
 
   // Sort markers south-last for natural overlap depth
   const sortedTowers = useMemo(
-    () => [...towers].sort((a, b) => b.lat - a.lat),
+    () =>
+      [...towers]
+        .filter((t) => hasValidCoords(t.lat, t.lon))
+        .sort((a, b) => b.lat - a.lat),
     [towers]
   );
 
   // Pan smoothly to active tower
   useEffect(() => {
-    if (!map || !selectedTower) return;
+    if (!map || !selectedTower || !hasValidCoords(selectedTower.lat, selectedTower.lon)) return;
     map.panTo({ lat: selectedTower.lat, lng: selectedTower.lon });
   }, [map, selectedTower?.id, selectedTower?.lat, selectedTower?.lon]);
 
@@ -117,11 +140,22 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
 
   // Draw RF Sector Cones, Physics-Based Coverage Ring & Real Drone .SRT + RF Trajectory on Map
   useEffect(() => {
-    if (!map || !selectedTower || typeof google === 'undefined' || !google.maps) return;
+    if (
+      !map ||
+      !selectedTower ||
+      !hasValidCoords(selectedTower.lat, selectedTower.lon) ||
+      typeof google === 'undefined' ||
+      !google.maps
+    ) {
+      return;
+    }
 
     sectorPolygonsRef.current.forEach((p) => p.setMap(null));
     sectorPolygonsRef.current = [];
-    rsrpDotsRef.current.forEach((d) => d.setMap(null));
+    rsrpDotsRef.current.forEach((d) => {
+      google.maps.event.clearInstanceListeners(d);
+      d.setMap(null);
+    });
     rsrpDotsRef.current = [];
     if (footprintCircleRef.current) {
       footprintCircleRef.current.setMap(null);
@@ -211,8 +245,9 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
     sectorPolygonsRef.current = polygons;
 
     // Plot Drone GPS (.SRT) + RF RSRP merged flight path when telemetry frames exist
-    if (selectedTower.flightFrames.length > 1) {
-      const pathCoords = selectedTower.flightFrames.map((f) => ({ lat: f.lat, lng: f.lon }));
+    const validFrames = selectedTower.flightFrames.filter((f) => hasValidCoords(f.lat, f.lon));
+    if (validFrames.length > 1) {
+      const pathCoords = validFrames.map((f) => ({ lat: f.lat, lng: f.lon }));
       flightPathRef.current = new google.maps.Polyline({
         path: pathCoords,
         strokeColor: '#0F172A',
@@ -222,12 +257,14 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
         map,
       });
 
-      const step = Math.max(1, Math.floor(selectedTower.flightFrames.length / 24));
+      const step = Math.max(1, Math.floor(validFrames.length / 24));
       const dots: google.maps.Circle[] = [];
-      for (let i = 0; i < selectedTower.flightFrames.length; i += step) {
-        const f = selectedTower.flightFrames[i];
+      for (let i = 0; i < validFrames.length; i += step) {
+        const f = validFrames[i];
+        const safeRsrp = Number.isFinite(f.rsrp) ? f.rsrp : -120;
+        const safeAlt = Number.isFinite(f.altitudeAgl) ? f.altitudeAgl : 0;
         const rsrpColor =
-          f.rsrp >= -60 ? '#10B981' : f.rsrp >= -75 ? '#0078D4' : '#F59E0B';
+          safeRsrp >= -60 ? '#10B981' : safeRsrp >= -75 ? '#0078D4' : '#F59E0B';
         const dot = new google.maps.Circle({
           center: { lat: f.lat, lng: f.lon },
           radius: 6,
@@ -244,9 +281,9 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
           infoWindowRef.current.setPosition({ lat: f.lat, lng: f.lon });
           infoWindowRef.current.setContent(
             `<div style="font-family:system-ui,sans-serif;font-size:11px;line-height:1.45;color:#0f172a;padding:2px 4px">` +
-              `<strong>${f.operatorName} · ${f.rat} ${f.band}</strong><br/>` +
-              `RSRP: <b>${f.rsrp.toFixed(1)} dBm</b> · PCI ${f.pci}<br/>` +
-              `Alt: ${f.altitudeAgl.toFixed(1)}m AGL · ${f.scanTime}` +
+              `<strong>${escapeHtml(f.operatorName)} · ${escapeHtml(f.rat)} ${escapeHtml(f.band)}</strong><br/>` +
+              `RSRP: <b>${safeRsrp.toFixed(1)} dBm</b> · PCI ${escapeHtml(f.pci)}<br/>` +
+              `Alt: ${safeAlt.toFixed(1)}m AGL · ${escapeHtml(f.scanTime)}` +
             `</div>`
           );
           infoWindowRef.current.open(map);
@@ -271,7 +308,10 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
     return () => {
       sectorPolygonsRef.current.forEach((p) => p.setMap(null));
       sectorPolygonsRef.current = [];
-      rsrpDotsRef.current.forEach((d) => d.setMap(null));
+      rsrpDotsRef.current.forEach((d) => {
+        google.maps.event.clearInstanceListeners(d);
+        d.setMap(null);
+      });
       rsrpDotsRef.current = [];
       if (footprintCircleRef.current) {
         footprintCircleRef.current.setMap(null);
@@ -384,7 +424,7 @@ const TowerMapOverlay: React.FC<TowerMapOverlayProps> = ({
         <button
           type="button"
           onClick={() => {
-            if (!map || !selectedTower) return;
+            if (!map || !selectedTower || !hasValidCoords(selectedTower.lat, selectedTower.lon)) return;
             map.panTo({ lat: selectedTower.lat, lng: selectedTower.lon });
             map.setZoom(13);
           }}

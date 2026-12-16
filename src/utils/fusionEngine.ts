@@ -190,6 +190,13 @@ function splitCsvLine(line: string): string[] {
  * Real CSV / JSON parser for airborne RF scanner logs.
  * Resolves standard aliases and rejects invalid rows instead of fabricating coordinates.
  */
+function finiteNum(val: unknown, fallback: number): number {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function parseRfCsvOrJson(
   text: string,
   filename: string
@@ -197,10 +204,24 @@ export function parseRfCsvOrJson(
   const warnings: string[] = [];
 
   if (filename.toLowerCase().endsWith('.json')) {
-    const parsed = JSON.parse(text);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return {
+        entries: [],
+        warnings: ['Malformed JSON file: unable to parse RF log array.'],
+        detectedColumns: [],
+      };
+    }
     const arr = Array.isArray(parsed) ? parsed : [parsed];
     const entries: RawRfLogEntry[] = [];
-    arr.forEach((item, idx) => {
+    arr.forEach((rawItem, idx) => {
+      if (!rawItem || typeof rawItem !== 'object') {
+        warnings.push(`JSON item #${idx + 1} skipped (not an object).`);
+        return;
+      }
+      const item = rawItem as Record<string, unknown>;
       const lat = Number(item.lat ?? item.latitude);
       const lon = Number(item.lon ?? item.lng ?? item.longitude);
       const rsrp = Number(item.rsrp);
@@ -213,7 +234,7 @@ export function parseRfCsvOrJson(
         scan_time: String(item.scan_time || item.timestamp || new Date().toISOString()),
         lat,
         lon,
-        altitude: Number(item.altitude ?? item.alt ?? item.alt_msl ?? 50),
+        altitude: finiteNum(item.altitude ?? item.alt ?? item.alt_msl, 50),
         mcc: String(item.mcc ?? '510'),
         mnc: String(item.mnc ?? '10').padStart(2, '0'),
         operator_name: String(item.operator_name || item.operator || 'Unknown'),
@@ -221,18 +242,19 @@ export function parseRfCsvOrJson(
           ? '5G NR'
           : 'LTE') as RatType,
         freq: String(item.freq || item.frequency || item.band || 'Unknown'),
-        arfcn: Number(item.arfcn ?? item.earfcn ?? item.nrarfcn ?? 0),
-        pci: Number(item.pci ?? item.cell_id ?? 0),
+        arfcn: finiteNum(item.arfcn ?? item.earfcn ?? item.nrarfcn, 0),
+        pci: finiteNum(item.pci ?? item.cell_id, 0),
         rsrp,
-        rsrq: Number(item.rsrq ?? -8.5),
-        sinr: Number(item.sinr ?? 16.0),
+        rsrq: finiteNum(item.rsrq, -8.5),
+        sinr: finiteNum(item.sinr, 16.0),
         bandHint: item.band ? String(item.band) : undefined,
       });
     });
+    const firstObj = arr.find((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
     return {
       entries,
       warnings,
-      detectedColumns: arr[0] ? Object.keys(arr[0]) : [],
+      detectedColumns: firstObj ? Object.keys(firstObj) : [],
     };
   }
 
@@ -284,7 +306,7 @@ export function parseRfCsvOrJson(
 
     const rawRat = colRat >= 0 ? (cols[colRat] || '').toUpperCase() : 'LTE';
     const rat: RatType = rawRat.includes('5G') || rawRat.includes('NR') ? '5G NR' : 'LTE';
-    const arfcn = colArfcn >= 0 ? Number(cols[colArfcn]) || 0 : 0;
+    const arfcn = colArfcn >= 0 ? finiteNum(cols[colArfcn], 0) : 0;
     const rawMnc = colMnc >= 0 ? (cols[colMnc] || '').trim() : '10';
     const mnc = rawMnc.length === 1 ? `0${rawMnc}` : rawMnc;
 
@@ -293,17 +315,17 @@ export function parseRfCsvOrJson(
       scan_time: colTime >= 0 && cols[colTime] ? cols[colTime] : new Date().toISOString(),
       lat,
       lon,
-      altitude: colAlt >= 0 ? Number(cols[colAlt]) || 50 : 50,
+      altitude: colAlt >= 0 ? finiteNum(cols[colAlt], 50) : 50,
       mcc: colMcc >= 0 && cols[colMcc] ? cols[colMcc] : '510',
       mnc,
       operator_name: colOp >= 0 && cols[colOp] ? cols[colOp] : 'Unknown',
       rat,
       freq: colFreq >= 0 && cols[colFreq] ? cols[colFreq] : colBand >= 0 && cols[colBand] ? cols[colBand] : 'Decoded',
       arfcn,
-      pci: colPci >= 0 ? Number(cols[colPci]) || 0 : 0,
+      pci: colPci >= 0 ? finiteNum(cols[colPci], 0) : 0,
       rsrp,
-      rsrq: colRsrq >= 0 && Number.isFinite(Number(cols[colRsrq])) ? Number(cols[colRsrq]) : -8.5,
-      sinr: colSinr >= 0 && Number.isFinite(Number(cols[colSinr])) ? Number(cols[colSinr]) : 16.0,
+      rsrq: colRsrq >= 0 ? finiteNum(cols[colRsrq], -8.5) : -8.5,
+      sinr: colSinr >= 0 ? finiteNum(cols[colSinr], 16.0) : 16.0,
       bandHint: colBand >= 0 ? cols[colBand] : undefined,
     });
   }
@@ -317,8 +339,13 @@ export function parseRfCsvOrJson(
 export async function extractVideoFramesForSrt(
   videoFile: File,
   srtPoints: SrtTelemetryPoint[],
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
 ): Promise<ExtractedVideoFrame[]> {
+  if (signal?.aborted) {
+    throw new DOMException('Video frame extraction cancelled.', 'AbortError');
+  }
+
   const objectUrl = URL.createObjectURL(videoFile);
   const video = document.createElement('video');
   video.muted = true;
@@ -328,53 +355,91 @@ export async function extractVideoFramesForSrt(
 
   try {
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
       const onLoaded = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve();
       };
       const onErr = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new Error('Browser could not decode this video format. Try MP4 (H.264) or WebM.'));
       };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DOMException('Video frame extraction cancelled.', 'AbortError'));
+      };
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Timed out loading video metadata.'));
+      }, 12000);
       const cleanup = () => {
+        window.clearTimeout(timer);
         video.removeEventListener('loadedmetadata', onLoaded);
         video.removeEventListener('error', onErr);
+        signal?.removeEventListener('abort', onAbort);
       };
       video.addEventListener('loadedmetadata', onLoaded);
       video.addEventListener('error', onErr);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
 
-    const duration = Math.max(0.5, video.duration || 10);
+    const duration = Math.max(0.5, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10);
     const sampleCount = Math.min(36, Math.max(8, srtPoints.length > 0 ? Math.min(36, srtPoints.length) : 18));
 
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = 180;
     sampleCanvas.height = 101;
-    const sCtx = sampleCanvas.getContext('2d', { willReadFrequently: true })!;
+    const sCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
 
     const thumbCanvas = document.createElement('canvas');
     thumbCanvas.width = 320;
     thumbCanvas.height = 180;
-    const tCtx = thumbCanvas.getContext('2d')!;
+    const tCtx = thumbCanvas.getContext('2d');
+
+    if (!sCtx || !tCtx) {
+      throw new Error('2D Canvas context unavailable for video frame decoding.');
+    }
 
     const frames: ExtractedVideoFrame[] = [];
 
     for (let i = 0; i < sampleCount; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Video frame extraction cancelled.', 'AbortError');
+      }
       const frac = sampleCount === 1 ? 0 : i / (sampleCount - 1);
       const targetTime = Math.min(Math.max(0.02, duration - 0.04), Math.max(0.02, frac * duration));
 
       if (Math.abs(video.currentTime - targetTime) > 0.01) {
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           let settled = false;
           const finish = () => {
             if (settled) return;
             settled = true;
+            cleanup();
+            resolve();
+          };
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new DOMException('Video frame extraction cancelled.', 'AbortError'));
+          };
+          const cleanup = () => {
             window.clearTimeout(timer);
             video.removeEventListener('seeked', finish);
-            resolve();
+            signal?.removeEventListener('abort', onAbort);
           };
           const timer = window.setTimeout(finish, 2500);
           video.addEventListener('seeked', finish);
+          signal?.addEventListener('abort', onAbort, { once: true });
           video.currentTime = targetTime;
         });
       }
@@ -429,6 +494,9 @@ export async function extractVideoFramesForSrt(
 
     return frames;
   } finally {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
     URL.revokeObjectURL(objectUrl);
   }
 }
@@ -1224,21 +1292,28 @@ export function parsePointCloudFile(
     scales = new Float32Array(count * 3);
     quats = new Float32Array(count * 4);
     opacities = new Float32Array(count);
+    let validCount = 0;
     for (let i = 0; i < count; i++) {
       const off = i * 32;
-      positions[i * 3] = view.getFloat32(off, true);
-      positions[i * 3 + 1] = view.getFloat32(off + 4, true);
-      positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+      const px = view.getFloat32(off, true);
+      const py = view.getFloat32(off + 4, true);
+      const pz = view.getFloat32(off + 8, true);
+      if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) {
+        continue;
+      }
+      positions[validCount * 3] = px;
+      positions[validCount * 3 + 1] = py;
+      positions[validCount * 3 + 2] = pz;
       const sx = view.getFloat32(off + 12, true);
       const sy = view.getFloat32(off + 16, true);
       const sz = view.getFloat32(off + 20, true);
-      scales[i * 3] = Number.isFinite(sx) && sx > 0 ? sx : 0.085;
-      scales[i * 3 + 1] = Number.isFinite(sy) && sy > 0 ? sy : 0.085;
-      scales[i * 3 + 2] = Number.isFinite(sz) && sz > 0 ? sz : 0.085;
-      colors[i * 3] = view.getUint8(off + 24) / 255;
-      colors[i * 3 + 1] = view.getUint8(off + 25) / 255;
-      colors[i * 3 + 2] = view.getUint8(off + 26) / 255;
-      opacities[i] = Math.min(1, Math.max(0.05, view.getUint8(off + 27) / 255));
+      scales[validCount * 3] = Number.isFinite(sx) && sx > 0 ? sx : 0.085;
+      scales[validCount * 3 + 1] = Number.isFinite(sy) && sy > 0 ? sy : 0.085;
+      scales[validCount * 3 + 2] = Number.isFinite(sz) && sz > 0 ? sz : 0.085;
+      colors[validCount * 3] = view.getUint8(off + 24) / 255;
+      colors[validCount * 3 + 1] = view.getUint8(off + 25) / 255;
+      colors[validCount * 3 + 2] = view.getUint8(off + 26) / 255;
+      opacities[validCount] = Math.min(1, Math.max(0.05, view.getUint8(off + 27) / 255));
 
       let qw = (view.getUint8(off + 28) - 128) / 128;
       let qx = (view.getUint8(off + 29) - 128) / 128;
@@ -1256,10 +1331,19 @@ export function parsePointCloudFile(
         qy = 0;
         qz = 0;
       }
-      quats[i * 4] = qw;
-      quats[i * 4 + 1] = qx;
-      quats[i * 4 + 2] = qy;
-      quats[i * 4 + 3] = qz;
+      quats[validCount * 4] = qw;
+      quats[validCount * 4 + 1] = qx;
+      quats[validCount * 4 + 2] = qy;
+      quats[validCount * 4 + 3] = qz;
+      validCount++;
+    }
+    if (validCount === 0) return null;
+    if (validCount < count) {
+      positions = positions.slice(0, validCount * 3);
+      colors = colors.slice(0, validCount * 3);
+      scales = scales.slice(0, validCount * 3);
+      quats = quats.slice(0, validCount * 4);
+      opacities = opacities.slice(0, validCount);
     }
   } else if (lower.endsWith('.ply')) {
     const text = new TextDecoder().decode(buffer.slice(0, Math.min(buffer.byteLength, 4000000)));
@@ -1352,24 +1436,24 @@ export function encodeSplatBinary(splat: SplatPointCloud): Uint8Array {
   const view = new DataView(buf);
   for (let i = 0; i < count; i++) {
     const off = i * 32;
-    view.setFloat32(off, splat.positions[i * 3], true);
-    view.setFloat32(off + 4, splat.positions[i * 3 + 1], true);
-    view.setFloat32(off + 8, splat.positions[i * 3 + 2], true);
-    view.setFloat32(off + 12, splat.scales ? splat.scales[i * 3] : 0.09, true);
-    view.setFloat32(off + 16, splat.scales ? splat.scales[i * 3 + 1] : 0.09, true);
-    view.setFloat32(off + 20, splat.scales ? splat.scales[i * 3 + 2] : 0.09, true);
-    view.setUint8(off + 24, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255))));
-    view.setUint8(off + 25, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255))));
-    view.setUint8(off + 26, Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255))));
+    view.setFloat32(off, finiteNum(splat.positions[i * 3], 0), true);
+    view.setFloat32(off + 4, finiteNum(splat.positions[i * 3 + 1], 0), true);
+    view.setFloat32(off + 8, finiteNum(splat.positions[i * 3 + 2], 0), true);
+    view.setFloat32(off + 12, splat.scales ? finiteNum(splat.scales[i * 3], 0.09) : 0.09, true);
+    view.setFloat32(off + 16, splat.scales ? finiteNum(splat.scales[i * 3 + 1], 0.09) : 0.09, true);
+    view.setFloat32(off + 20, splat.scales ? finiteNum(splat.scales[i * 3 + 2], 0.09) : 0.09, true);
+    view.setUint8(off + 24, Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3], 0.7) * 255))));
+    view.setUint8(off + 25, Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3 + 1], 0.7) * 255))));
+    view.setUint8(off + 26, Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3 + 2], 0.7) * 255))));
     const alpha = splat.opacities && Number.isFinite(splat.opacities[i]) ? splat.opacities[i] : 0.92;
     view.setUint8(off + 27, Math.min(255, Math.max(0, Math.round(alpha * 255))));
 
     let qw = 1, qx = 0, qy = 0, qz = 0;
     if (splat.quats && splat.quats.length >= i * 4 + 4) {
-      qw = splat.quats[i * 4];
-      qx = splat.quats[i * 4 + 1];
-      qy = splat.quats[i * 4 + 2];
-      qz = splat.quats[i * 4 + 3];
+      qw = finiteNum(splat.quats[i * 4], 1);
+      qx = finiteNum(splat.quats[i * 4 + 1], 0);
+      qy = finiteNum(splat.quats[i * 4 + 2], 0);
+      qz = finiteNum(splat.quats[i * 4 + 3], 0);
       const qNorm = Math.hypot(qw, qx, qy, qz);
       if (qNorm > 1e-4) {
         qw /= qNorm;
@@ -1409,12 +1493,12 @@ export function encodePlyText(splat: SplatPointCloud): string {
     'end_header',
   ];
   for (let i = 0; i < n; i++) {
-    const x = splat.positions[i * 3].toFixed(4);
-    const y = splat.positions[i * 3 + 1].toFixed(4);
-    const z = splat.positions[i * 3 + 2].toFixed(4);
-    const r = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3] * 255)));
-    const g = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 1] * 255)));
-    const b = Math.min(255, Math.max(0, Math.round(splat.colors[i * 3 + 2] * 255)));
+    const x = finiteNum(splat.positions[i * 3], 0).toFixed(4);
+    const y = finiteNum(splat.positions[i * 3 + 1], 0).toFixed(4);
+    const z = finiteNum(splat.positions[i * 3 + 2], 0).toFixed(4);
+    const r = Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3], 0.7) * 255)));
+    const g = Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3 + 1], 0.7) * 255)));
+    const b = Math.min(255, Math.max(0, Math.round(finiteNum(splat.colors[i * 3 + 2], 0.7) * 255)));
     lines.push(`${x} ${y} ${z} ${r} ${g} ${b}`);
   }
   return `${lines.join('\n')}\n`;

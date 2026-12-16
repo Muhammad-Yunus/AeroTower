@@ -188,6 +188,38 @@ function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'tower';
 }
 
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function finiteOr(val: unknown, fallback: number): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function getVideoMimeType(nameOrPath: string): string {
+  const ext = path.extname(nameOrPath).toLowerCase();
+  switch (ext) {
+    case '.webm':
+      return 'video/webm';
+    case '.mov':
+      return 'video/quicktime';
+    case '.mkv':
+      return 'video/x-matroska';
+    case '.m4v':
+      return 'video/x-m4v';
+    case '.avi':
+      return 'video/x-msvideo';
+    default:
+      return 'video/mp4';
+  }
+}
+
 function resolveConfinedPath(baseDir: string, ...parts: string[]): string {
   const resolved = path.resolve(baseDir, ...parts);
   if (!resolved.startsWith(baseDir + path.sep)) {
@@ -304,6 +336,13 @@ function createAuthRateLimiter(maxAttempts = 12, windowMs = 5 * 60 * 1000) {
   return {
     check(ip: string): { allowed: boolean; retryAfterSec: number } {
       const now = Date.now();
+      if (hits.size > 500) {
+        for (const [k, timestamps] of hits.entries()) {
+          if (!timestamps.some((t) => now - t < windowMs)) {
+            hits.delete(k);
+          }
+        }
+      }
       const recent = (hits.get(ip) || []).filter((t) => now - t < windowMs);
       if (recent.length >= maxAttempts) {
         const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
@@ -574,10 +613,12 @@ function getSettingsRow() {
       profile: DEFAULT_PROFILE,
     };
   }
+  const parsedCfg = safeJsonParse<Record<string, unknown>>(row.pipeline_config_json, {});
+  const parsedProfile = safeJsonParse<Record<string, unknown>>(row.profile_json, {});
   return {
     selectedTowerId: row.selected_tower_id || '',
-    pipelineConfig: { ...DEFAULT_PIPELINE_CONFIG, ...JSON.parse(row.pipeline_config_json) },
-    profile: { ...DEFAULT_PROFILE, ...JSON.parse(row.profile_json) },
+    pipelineConfig: { ...DEFAULT_PIPELINE_CONFIG, ...parsedCfg },
+    profile: { ...DEFAULT_PROFILE, ...parsedProfile },
   };
 }
 
@@ -606,8 +647,8 @@ function mapTowerRow(r: Record<string, unknown>) {
     videoSourceName: r.video_source_name ? String(r.video_source_name) : undefined,
     srtSourceName: r.srt_source_name ? String(r.srt_source_name) : undefined,
     rfCsvSourceName: r.rf_csv_source_name ? String(r.rf_csv_source_name) : undefined,
-    assets: JSON.parse(String(r.assets_json || '[]')),
-    flightFrames: JSON.parse(String(r.flight_frames_json || '[]')),
+    assets: safeJsonParse<unknown[]>(r.assets_json, []),
+    flightFrames: safeJsonParse<unknown[]>(r.flight_frames_json, []),
   };
 }
 
@@ -694,7 +735,7 @@ function listMediaMetaFromDb() {
       samMaskUrl: r.sam_mask_url ? String(r.sam_mask_url) : undefined,
       rfHeatmapUrl: r.rf_heatmap_url ? String(r.rf_heatmap_url) : undefined,
       thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : undefined,
-      framePreviews: JSON.parse(String(r.frame_previews_json || '{}')),
+      framePreviews: safeJsonParse<Record<string, string>>(r.frame_previews_json, {}),
       hasVideoStream: Boolean((r.video_path && fs.existsSync(String(r.video_path))) || r.rustfs_video_key),
     };
   }
@@ -706,7 +747,7 @@ function listSnapshotsForTower(towerId: string) {
     .prepare('SELECT * FROM audit_snapshots WHERE tower_id = ? ORDER BY captured_at DESC')
     .all(towerId) as Record<string, unknown>[];
   return rows.map((r) => {
-    const assets = JSON.parse(String(r.assets_json || '[]')) as Array<{ auditStatus?: string }>;
+    const assets = safeJsonParse<Array<{ auditStatus?: string }>>(r.assets_json, []);
     const verifiedCount = assets.filter((a) => a.auditStatus === 'Verified').length;
     return {
       id: String(r.id),
@@ -784,18 +825,18 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
     lat,
     lon,
     String(tower.structureType || 'SST 4-Leg'),
-    Number(tower.heightMeters) || 60,
-    Math.max(4, Math.round(Number(tower.ringCount) || 15)),
-    Number(tower.groundElevationMsl) || 0,
+    finiteOr(tower.heightMeters, 60),
+    Math.max(4, Math.round(finiteOr(tower.ringCount, 15))),
+    finiteOr(tower.groundElevationMsl, 0),
     String(tower.lastAuditAt || nowIso),
-    Number(tower.opnameProgress) || 0,
-    Number(tower.rfVerifiedProgress) || 0,
+    Math.round(finiteOr(tower.opnameProgress, 0)),
+    Math.round(finiteOr(tower.rfVerifiedProgress, 0)),
     String(tower.summary || ''),
     String(tower.thumbnailUrl || ''),
     String(tower.splatPreviewUrl || ''),
     String(tower.samMaskUrl || ''),
     String(tower.rfHeatmapUrl || ''),
-    Number(tower.splatPointCount) || 0,
+    Math.max(0, Math.round(finiteOr(tower.splatPointCount, 0))),
     String(tower.videoSourceName || ''),
     String(tower.srtSourceName || ''),
     String(tower.rfCsvSourceName || ''),
@@ -1062,21 +1103,20 @@ async function buildExpressApp() {
     const sourceLabel = String(
       body.sourceLabel || (towerRow ? String(towerRow.last_audit_at) : 'Manual Audit Snapshot')
     );
-    const opnameProgress = Number(
-      body.opnameProgress !== undefined ? body.opnameProgress : towerRow?.opname_progress || 0
+    const opnameProgress = Math.round(
+      finiteOr(body.opnameProgress !== undefined ? body.opnameProgress : towerRow?.opname_progress, 0)
     );
-    const rfVerifiedProgress = Number(
-      body.rfVerifiedProgress !== undefined
-        ? body.rfVerifiedProgress
-        : towerRow?.rf_verified_progress || 0
+    const rfVerifiedProgress = Math.round(
+      finiteOr(body.rfVerifiedProgress !== undefined ? body.rfVerifiedProgress : towerRow?.rf_verified_progress, 0)
     );
-    const splatPointCount = Number(
-      body.splatPointCount !== undefined ? body.splatPointCount : towerRow?.splat_point_count || 0
+    const splatPointCount = Math.max(
+      0,
+      Math.round(finiteOr(body.splatPointCount !== undefined ? body.splatPointCount : towerRow?.splat_point_count, 0))
     );
     const assets = Array.isArray(body.assets)
       ? body.assets
       : towerRow
-        ? JSON.parse(String(towerRow.assets_json || '[]'))
+        ? safeJsonParse<unknown[]>(towerRow.assets_json, [])
         : [];
     const summary = String(body.summary || (towerRow ? String(towerRow.summary || '') : ''));
 
@@ -1140,10 +1180,14 @@ async function buildExpressApp() {
           | Record<string, unknown>
           | undefined;
 
-        const framePreviews: Record<string, string> = JSON.parse(
-          String(existing?.frame_previews_json || '{}')
+        const framePreviews: Record<string, string> = safeJsonParse<Record<string, string>>(
+          existing?.frame_previews_json,
+          {}
         );
-        const frameKeys: Record<string, string> = JSON.parse(String(existing?.frame_keys_json || '{}'));
+        const frameKeys: Record<string, string> = safeJsonParse<Record<string, string>>(
+          existing?.frame_keys_json,
+          {}
+        );
 
         let rustfsVideoKey = String(existing?.rustfs_video_key || '');
         let localVideoPath = String(existing?.video_path || '');
@@ -1283,7 +1327,7 @@ async function buildExpressApp() {
       .get(id) as { frame_keys_json?: string; frame_previews_json?: string } | undefined;
 
     if (!row) return res.status(404).end();
-    const frameKeys = JSON.parse(String(row.frame_keys_json || '{}')) as Record<string, string>;
+    const frameKeys = safeJsonParse<Record<string, string>>(row.frame_keys_json, {});
     const ref = frameKeys[frameIndex];
     if (ref?.startsWith('s3:')) {
       const buf = await rustfs.getObjectBuffer(ref.slice(3));
@@ -1313,6 +1357,20 @@ async function buildExpressApp() {
 
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
+    const pipeStreamSafely = (stream: Readable) => {
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+    };
+
     if (row?.rustfs_video_key) {
       const totalSize = await rustfs.headObjectSize(row.rustfs_video_key);
       if (totalSize !== null) {
@@ -1325,7 +1383,7 @@ async function buildExpressApp() {
         const obj = await rustfs.getObjectRangeStream(row.rustfs_video_key, s3Range);
         if (obj) {
           res.setHeader('Accept-Ranges', 'bytes');
-          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Content-Type', getVideoMimeType(row.rustfs_video_key));
           if (range) {
             res.status(206);
             res.setHeader('Content-Range', obj.contentRange || `bytes ${range.start}-${range.end}/${totalSize}`);
@@ -1334,7 +1392,7 @@ async function buildExpressApp() {
             res.status(200);
             res.setHeader('Content-Length', String(totalSize));
           }
-          obj.stream.pipe(res);
+          pipeStreamSafely(obj.stream);
           return;
         }
       }
@@ -1344,7 +1402,7 @@ async function buildExpressApp() {
       const stat = fs.statSync(row.video_path);
       const totalSize = stat.size;
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Type', getVideoMimeType(row.video_path));
 
       const range = parseByteRange(rangeHeader, totalSize);
       if (rangeHeader && !range) {
@@ -1355,12 +1413,12 @@ async function buildExpressApp() {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalSize}`);
         res.setHeader('Content-Length', String(range.end - range.start + 1));
-        fs.createReadStream(row.video_path, { start: range.start, end: range.end }).pipe(res);
+        pipeStreamSafely(fs.createReadStream(row.video_path, { start: range.start, end: range.end }));
         return;
       }
       res.status(200);
       res.setHeader('Content-Length', String(totalSize));
-      fs.createReadStream(row.video_path).pipe(res);
+      pipeStreamSafely(fs.createReadStream(row.video_path));
       return;
     }
     return res.status(404).json({ error: 'Drone video stream not found' });
@@ -1377,7 +1435,7 @@ async function buildExpressApp() {
       | undefined;
 
     const nowIso = new Date().toISOString();
-    const existingFrames = JSON.parse(String(existing?.frame_previews_json || '{}')) as Record<string, string>;
+    const existingFrames = safeJsonParse<Record<string, string>>(existing?.frame_previews_json, {});
     const incomingFrames =
       body.framePreviews && typeof body.framePreviews === 'object'
         ? (body.framePreviews as Record<string, string>)
@@ -1404,7 +1462,10 @@ async function buildExpressApp() {
     `).run(
       id,
       String(existing?.splat_path || ''),
-      body.splatPointCount !== undefined ? Number(body.splatPointCount) : Number(existing?.splat_point_count || 0),
+      Math.max(
+        0,
+        Math.round(finiteOr(body.splatPointCount !== undefined ? body.splatPointCount : existing?.splat_point_count, 0))
+      ),
       body.splatSource !== undefined ? String(body.splatSource) : String(existing?.splat_source || 'photogrammetry'),
       body.splatSourceName !== undefined ? String(body.splatSourceName) : String(existing?.splat_source_name || ''),
       body.splatGeneratedAt !== undefined ? String(body.splatGeneratedAt) : String(existing?.splat_generated_at || ''),
@@ -1584,11 +1645,11 @@ async function buildExpressApp() {
       String(b.rat || 'LTE'),
       String(b.band),
       String(b.frequencyLabel || '1800 MHz'),
-      Number(b.arfcnMin) || 0,
-      Number(b.arfcnMax) || 999999,
-      Number(b.bandwidthMhz) || 20,
-      Number(b.spectrumOffsetPct) || 20,
-      Number(b.spectrumWidthPct) || 14
+      Math.round(finiteOr(b.arfcnMin, 0)),
+      Math.round(finiteOr(b.arfcnMax, 999999)),
+      Math.max(1, Math.round(finiteOr(b.bandwidthMhz, 20))),
+      finiteOr(b.spectrumOffsetPct, 20),
+      finiteOr(b.spectrumWidthPct, 14)
     );
     res.json({ ok: true });
   });
@@ -1621,24 +1682,24 @@ async function buildExpressApp() {
         insertStmt.run(
           String(l.id),
           String(l.scan_time || ''),
-          Number(l.lat) || 0,
-          Number(l.lon) || 0,
-          Number(l.altitude) || 0,
+          finiteOr(l.lat, 0),
+          finiteOr(l.lon, 0),
+          finiteOr(l.altitude, 0),
           String(l.mcc || ''),
           String(l.mnc || ''),
           String(l.operator_name || ''),
           String(l.rat || 'LTE'),
           String(l.freq || ''),
-          Number(l.arfcn) || 0,
-          Number(l.pci) || 0,
-          Number(l.rsrp) || -95,
-          Number(l.rsrq) || -10,
-          Number(l.sinr) || 10,
+          Math.round(finiteOr(l.arfcn, 0)),
+          Math.round(finiteOr(l.pci, 0)),
+          finiteOr(l.rsrp, -95),
+          finiteOr(l.rsrq, -10),
+          finiteOr(l.sinr, 10),
           String(l.bandHint || ''),
           String(l.matchedTowerId || ''),
           String(l.matchedTowerName || ''),
-          l.distanceMeters !== undefined ? Number(l.distanceMeters) : null,
-          l.altitudeAgl !== undefined ? Number(l.altitudeAgl) : null,
+          l.distanceMeters !== undefined && Number.isFinite(Number(l.distanceMeters)) ? Number(l.distanceMeters) : null,
+          l.altitudeAgl !== undefined && Number.isFinite(Number(l.altitudeAgl)) ? Number(l.altitudeAgl) : null,
           String(l.decodedBand || ''),
           String(l.matchedAssetId || '')
         );
@@ -1666,6 +1727,29 @@ async function buildExpressApp() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Structured JSON error handler for Multer upload limits & malformed JSON bodies
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const filesMap = (req.files && typeof req.files === 'object' ? req.files : {}) as Record<
+      string,
+      Express.Multer.File[]
+    >;
+    const tempFiles = Object.values(filesMap).flat();
+    if (req.file) tempFiles.push(req.file);
+    if (tempFiles.length > 0) {
+      cleanupTempFiles(tempFiles);
+    }
+
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      return res.status(status).json({ error: `Upload rejected (${err.code}): ${err.message}` });
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Malformed JSON request body' });
+    }
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    return res.status(500).json({ error: message });
+  });
 
   return app;
 }

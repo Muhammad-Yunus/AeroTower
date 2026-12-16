@@ -330,6 +330,8 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     const videoTex = new THREE.CanvasTexture(videoCanvas);
     videoTex.colorSpace = THREE.SRGBColorSpace;
     let lastLoadedPreviewUrl = '';
+    let previewLoadSeq = 0;
+    let disposed = false;
 
     const drawHudPlaceholderFrame = (frame?: DroneFlightFrame) => {
       videoCtx.fillStyle = '#091526';
@@ -921,12 +923,19 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       const count = Math.floor(splatData.positions.length / 3);
       if (count === 0) return;
 
-      const srcPos = new Float32Array(splatData.positions.subarray(0, count * 3));
-      const srcCol = new Float32Array(splatData.colors.subarray(0, count * 3));
+      const srcPos = new Float32Array(count * 3);
+      const srcCol = new Float32Array(count * 3);
+      for (let i = 0; i < count * 3; i++) {
+        const p = splatData.positions[i];
+        const c = splatData.colors[i];
+        srcPos[i] = Number.isFinite(p) ? p : 0;
+        srcCol[i] = Number.isFinite(c) ? THREE.MathUtils.clamp(c, 0, 1) : 0.7;
+      }
       const srcScale = new Float32Array(count * 3);
       if (splatData.scales && splatData.scales.length >= count * 3) {
         for (let i = 0; i < count * 3; i++) {
-          srcScale[i] = THREE.MathUtils.clamp(splatData.scales[i], 0.03, 0.28);
+          const s = splatData.scales[i];
+          srcScale[i] = Number.isFinite(s) ? THREE.MathUtils.clamp(s, 0.03, 0.28) : 0.085;
         }
       } else {
         srcScale.fill(0.085);
@@ -939,7 +948,9 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           let qx = splatData.quats[i * 4 + 1];
           let qy = splatData.quats[i * 4 + 2];
           let qz = splatData.quats[i * 4 + 3];
-          const qLen = Math.hypot(qw, qx, qy, qz);
+          const finiteQ =
+            Number.isFinite(qw) && Number.isFinite(qx) && Number.isFinite(qy) && Number.isFinite(qz);
+          const qLen = finiteQ ? Math.hypot(qw, qx, qy, qz) : 0;
           if (qLen > 1e-4) {
             qw /= qLen;
             qx /= qLen;
@@ -965,7 +976,8 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       const srcOpacity = new Float32Array(count);
       if (splatData.opacities && splatData.opacities.length >= count) {
         for (let i = 0; i < count; i++) {
-          srcOpacity[i] = THREE.MathUtils.clamp(splatData.opacities[i], 0.05, 1.0);
+          const o = splatData.opacities[i];
+          srcOpacity[i] = Number.isFinite(o) ? THREE.MathUtils.clamp(o, 0.05, 1.0) : 0.92;
         }
       } else {
         srcOpacity.fill(0.92);
@@ -1222,9 +1234,11 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       const activeUrl = previewUrl || frame.framePreviewUrl || '';
       if (activeUrl && activeUrl !== lastLoadedPreviewUrl) {
         lastLoadedPreviewUrl = activeUrl;
+        const seq = ++previewLoadSeq;
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+          if (disposed || seq !== previewLoadSeq) return;
           videoCtx.drawImage(img, 0, 0, videoCanvas.width, videoCanvas.height);
           // Burn subtle live RF telemetry strip on bottom of 3D video plane
           videoCtx.fillStyle = 'rgba(15, 23, 42, 0.72)';
@@ -1240,11 +1254,14 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           requestRender();
         };
         img.onerror = () => {
+          if (disposed || seq !== previewLoadSeq) return;
+          lastLoadedPreviewUrl = '';
           drawHudPlaceholderFrame(frame);
           requestRender();
         };
         img.src = activeUrl;
       } else if (!activeUrl) {
+        previewLoadSeq++;
         lastLoadedPreviewUrl = '';
         drawHudPlaceholderFrame(frame);
       }
@@ -1393,6 +1410,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       }
       const w = renderer.domElement.clientWidth;
       const h = renderer.domElement.clientHeight;
+      if (w <= 0 || h <= 0) return;
       const nextTags: RingTagScreen[] = ringAnchors.map((anchor) => {
         _vec3A.copy(anchor.pos).project(camera);
         return {
@@ -1413,36 +1431,56 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     let lastTime = performance.now();
 
     function afterDraw(cb: () => void) {
+      if (disposed) return;
       try {
         const gl = renderer.getContext() as WebGL2RenderingContext;
         const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (!sync) {
-          frameId = window.setTimeout(cb, 80);
+          frameId = window.setTimeout(() => {
+            if (!disposed) cb();
+          }, 80);
           return;
         }
         gl.flush();
         const poll = () => {
+          if (disposed) {
+            try {
+              gl.deleteSync(sync);
+            } catch {
+              // ignore cleanup errors
+            }
+            return;
+          }
           const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
           if (state === gl.UNSIGNALED) {
             frameId = window.setTimeout(poll, 5);
           } else {
             gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
+            frameId = window.setTimeout(() => {
+              if (!disposed) cb();
+            }, 80);
           }
         };
         frameId = window.setTimeout(poll, 5);
       } catch {
-        frameId = window.setTimeout(cb, 80);
+        frameId = window.setTimeout(() => {
+          if (!disposed) cb();
+        }, 80);
       }
     }
 
     function requestRender() {
+      if (disposed) return;
       if (renderBusy) {
         renderDirty = true;
         return;
       }
       renderBusy = true;
       frameId = requestAnimationFrame((now) => {
+        if (disposed) {
+          renderBusy = false;
+          return;
+        }
         renderDirty = false;
         const delta = Math.min(0.1, (now - lastTime) / 1000);
         lastTime = now;
@@ -1483,7 +1521,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
 
         const done = () => {
           renderBusy = false;
-          if (renderDirty || stillAnimating || controlsChanged) {
+          if (!disposed && (renderDirty || stillAnimating || controlsChanged)) {
             requestRender();
           }
         };
@@ -1543,9 +1581,12 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     ro.observe(container);
 
     return () => {
+      disposed = true;
+      previewLoadSeq++;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       ro.disconnect();
+      controls.removeEventListener('change', requestRender);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
@@ -1566,23 +1607,24 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
     };
   }, []);
 
-  // Rebuild tower geometry when tower data or operators change
+  const splatStructSig = `${tower.id}|${tower.heightMeters}|${tower.structureType}|${tower.groundElevationMsl}|${tower.lat}|${tower.lon}|${tower.flightFrames.length}`;
+
+  // Rebuild tower geometry & dynamic overlays when tower data or operators change (without resetting 3DGS cloud)
   useEffect(() => {
     const h = sceneHandlesRef.current;
     if (!h) return;
     h.rebuildTower();
-    h.rebuildSplat();
     h.updateDynamicFrame();
     h.requestRender();
   }, [tower, operators]);
 
-  // Rebuild splat cloud if user uploads a custom .splat / .ply file
+  // Rebuild splat cloud only when tower spatial structure changes or user uploads a custom .splat / .ply file
   useEffect(() => {
     const h = sceneHandlesRef.current;
     if (!h) return;
     h.rebuildSplat();
     h.requestRender();
-  }, [uploadedSplatPoints]);
+  }, [splatStructSig, uploadedSplatPoints]);
 
   // Update drone frame, video frustum, RF beams, laser raycast, SAM boxes & visibility toggles
   useEffect(() => {

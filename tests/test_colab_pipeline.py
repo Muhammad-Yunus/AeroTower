@@ -127,6 +127,81 @@ class TestColabFusionAndStorage(unittest.TestCase):
                 storage_db.REPORTS_DIR = orig_reports
                 storage_db.DB_PATH = orig_db
 
+    def test_corrupted_json_columns_fallback_safely(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_data = storage_db.DATA_DIR
+            orig_clouds = storage_db.CLOUDS_DIR
+            orig_reports = storage_db.REPORTS_DIR
+            orig_db = storage_db.DB_PATH
+            try:
+                tmp_path = Path(tmpdir)
+                storage_db.DATA_DIR = tmp_path
+                storage_db.CLOUDS_DIR = tmp_path / "clouds"
+                storage_db.REPORTS_DIR = tmp_path / "reports"
+                storage_db.DB_PATH = tmp_path / "test_corrupt.db"
+
+                storage_db.init_db()
+                storage_db.upsert_tower_record(
+                    {
+                        "id": "tw-corrupt",
+                        "code": "CRPT-01",
+                        "name": "Corrupt JSON Guard Tower",
+                        "lat": -6.2,
+                        "lon": 106.8,
+                        "heightMeters": 50,
+                        "ringCount": 12,
+                    }
+                )
+                conn = sqlite3.connect(str(storage_db.DB_PATH))
+                try:
+                    conn.execute(
+                        "UPDATE towers SET assets_json = '{bad-json' WHERE tower_id = ?",
+                        ("tw-corrupt",),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO fusion_jobs (
+                            job_id, tower_id, created_at, sam_mode, gsplat_mode,
+                            splat_point_count, report_json, assets_json, flight_frames_json, previews_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "job-corrupt",
+                            "tw-corrupt",
+                            "2026-12-16T00:00:00Z",
+                            "sam3.1",
+                            "3dgs",
+                            1500,
+                            "{bad-report",
+                            "[bad-assets",
+                            "not-json",
+                            "{bad-prev",
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                towers = storage_db.list_towers_with_latest_jobs()
+                self.assertEqual(len(towers), 1)
+                self.assertEqual(towers[0]["assets"], [])
+                self.assertEqual(towers[0]["flightFrames"], [])
+                self.assertEqual(towers[0]["previews"], {})
+
+                job = storage_db.get_fusion_job("job-corrupt")
+                self.assertIsNotNone(job)
+                assert job is not None
+                self.assertEqual(job["report"], {})
+                self.assertEqual(job["assets"], [])
+                self.assertEqual(job["flightFrames"], [])
+            finally:
+                storage_db.DATA_DIR = orig_data
+                storage_db.CLOUDS_DIR = orig_clouds
+                storage_db.REPORTS_DIR = orig_reports
+                storage_db.DB_PATH = orig_db
+
 
 if __name__ == "__main__":
     unittest.main()
