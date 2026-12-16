@@ -211,3 +211,70 @@ export interface FusionExecutionReport {
   downloadSplatPath?: string;
   downloadPlyPath?: string;
 }
+
+export interface AuditSnapshot {
+  id: string;
+  towerId: string;
+  capturedAt: string;
+  sourceLabel: string;
+  opnameProgress: number;
+  rfVerifiedProgress: number;
+  splatPointCount: number;
+  assetCount: number;
+  verifiedCount: number;
+  assets: TowerAsset[];
+  summary: string;
+}
+
+export interface AssetDiffItem {
+  key: string;
+  status: 'added' | 'removed' | 'changed' | 'unchanged';
+  type: AssetType;
+  ringNumber: number;
+  band: string;
+  pci: number;
+  baseline?: TowerAsset;
+  current?: TowerAsset;
+  azimuthDeltaDeg: number;
+  tiltDeltaDeg: number;
+  rsrpDeltaDbm: number;
+}
+
+export interface AuditDiffSummary {
+  baselineId: string;
+  currentId: string;
+  baselineDate: string;
+  currentDate: string;
+  addedCount: number;
+  removedCount: number;
+  changedCount: number;
+  unchangedCount: number;
+  avgRsrpDeltaDbm: number;
+  items: AssetDiffItem[];
+}
+
+export interface AuthStatus {
+  authRequired: boolean;
+  claimed: boolean;
+  envConfigured: boolean;
+  authenticated: boolean;
+}
+
+export interface StorageStatus {
+  backend: 'rustfs-s3' | 'local-disk';
+  configured: boolean;
+  connected: boolean;
+  bucket: string;
+  endpoint?: string;
+  reason?: string;
+}
+
+export interface ColabJobProgress {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  stageIndex: number;
+  progressPct: number;
+  detail: string;
+  error?: string;
+}
+

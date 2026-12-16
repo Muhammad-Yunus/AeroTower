@@ -1,0 +1,125 @@
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+try:
+    from colab_backend import fusion_pipeline as fp  # noqa: E402
+    HAS_FP = True
+except ImportError:
+    fp = None  # type: ignore
+    HAS_FP = False
+
+from colab_backend import storage_db  # noqa: E402
+
+
+class TestColabFusionAndStorage(unittest.TestCase):
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_parse_drone_srt_and_rf_csv(self):
+        assert fp is not None
+        srt = """1
+00:00:00,000 --> 00:00:02,000
+2026-12-14 09:41:12
+[focal_len : 24.0] [latitude: -6.158380] [longitude: 106.905390] [rel_alt: 50.0 abs_alt: 56.0] [gb_yaw: 180.0 gb_pitch: -12.0]
+"""
+        pts = fp.parse_drone_srt(srt)
+        self.assertEqual(len(pts), 1)
+        self.assertAlmostEqual(pts[0]["lat"], -6.15838, places=5)
+        self.assertAlmostEqual(pts[0]["lon"], 106.90539, places=5)
+        self.assertAlmostEqual(pts[0]["gimbalYawDeg"], 180.0, places=1)
+        self.assertAlmostEqual(pts[0]["focalLenMm"], 24.0, places=1)
+
+        csv_text = (
+            "scan_time,lat,lon,altitude,mcc,mnc,operator_name,rat,band,arfcn,pci,rsrp,sinr\n"
+            "2026-12-14T09:41:12Z,-6.15838,106.90539,56.0,510,10,Telkomsel,5G NR,n40,465210,304,-52.1,21.5\n"
+        )
+        entries, warnings = fp.parse_rf_csv_or_json(csv_text, "scan.csv")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(warnings), 0)
+        self.assertEqual(entries[0]["rat"], "5G NR")
+        self.assertEqual(entries[0]["pci"], 304)
+        self.assertAlmostEqual(entries[0]["rsrp"], -52.1, places=1)
+
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_reconstruct_3dgs_and_binary_splat_encoding(self):
+        assert fp is not None
+        srt_pts = fp.parse_drone_srt(
+            "1\n00:00:00,000 --> 00:00:02,000\n[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0]\n"
+        )
+        cloud = fp.reconstruct_3dgs_splats(
+            srt_points=srt_pts,
+            video_frames=[],
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=60.0,
+            structure_type="SST 4-Leg",
+            datum_m=6.0,
+            source_name="unit.srt",
+        )
+        self.assertGreater(cloud["pointCount"], 500)
+        self.assertEqual(cloud["scales"].shape, (cloud["pointCount"], 3))
+
+        splat_bytes = fp.encode_splat_binary(
+            cloud["positions"], cloud["colors"], cloud["scales"]
+        )
+        self.assertEqual(len(splat_bytes), cloud["pointCount"] * 32)
+        x, y, z, sx, sy, sz, r, g, b, a = struct.unpack("<6f4B", splat_bytes[:28])
+        self.assertGreater(sx, 0.0)
+        self.assertGreater(sy, 0.0)
+        self.assertGreater(sz, 0.0)
+        self.assertEqual(a, 235)
+
+        ply_bytes = fp.encode_ply_text(cloud["positions"], cloud["colors"]).decode("utf-8")
+        self.assertIn("format ascii 1.0", ply_bytes)
+        self.assertIn(f"element vertex {cloud['pointCount']}", ply_bytes)
+
+    def test_sqlite_tower_crud_isolated(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_data = storage_db.DATA_DIR
+            orig_clouds = storage_db.CLOUDS_DIR
+            orig_reports = storage_db.REPORTS_DIR
+            orig_db = storage_db.DB_PATH
+            try:
+                tmp_path = Path(tmpdir)
+                storage_db.DATA_DIR = tmp_path
+                storage_db.CLOUDS_DIR = tmp_path / "clouds"
+                storage_db.REPORTS_DIR = tmp_path / "reports"
+                storage_db.DB_PATH = tmp_path / "test_aerotower.db"
+
+                storage_db.init_db()
+                storage_db.upsert_tower_record(
+                    {
+                        "id": "tw-py-1",
+                        "code": "PY-01",
+                        "name": "Isolated Python Tower",
+                        "lat": -6.2,
+                        "lon": 106.8,
+                        "heightMeters": 55,
+                        "ringCount": 14,
+                        "structureType": "SST 3-Leg",
+                        "assets": [{"id": "a1", "auditStatus": "Verified"}],
+                    }
+                )
+                rows = storage_db.list_towers_with_latest_jobs()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["code"], "PY-01")
+                self.assertEqual(rows[0]["rfVerifiedProgress"], 100)
+
+                deleted = storage_db.delete_tower_record("tw-py-1")
+                self.assertTrue(deleted)
+                self.assertEqual(storage_db.list_towers_with_latest_jobs(), [])
+            finally:
+                storage_db.DATA_DIR = orig_data
+                storage_db.CLOUDS_DIR = orig_clouds
+                storage_db.REPORTS_DIR = orig_reports
+                storage_db.DB_PATH = orig_db
+
+
+if __name__ == "__main__":
+    unittest.main()

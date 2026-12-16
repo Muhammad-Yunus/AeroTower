@@ -909,59 +909,75 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           sourceName: curTower.code,
         });
 
-      const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.BufferAttribute(splatData.positions, 3));
-      geom.setAttribute('color', new THREE.BufferAttribute(splatData.colors, 3));
+      const count = Math.floor(splatData.positions.length / 3);
+      if (count === 0) return;
 
-      const count = splatData.positions.length / 3;
-      const pointScales = new Float32Array(count);
+      const scaleTriples = new Float32Array(count * 3);
       if (splatData.scales && splatData.scales.length >= count * 3) {
-        for (let i = 0; i < count; i++) {
-          const meanS =
-            (splatData.scales[i * 3] + splatData.scales[i * 3 + 1] + splatData.scales[i * 3 + 2]) /
-            3;
-          pointScales[i] = THREE.MathUtils.clamp(meanS / 0.085, 0.55, 1.9);
+        for (let i = 0; i < count * 3; i++) {
+          scaleTriples[i] = THREE.MathUtils.clamp(splatData.scales[i], 0.03, 0.28);
         }
       } else {
-        pointScales.fill(1.0);
+        scaleTriples.fill(0.085);
       }
-      geom.setAttribute('aScale', new THREE.BufferAttribute(pointScales, 1));
 
-      const baseSplatSize = customSplat ? 124.0 : 148.0;
-      const baseAlpha = customSplat ? 0.88 : 0.72;
+      const quadGeom = new THREE.PlaneGeometry(2, 2);
+      const instGeom = new THREE.InstancedBufferGeometry();
+      instGeom.index = quadGeom.index;
+      instGeom.attributes.position = quadGeom.attributes.position;
+      instGeom.attributes.uv = quadGeom.attributes.uv;
+      instGeom.setAttribute('aOffset', new THREE.InstancedBufferAttribute(splatData.positions, 3));
+      instGeom.setAttribute('aColor', new THREE.InstancedBufferAttribute(splatData.colors, 3));
+      instGeom.setAttribute('aScale3', new THREE.InstancedBufferAttribute(scaleTriples, 3));
+      instGeom.instanceCount = count;
+
+      const baseAlpha = customSplat ? 0.86 : 0.7;
+      const scaleMult = customSplat ? 1.55 : 1.75;
       const mat = new THREE.ShaderMaterial({
         uniforms: {
-          uScale: { value: baseSplatSize * renderer.getPixelRatio() },
           uOpacity: { value: baseAlpha },
+          uScaleMult: { value: scaleMult },
         },
         vertexShader: `
-          attribute vec3 color;
-          attribute float aScale;
+          attribute vec3 aOffset;
+          attribute vec3 aColor;
+          attribute vec3 aScale3;
           varying vec3 vColor;
-          uniform float uScale;
+          varying vec2 vQuad;
+          uniform float uScaleMult;
           void main() {
-            vColor = color;
-            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-            gl_PointSize = clamp((uScale * aScale) / max(1.0, -mvPos.z), 2.0, 26.0);
-            gl_Position = projectionMatrix * mvPos;
+            vColor = aColor;
+            vQuad = position.xy;
+
+            // Project 3D anisotropic Gaussian axes into view-space billboard extents
+            vec4 mvCenter = modelViewMatrix * vec4(aOffset, 1.0);
+            vec3 viewRight = vec3(modelViewMatrix[0][0], modelViewMatrix[1][0], modelViewMatrix[2][0]);
+            vec3 viewUp    = vec3(modelViewMatrix[0][1], modelViewMatrix[1][1], modelViewMatrix[2][1]);
+            float rx = length(vec3(viewRight.x * aScale3.x, viewRight.y * aScale3.y, viewRight.z * aScale3.z));
+            float ry = length(vec3(viewUp.x * aScale3.x, viewUp.y * aScale3.y, viewUp.z * aScale3.z));
+
+            mvCenter.xy += position.xy * vec2(max(0.035, rx), max(0.035, ry)) * uScaleMult;
+            gl_Position = projectionMatrix * mvCenter;
           }
         `,
         fragmentShader: `
           varying vec3 vColor;
+          varying vec2 vQuad;
           uniform float uOpacity;
           void main() {
-            vec2 cxy = 2.0 * gl_PointCoord - 1.0;
-            float r2 = dot(cxy, cxy);
+            float r2 = dot(vQuad, vQuad);
             if (r2 > 1.0) discard;
-            float gauss = exp(-r2 * 3.6);
+            float gauss = exp(-r2 * 3.1);
             gl_FragColor = vec4(vColor, gauss * uOpacity);
           }
         `,
         transparent: true,
         depthWrite: false,
       });
-      const points = new THREE.Points(geom, mat);
-      splatGroup.add(points);
+
+      const splatMesh = new THREE.Mesh(instGeom, mat);
+      splatMesh.frustumCulled = false;
+      splatGroup.add(splatMesh);
     };
 
     // Update SAM visibility, RF Beams, Video Frustum, Drone Pose, Boresight Laser & Asset Highlight

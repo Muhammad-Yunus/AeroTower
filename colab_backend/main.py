@@ -1,12 +1,15 @@
 """
 Aero Tower Colab FastAPI Server
 Exposes REST endpoints for Video -> 3DGS -> SAM Segmentation/Clustering, RF CSV Fusion,
-SQLite Persistent Job History, RustFS (S3) Storage, and Audit Report Export.
+Async Job Queue + SSE Progress Streaming, Bearer Token Auth, SQLite Persistent Job History,
+RustFS (S3) Storage, and Audit Report Export.
 """
 
 from __future__ import annotations
 
+import asyncio
 import csv
+import hmac
 import html
 import io
 import json
@@ -14,10 +17,12 @@ import math
 import os
 import sys
 import tempfile
+import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_DIR not in sys.path:
@@ -25,9 +30,9 @@ if _BACKEND_DIR not in sys.path:
 
 import cv2
 import numpy as np
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from fusion_pipeline import (
     HAS_GSPLAT,
@@ -67,22 +72,55 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Aero Tower Colab GPU Backend",
-    description="Drone Video 3D Gaussian Splatting, Gated SAM, Optical Flow, RF Fusion, SQLite & RustFS API",
-    version="1.1.0",
+    description="Drone Video 3D Gaussian Splatting, Gated SAM, Optical Flow, Async Queue, SQLite & RustFS API",
+    version="1.2.0",
     lifespan=_lifespan,
 )
 
+
+def _resolve_cors_origins() -> List[str]:
+    raw = os.environ.get("CORS_ALLOW_ORIGINS", "").strip()
+    if raw:
+        origins = [o.strip() for o in raw.split(",") if o.strip()]
+        if origins:
+            return origins
+    defaults = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    app_url = os.environ.get("APP_URL", "").strip().rstrip("/")
+    if app_url and app_url not in defaults:
+        defaults.append(app_url)
+    return defaults
+
+
+_CORS_ORIGINS = _resolve_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+def verify_colab_token(authorization: Optional[str] = Header(default=None)) -> None:
+    """Enforces Bearer COLAB_API_TOKEN when configured in server environment."""
+    expected = os.environ.get("COLAB_API_TOKEN", "").strip()
+    if not expected:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer COLAB_API_TOKEN.")
+    supplied = authorization[7:].strip()
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Invalid COLAB_API_TOKEN.")
+
+
 # Keep up to 12 most recent generated .splat / .ply clouds in RAM for zero-latency reads
 JOB_CACHE: "OrderedDict[str, Dict[str, bytes]]" = OrderedDict()
 MAX_CACHED_JOBS = 12
+
+# Async Job Queue State
+ASYNC_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+ASYNC_LOCK = threading.Lock()
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aerotower-3dgs")
 
 
 def _store_job_cloud(job_id: str, splat_bytes: bytes, ply_bytes: bytes) -> None:
@@ -91,85 +129,61 @@ def _store_job_cloud(job_id: str, splat_bytes: bytes, ply_bytes: bytes) -> None:
         JOB_CACHE.popitem(last=False)
 
 
-@app.get("/health")
-def health() -> Dict[str, Any]:
-    cuda_ok = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
-    gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
-    db_info = init_db()
-    return {
-        "status": "ok",
-        "cuda": cuda_ok,
-        "device": gpu_name,
-        "opencv": cv2.__version__,
-        "torch": torch.__version__ if (HAS_TORCH and torch is not None) else None,
-        "gsplatInstalled": HAS_GSPLAT,
-        "samStatus": get_sam_status(),
-        "database": db_info,
-        "rustfs": RUSTFS.check_health(),
-        "cachedJobs": len(JOB_CACHE),
-    }
+def _update_async_job(
+    job_id: str,
+    *,
+    status: Optional[str] = None,
+    stage_index: Optional[int] = None,
+    progress_pct: Optional[int] = None,
+    detail: Optional[str] = None,
+    error: Optional[str] = None,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    with ASYNC_LOCK:
+        entry = ASYNC_JOBS.get(job_id)
+        if not entry:
+            return
+        if status is not None:
+            entry["status"] = status
+        if stage_index is not None:
+            entry["stageIndex"] = stage_index
+        if progress_pct is not None:
+            entry["progressPct"] = progress_pct
+        if detail is not None:
+            entry["detail"] = detail
+        if error is not None:
+            entry["error"] = error
+        if result is not None:
+            entry["result"] = result
 
 
-@app.post("/api/rf/parse")
-async def parse_rf_endpoint(
-    rf_csv: Optional[UploadFile] = File(default=None),
-    srt: Optional[UploadFile] = File(default=None),
+def _execute_fusion_pipeline(
+    *,
+    job_id: str,
+    raw_video_bytes: Optional[bytes],
+    video_filename: Optional[str],
+    srt_points: List[Dict[str, Any]],
+    srt_filename: Optional[str],
+    rf_entries: List[Dict[str, Any]],
+    rf_warnings: List[str],
+    tower_id: str,
+    tower_name: str,
+    tower_code: str,
+    tower_region: str,
+    tower_address: str,
+    tower_lat: Optional[float],
+    tower_lon: Optional[float],
+    height_meters: float,
+    ring_count: int,
+    structure_type: str,
+    time_drift_sec: float,
+    datum_m: float,
+    operators: List[Dict[str, Any]],
+    bands: List[Dict[str, Any]],
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    srt_points: List[Dict[str, Any]] = []
-    rf_entries: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-
-    if srt is not None:
-        srt_text = (await srt.read()).decode("utf-8", errors="replace")
-        srt_points = parse_drone_srt(srt_text)
-
-    if rf_csv is not None:
-        rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
-        rf_entries, warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
-
-    return {
-        "srtPoints": srt_points,
-        "rfEntries": rf_entries,
-        "warnings": warnings,
-    }
-
-
-@app.post("/api/fusion/process")
-async def process_fusion(
-    video: Optional[UploadFile] = File(default=None),
-    srt: Optional[UploadFile] = File(default=None),
-    rf_csv: Optional[UploadFile] = File(default=None),
-    tower_id: str = Form(default="NEW_FROM_SCAN"),
-    tower_name: str = Form(default="Colab Scanned Site"),
-    tower_code: str = Form(default=""),
-    tower_region: str = Form(default="Field Scan"),
-    tower_address: str = Form(default=""),
-    tower_lat: Optional[float] = Form(default=None),
-    tower_lon: Optional[float] = Form(default=None),
-    height_meters: float = Form(default=60.0),
-    ring_count: int = Form(default=15),
-    structure_type: str = Form(default="SST 4-Leg"),
-    time_drift_sec: float = Form(default=0.0),
-    datum_m: float = Form(default=6.0),
-    operators_json: str = Form(default="[]"),
-    bands_json: str = Form(default="[]"),
-) -> Dict[str, Any]:
-    srt_points: List[Dict[str, Any]] = []
-    if srt is not None:
-        srt_text = (await srt.read()).decode("utf-8", errors="replace")
-        srt_points = parse_drone_srt(srt_text)
-
-    rf_entries: List[Dict[str, Any]] = []
-    rf_warnings: List[str] = []
-    if rf_csv is not None:
-        rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
-        rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
-
-    if not srt_points and not rf_entries and video is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Upload at least one scan file (video, .srt, or rf_csv).",
-        )
+    if not srt_points and not rf_entries and not raw_video_bytes:
+        raise ValueError("Upload at least one scan file (video, .srt, or rf_csv).")
 
     gps_pool = srt_points if srt_points else rf_entries
     if tower_lat is None or tower_lon is None:
@@ -180,30 +194,26 @@ async def process_fusion(
             tower_lat, tower_lon = -6.18, 106.84
 
     if not (math.isfinite(float(tower_lat)) and math.isfinite(float(tower_lon))):
-        raise HTTPException(status_code=400, detail="Invalid tower_lat / tower_lon coordinates.")
-
-    try:
-        operators = json.loads(operators_json) if operators_json else []
-        bands = json.loads(bands_json) if bands_json else []
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+        raise ValueError("Invalid tower_lat / tower_lon coordinates.")
 
     video_frames: List[Dict[str, Any]] = []
-    video_name: Optional[str] = None
-    raw_video_bytes: Optional[bytes] = None
-    if video is not None:
-        raw_video_bytes = await video.read()
-        if raw_video_bytes:
-            video_name = video.filename or "drone.mp4"
-            suffix = os.path.splitext(video_name)[1] or ".mp4"
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(raw_video_bytes)
-                tmp_path = tmp.name
-            try:
-                video_frames = extract_video_frames_and_optical_flow(tmp_path, srt_points)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+    if raw_video_bytes:
+        if progress_cb:
+            progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
+        suffix = os.path.splitext(video_filename or "drone.mp4")[1] or ".mp4"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(raw_video_bytes)
+            tmp_path = tmp.name
+        try:
+            video_frames = extract_video_frames_and_optical_flow(tmp_path, srt_points)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+    elif progress_cb:
+        progress_cb(1, 24, "Aligning .SRT telemetry poses & airborne RF logs...")
+
+    if progress_cb:
+        progress_cb(3, 48, "Training volumetric 3D Gaussian Splatting cloud...")
 
     splat = reconstruct_3dgs_splats(
         srt_points=srt_points,
@@ -213,7 +223,7 @@ async def process_fusion(
         height_meters=float(height_meters),
         structure_type=structure_type,
         datum_m=float(datum_m),
-        source_name=video_name or (srt.filename if srt else None) or "colab-3dgs",
+        source_name=video_filename or srt_filename or "colab-3dgs",
     )
 
     resolved_tower_id = (
@@ -221,6 +231,9 @@ async def process_fusion(
         if tower_id == "NEW_FROM_SCAN"
         else tower_id
     )
+
+    if progress_cb:
+        progress_cb(4, 72, "Running SAM segmentation & RF boresight raycast fusion...")
 
     fusion = run_sam31_segmentation_and_rf_fusion(
         tower_id=resolved_tower_id,
@@ -239,7 +252,9 @@ async def process_fusion(
         bands=bands,
     )
 
-    job_id = uuid.uuid4().hex[:12]
+    if progress_cb:
+        progress_cb(6, 90, "Persisting .splat binary, SQLite DB & RustFS object store...")
+
     splat_bytes = encode_splat_binary(splat["positions"], splat["colors"], scales=splat.get("scales"))
     ply_bytes = encode_ply_text(splat["positions"], splat["colors"])
     _store_job_cloud(job_id, splat_bytes, ply_bytes)
@@ -272,7 +287,7 @@ async def process_fusion(
             "rfHeatmapUrl": fusion.get("rfHeatmapUrl"),
         },
         video_bytes=raw_video_bytes,
-        video_filename=video_name,
+        video_filename=video_filename,
     )
 
     return {
@@ -299,12 +314,286 @@ async def process_fusion(
     }
 
 
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    cuda_ok = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
+    db_info = init_db()
+    return {
+        "status": "ok",
+        "cuda": cuda_ok,
+        "device": gpu_name,
+        "opencv": cv2.__version__,
+        "torch": torch.__version__ if (HAS_TORCH and torch is not None) else None,
+        "gsplatInstalled": HAS_GSPLAT,
+        "samStatus": get_sam_status(),
+        "database": db_info,
+        "rustfs": RUSTFS.check_health(),
+        "authRequired": bool(os.environ.get("COLAB_API_TOKEN", "").strip()),
+        "cachedJobs": len(JOB_CACHE),
+    }
+
+
+@app.post("/api/rf/parse")
+async def parse_rf_endpoint(
+    rf_csv: Optional[UploadFile] = File(default=None),
+    srt: Optional[UploadFile] = File(default=None),
+) -> Dict[str, Any]:
+    srt_points: List[Dict[str, Any]] = []
+    rf_entries: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    if srt is not None:
+        srt_text = (await srt.read()).decode("utf-8", errors="replace")
+        srt_points = parse_drone_srt(srt_text)
+
+    if rf_csv is not None:
+        rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
+        rf_entries, warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+
+    return {
+        "srtPoints": srt_points,
+        "rfEntries": rf_entries,
+        "warnings": warnings,
+    }
+
+
+@app.post("/api/fusion/jobs", status_code=202, dependencies=[Depends(verify_colab_token)])
+async def enqueue_fusion_job(
+    video: Optional[UploadFile] = File(default=None),
+    srt: Optional[UploadFile] = File(default=None),
+    rf_csv: Optional[UploadFile] = File(default=None),
+    tower_id: str = Form(default="NEW_FROM_SCAN"),
+    tower_name: str = Form(default="Colab Scanned Site"),
+    tower_code: str = Form(default=""),
+    tower_region: str = Form(default="Field Scan"),
+    tower_address: str = Form(default=""),
+    tower_lat: Optional[float] = Form(default=None),
+    tower_lon: Optional[float] = Form(default=None),
+    height_meters: float = Form(default=60.0),
+    ring_count: int = Form(default=15),
+    structure_type: str = Form(default="SST 4-Leg"),
+    time_drift_sec: float = Form(default=0.0),
+    datum_m: float = Form(default=6.0),
+    operators_json: str = Form(default="[]"),
+    bands_json: str = Form(default="[]"),
+) -> Dict[str, Any]:
+    srt_points: List[Dict[str, Any]] = []
+    srt_name = srt.filename if srt is not None else None
+    if srt is not None:
+        srt_text = (await srt.read()).decode("utf-8", errors="replace")
+        srt_points = parse_drone_srt(srt_text)
+
+    rf_entries: List[Dict[str, Any]] = []
+    rf_warnings: List[str] = []
+    if rf_csv is not None:
+        rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
+        rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+
+    raw_video_bytes: Optional[bytes] = None
+    video_name: Optional[str] = None
+    if video is not None:
+        raw_video_bytes = await video.read()
+        if raw_video_bytes:
+            video_name = video.filename or "drone.mp4"
+
+    if not srt_points and not rf_entries and not raw_video_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Upload at least one scan file (video, .srt, or rf_csv).",
+        )
+
+    try:
+        operators = json.loads(operators_json) if operators_json else []
+        bands = json.loads(bands_json) if bands_json else []
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+
+    job_id = uuid.uuid4().hex[:12]
+    with ASYNC_LOCK:
+        ASYNC_JOBS[job_id] = {
+            "jobId": job_id,
+            "status": "queued",
+            "stageIndex": 0,
+            "progressPct": 5,
+            "detail": "Queued for Colab GPU 3DGS + SAM pipeline...",
+            "error": None,
+            "result": None,
+        }
+        while len(ASYNC_JOBS) > 30:
+            ASYNC_JOBS.popitem(last=False)
+
+    def _worker() -> None:
+        _update_async_job(job_id, status="running", stage_index=0, progress_pct=10, detail="Starting scan pipeline...")
+        try:
+            res = _execute_fusion_pipeline(
+                job_id=job_id,
+                raw_video_bytes=raw_video_bytes,
+                video_filename=video_name,
+                srt_points=srt_points,
+                srt_filename=srt_name,
+                rf_entries=rf_entries,
+                rf_warnings=rf_warnings,
+                tower_id=tower_id,
+                tower_name=tower_name,
+                tower_code=tower_code,
+                tower_region=tower_region,
+                tower_address=tower_address,
+                tower_lat=tower_lat,
+                tower_lon=tower_lon,
+                height_meters=height_meters,
+                ring_count=ring_count,
+                structure_type=structure_type,
+                time_drift_sec=time_drift_sec,
+                datum_m=datum_m,
+                operators=operators,
+                bands=bands,
+                progress_cb=lambda stg, pct, msg: _update_async_job(
+                    job_id, status="running", stage_index=stg, progress_pct=pct, detail=msg
+                ),
+            )
+            _update_async_job(
+                job_id,
+                status="completed",
+                stage_index=6,
+                progress_pct=100,
+                detail="3DGS + SAM Digital Twin ready.",
+                result=res,
+            )
+        except Exception as exc:
+            _update_async_job(
+                job_id,
+                status="failed",
+                progress_pct=100,
+                detail=f"Pipeline failed: {exc}",
+                error=str(exc),
+            )
+
+    JOB_EXECUTOR.submit(_worker)
+    return {
+        "jobId": job_id,
+        "status": "queued",
+        "stageIndex": 0,
+        "progressPct": 5,
+        "detail": "Queued for Colab GPU 3DGS + SAM pipeline...",
+    }
+
+
+@app.get("/api/fusion/jobs/{job_id}/status")
+def get_async_job_status(job_id: str) -> Dict[str, Any]:
+    with ASYNC_LOCK:
+        entry = ASYNC_JOBS.get(job_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Async fusion job not found.")
+        return dict(entry)
+
+
+@app.get("/api/fusion/jobs/{job_id}/events")
+async def stream_async_job_events(job_id: str) -> StreamingResponse:
+    async def _event_gen():
+        last_sig = None
+        while True:
+            with ASYNC_LOCK:
+                entry = ASYNC_JOBS.get(job_id)
+                snapshot = dict(entry) if entry else None
+            if snapshot is None:
+                yield f"data: {json.dumps({'jobId': job_id, 'status': 'failed', 'error': 'Job not found'})}\n\n"
+                break
+            sig = (snapshot["status"], snapshot["stageIndex"], snapshot["progressPct"], snapshot["detail"])
+            if sig != last_sig:
+                last_sig = sig
+                # Omit heavy result array from intermediate SSE frames; include only when completed
+                payload = snapshot if snapshot["status"] == "completed" else {
+                    k: v for k, v in snapshot.items() if k != "result"
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+            if snapshot["status"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.35)
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+
+@app.post("/api/fusion/process", dependencies=[Depends(verify_colab_token)])
+async def process_fusion(
+    video: Optional[UploadFile] = File(default=None),
+    srt: Optional[UploadFile] = File(default=None),
+    rf_csv: Optional[UploadFile] = File(default=None),
+    tower_id: str = Form(default="NEW_FROM_SCAN"),
+    tower_name: str = Form(default="Colab Scanned Site"),
+    tower_code: str = Form(default=""),
+    tower_region: str = Form(default="Field Scan"),
+    tower_address: str = Form(default=""),
+    tower_lat: Optional[float] = Form(default=None),
+    tower_lon: Optional[float] = Form(default=None),
+    height_meters: float = Form(default=60.0),
+    ring_count: int = Form(default=15),
+    structure_type: str = Form(default="SST 4-Leg"),
+    time_drift_sec: float = Form(default=0.0),
+    datum_m: float = Form(default=6.0),
+    operators_json: str = Form(default="[]"),
+    bands_json: str = Form(default="[]"),
+) -> Dict[str, Any]:
+    srt_points: List[Dict[str, Any]] = []
+    srt_name = srt.filename if srt is not None else None
+    if srt is not None:
+        srt_text = (await srt.read()).decode("utf-8", errors="replace")
+        srt_points = parse_drone_srt(srt_text)
+
+    rf_entries: List[Dict[str, Any]] = []
+    rf_warnings: List[str] = []
+    if rf_csv is not None:
+        rf_text = (await rf_csv.read()).decode("utf-8", errors="replace")
+        rf_entries, rf_warnings = parse_rf_csv_or_json(rf_text, rf_csv.filename or "rf.csv")
+
+    raw_video_bytes: Optional[bytes] = None
+    video_name: Optional[str] = None
+    if video is not None:
+        raw_video_bytes = await video.read()
+        if raw_video_bytes:
+            video_name = video.filename or "drone.mp4"
+
+    try:
+        operators = json.loads(operators_json) if operators_json else []
+        bands = json.loads(bands_json) if bands_json else []
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+
+    job_id = uuid.uuid4().hex[:12]
+    try:
+        return _execute_fusion_pipeline(
+            job_id=job_id,
+            raw_video_bytes=raw_video_bytes,
+            video_filename=video_name,
+            srt_points=srt_points,
+            srt_filename=srt_name,
+            rf_entries=rf_entries,
+            rf_warnings=rf_warnings,
+            tower_id=tower_id,
+            tower_name=tower_name,
+            tower_code=tower_code,
+            tower_region=tower_region,
+            tower_address=tower_address,
+            tower_lat=tower_lat,
+            tower_lon=tower_lon,
+            height_meters=height_meters,
+            ring_count=ring_count,
+            structure_type=structure_type,
+            time_drift_sec=time_drift_sec,
+            datum_m=datum_m,
+            operators=operators,
+            bands=bands,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/towers")
 def get_towers_endpoint() -> Dict[str, Any]:
     return {"towers": list_towers_with_latest_jobs()}
 
 
-@app.post("/api/towers")
+@app.post("/api/towers", dependencies=[Depends(verify_colab_token)])
 def upsert_tower_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:
         saved = upsert_tower_record(payload)
@@ -313,7 +602,7 @@ def upsert_tower_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.delete("/api/towers/{tower_id}")
+@app.delete("/api/towers/{tower_id}", dependencies=[Depends(verify_colab_token)])
 def delete_tower_endpoint(tower_id: str) -> Dict[str, Any]:
     deleted = delete_tower_record(tower_id)
     return {"ok": True, "deleted": deleted}

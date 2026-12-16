@@ -4,14 +4,19 @@ import {
   ArrowLeft,
   Box,
   Cpu,
+  Database,
   Download,
+  KeyRound,
   LayoutGrid,
+  Lock,
   Network,
   RadioTower,
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   Trash2,
+  Unlock,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -73,10 +78,23 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     syncFromColabBackend,
     clearToEmptyWorkspace,
     exportWorkspaceBackup,
+    authStatus,
+    authModalOpen,
+    setAuthModalOpen,
+    claimWorkspacePasscode,
+    loginWorkspacePasscode,
+    logoutWorkspaceSession,
+    storageStatus,
+    refreshStorageStatus,
+    colabApiToken,
+    setColabApiToken,
   } = useAeroTower();
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [healthResult, setHealthResult] = useState<{
     status: 'idle' | 'checking' | 'ok' | 'error';
     detail: string;
@@ -346,6 +364,22 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                     </button>
                   </div>
 
+                  {pipelineConfig.colabBackendUrl?.trim() && (
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        Colab Bearer Token (Session Only)
+                      </label>
+                      <input
+                        type="password"
+                        value={colabApiToken}
+                        onChange={(e) => setColabApiToken(e.target.value)}
+                        placeholder="Optional COLAB_API_TOKEN"
+                        aria-label="Colab Bearer Token"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
+                      />
+                    </div>
+                  )}
+
                   {healthResult.status !== 'idle' && (
                     <p
                       className={`text-[11px] leading-snug ${
@@ -359,6 +393,68 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                       {healthResult.detail}
                     </p>
                   )}
+                </div>
+
+                {/* Object Storage & API Security */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-slate-700 flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#0078D4]" />
+                      Media Storage
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshStorageStatus()}
+                      className="text-[11px] font-mono font-medium text-slate-800 hover:text-[#0078D4] cursor-pointer"
+                    >
+                      {storageStatus?.backend === 'rustfs-s3'
+                        ? `RustFS (${storageStatus.bucket})`
+                        : 'Local Disk (data/media)'}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-black/[0.05]">
+                    <span className="font-medium text-slate-700 flex items-center gap-1.5">
+                      {authStatus.authRequired ? (
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Unlock className="w-3.5 h-3.5 text-amber-600" />
+                      )}
+                      API Auth
+                    </span>
+                    {authStatus.authRequired ? (
+                      authStatus.authenticated ? (
+                        <button
+                          type="button"
+                          onClick={() => void logoutWorkspaceSession()}
+                          className="text-[11px] font-medium text-slate-700 hover:text-red-600 cursor-pointer"
+                        >
+                          Signed In · Lock
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            setAuthModalOpen(true);
+                          }}
+                          className="text-[11px] font-semibold text-[#0078D4] hover:underline cursor-pointer"
+                        >
+                          Sign In Required
+                        </button>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          setAuthModalOpen(true);
+                        }}
+                        className="text-[11px] font-semibold text-[#0078D4] hover:underline cursor-pointer"
+                      >
+                        Claim Passcode
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Global Pipeline Calibration Defaults */}
@@ -616,6 +712,120 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
 
       {/* Global Search Overlay */}
       <GlobalSearchModal />
+
+      {/* Workspace Passcode Claim / Sign-In Modal */}
+      {authModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Workspace Authentication"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white border border-black/[0.08] shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+                  {authStatus.authRequired ? (
+                    <Lock className="w-4 h-4" />
+                  ) : (
+                    <KeyRound className="w-4 h-4" />
+                  )}
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {authStatus.authRequired
+                      ? 'Workspace Sign In Required'
+                      : 'Protect Workspace Passcode'}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {authStatus.authRequired
+                      ? 'Enter the workspace passcode or API key to authorize backend changes.'
+                      : 'Set an admin passcode (hashed with scrypt on the server) to lock API mutations.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalOpen(false);
+                  setAuthError(null);
+                }}
+                aria-label="Close Authentication Dialog"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setAuthError(null);
+                setAuthSubmitting(true);
+                try {
+                  if (authStatus.authRequired) {
+                    await loginWorkspacePasscode(passcodeInput);
+                  } else {
+                    await claimWorkspacePasscode(passcodeInput);
+                  }
+                  setPasscodeInput('');
+                } catch (err) {
+                  setAuthError(err instanceof Error ? err.message : 'Authentication failed');
+                } finally {
+                  setAuthSubmitting(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  {authStatus.authRequired ? 'Workspace Passcode / API Key' : 'New Admin Passcode (min 6 chars)'}
+                </label>
+                <input
+                  type="password"
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  required
+                  minLength={authStatus.authRequired ? 1 : 6}
+                  autoFocus
+                  placeholder={authStatus.authRequired ? 'Enter passcode...' : 'Choose admin passcode...'}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-[#0078D4]"
+                />
+              </div>
+
+              {authError && (
+                <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                  {authError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthModalOpen(false);
+                    setAuthError(null);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-[#0078D4] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {authSubmitting
+                    ? 'Verifying...'
+                    : authStatus.authRequired
+                    ? 'Sign In'
+                    : 'Claim & Lock API'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   CheckCircle2,
   Download,
   Eye,
   FileText,
   Focus,
+  GitCompare,
   Layers,
   Orbit,
   Pause,
@@ -13,13 +15,16 @@ import {
   Radio,
   RotateCcw,
   Scan,
+  Trash2,
   Upload,
   Video,
   Wifi,
+  X,
 } from 'lucide-react';
 import { TowerThreeViewport } from '../components/twin/TowerThreeViewport';
 import { useAeroTower } from '../context/AeroTowerContext';
-import { AuditStatus, RatType } from '../types/aerotower';
+import { AuditSnapshot, AuditStatus, RatType } from '../types/aerotower';
+import { computeAuditDiff } from '../utils/auditDiff';
 import { parsePointCloudFile } from '../utils/fusionEngine';
 import {
   downloadTowerAuditCsv,
@@ -38,6 +43,10 @@ export const TowerTwinPage: React.FC = () => {
     towerMedia,
     saveTowerSplat,
     navigate,
+    auditSnapshots,
+    loadSnapshotsForTower,
+    createAuditSnapshot,
+    deleteAuditSnapshot,
   } = useAeroTower();
 
   const [selectedAssetId, setSelectedAssetId] = useState<string>(
@@ -55,22 +64,76 @@ export const TowerTwinPage: React.FC = () => {
     mode: 'overview' | 'top' | 'focus' | 'drone';
     seq: number;
   }>({ mode: 'overview', seq: 0 });
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [baselineSnapId, setBaselineSnapId] = useState<string>('');
+  const [compareSnapId, setCompareSnapId] = useState<string>('LIVE');
+  const [savingSnap, setSavingSnap] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeMedia = selectedTower ? towerMedia[selectedTower.id] : undefined;
+  const towerSnapshots = useMemo(
+    () => (selectedTower ? auditSnapshots[selectedTower.id] || [] : []),
+    [auditSnapshots, selectedTower]
+  );
 
-  // Sync selected asset when switching tower
+  // Sync selected asset and fetch audit snapshots when switching tower
   useEffect(() => {
     if (!selectedTower) {
       setSelectedAssetId('');
       setFrameIndex(0);
       setIsPlaying(false);
+      setBaselineSnapId('');
+      setCompareSnapId('LIVE');
       return;
     }
     setSelectedAssetId(selectedTower.assets[0]?.id || '');
     setFrameIndex(Math.min(14, Math.max(0, selectedTower.flightFrames.length - 1)));
     setIsPlaying(false);
-  }, [selectedTower]);
+    void loadSnapshotsForTower(selectedTower.id);
+  }, [selectedTower, loadSnapshotsForTower]);
+
+  // Keep baseline/compare snapshot selectors valid when snapshot list updates
+  useEffect(() => {
+    if (towerSnapshots.length === 0) {
+      setBaselineSnapId('');
+      setCompareSnapId('LIVE');
+      return;
+    }
+    if (!baselineSnapId || !towerSnapshots.some((s) => s.id === baselineSnapId)) {
+      setBaselineSnapId(towerSnapshots[towerSnapshots.length - 1].id);
+    }
+    if (
+      compareSnapId !== 'LIVE' &&
+      !towerSnapshots.some((s) => s.id === compareSnapId)
+    ) {
+      setCompareSnapId(towerSnapshots.length > 1 ? towerSnapshots[0].id : 'LIVE');
+    }
+  }, [towerSnapshots, baselineSnapId, compareSnapId]);
+
+  const diffSummary = useMemo(() => {
+    if (!selectedTower || towerSnapshots.length === 0) return null;
+    const baseSnap =
+      towerSnapshots.find((s) => s.id === baselineSnapId) ||
+      towerSnapshots[towerSnapshots.length - 1];
+    const liveSnapshot: AuditSnapshot = {
+      id: 'LIVE',
+      towerId: selectedTower.id,
+      capturedAt: new Date().toISOString(),
+      sourceLabel: 'Live Tower State',
+      opnameProgress: selectedTower.opnameProgress,
+      rfVerifiedProgress: selectedTower.rfVerifiedProgress,
+      splatPointCount: selectedTower.splatPointCount || activeMedia?.splat?.pointCount || 0,
+      assetCount: selectedTower.assets.length,
+      verifiedCount: selectedTower.assets.filter((a) => a.auditStatus === 'Verified').length,
+      assets: selectedTower.assets,
+      summary: selectedTower.summary,
+    };
+    const compSnap =
+      compareSnapId === 'LIVE'
+        ? liveSnapshot
+        : towerSnapshots.find((s) => s.id === compareSnapId) || liveSnapshot;
+    return computeAuditDiff(baseSnap, compSnap);
+  }, [selectedTower, towerSnapshots, baselineSnapId, compareSnapId, activeMedia]);
 
   // 4D Flight Playback loop
   useEffect(() => {
@@ -673,7 +736,33 @@ export const TowerTwinPage: React.FC = () => {
               Inline edit Operator, Azimuth, RAT, Band & Audit Status
             </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                setSavingSnap(true);
+                await createAuditSnapshot(
+                  selectedTower.id,
+                  `Manual Audit (${selectedTower.assets.length} assets)`
+                );
+                setSavingSnap(false);
+              }}
+              disabled={savingSnap}
+              title="Save an immutable time-series audit snapshot to SQLite"
+              className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-black/[0.08] hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer disabled:opacity-50"
+            >
+              <BookmarkPlus className="w-3 h-3" />
+              {savingSnap ? 'Saving...' : 'Save Snapshot'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDiffOpen(true)}
+              title="Compare multi-survey audit snapshots (Azimuth, Tilt, RSRP delta)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-black/[0.08] bg-[#D9F99D]/40 hover:bg-[#D9F99D]/70 text-[11px] font-semibold text-slate-900 cursor-pointer tabular-nums"
+            >
+              <GitCompare className="w-3 h-3" />
+              Survey Diff ({towerSnapshots.length})
+            </button>
             <button
               type="button"
               onClick={() => downloadTowerAuditCsv(selectedTower, operators)}
@@ -695,7 +784,7 @@ export const TowerTwinPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setTableCollapsed((c) => !c)}
-              className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer ml-1"
             >
               {tableCollapsed ? 'Expand Table' : 'Collapse Table'}
             </button>
@@ -857,6 +946,239 @@ export const TowerTwinPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* MULTI-SURVEY AUDIT SNAPSHOTS & DIFF COMPARISON MODAL */}
+      {diffOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setDiffOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[84vh] rounded-2xl bg-white border border-black/[0.1] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-black/[0.07] flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Multi-Survey Audit Diff · {selectedTower.code}
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Compare SAM 3.1 asset azimuth, mechanical/electrical tilt, PCI & Peak RSRP across saved scans
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setSavingSnap(true);
+                    await createAuditSnapshot(
+                      selectedTower.id,
+                      `Survey Capture (${selectedTower.assets.length} assets)`
+                    );
+                    setSavingSnap(false);
+                  }}
+                  disabled={savingSnap}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  {savingSnap ? 'Saving...' : 'Capture Snapshot'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDiffOpen(false)}
+                  aria-label="Close survey diff modal"
+                  className="w-8 h-8 rounded-xl border border-black/[0.08] hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {towerSnapshots.length === 0 ? (
+                <div className="py-10 text-center space-y-3 border border-dashed border-slate-200 rounded-2xl bg-slate-50/70">
+                  <p className="text-xs font-medium text-slate-700">
+                    No saved audit snapshots for {selectedTower.name} yet.
+                  </p>
+                  <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                    Capture a baseline snapshot now or run the 3DGS + SAM 3.1 pipeline to record a scan automatically, then compare subsequent surveys against it.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setSavingSnap(true);
+                      await createAuditSnapshot(selectedTower.id, 'Baseline Survey');
+                      setSavingSnap(false);
+                    }}
+                    disabled={savingSnap}
+                    className="px-4 py-2 rounded-xl bg-[#0078D4] hover:bg-[#006abc] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Save Baseline Snapshot Now
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Snapshot Selectors */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-medium text-slate-600">
+                          Baseline Survey (t₀)
+                        </label>
+                        {baselineSnapId && (
+                          <button
+                            type="button"
+                            onClick={() => deleteAuditSnapshot(selectedTower.id, baselineSnapId)}
+                            title="Delete selected baseline snapshot"
+                            className="text-[11px] text-slate-400 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                      <select
+                        value={baselineSnapId}
+                        onChange={(e) => setBaselineSnapId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-900"
+                      >
+                        {towerSnapshots.map((snap) => (
+                          <option key={snap.id} value={snap.id}>
+                            {new Date(snap.capturedAt).toLocaleString()} · {snap.sourceLabel} (
+                            {snap.assetCount} assets)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-1.5">
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        Comparison Survey (t₁)
+                      </label>
+                      <select
+                        value={compareSnapId}
+                        onChange={(e) => setCompareSnapId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-900"
+                      >
+                        <option value="LIVE">
+                          Live Tower State ({selectedTower.assets.length} assets)
+                        </option>
+                        {towerSnapshots.map((snap) => (
+                          <option key={snap.id} value={snap.id}>
+                            {new Date(snap.capturedAt).toLocaleString()} · {snap.sourceLabel} (
+                            {snap.assetCount} assets)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Diff Summary KPI Strip */}
+                  {diffSummary && (
+                    <>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+                        <div className="p-3 rounded-xl border border-black/[0.07] bg-white">
+                          <p className="text-[11px] text-slate-500">Added Assets</p>
+                          <p className="text-lg font-semibold text-emerald-700 mt-0.5">
+                            +{diffSummary.addedCount}
+                          </p>
+                        </div>
+                        <div className="p-3 rounded-xl border border-black/[0.07] bg-white">
+                          <p className="text-[11px] text-slate-500">Removed Assets</p>
+                          <p className="text-lg font-semibold text-red-600 mt-0.5">
+                            -{diffSummary.removedCount}
+                          </p>
+                        </div>
+                        <div className="p-3 rounded-xl border border-black/[0.07] bg-white">
+                          <p className="text-[11px] text-slate-500">Drift / Changed</p>
+                          <p className="text-lg font-semibold text-amber-600 mt-0.5">
+                            {diffSummary.changedCount}
+                          </p>
+                        </div>
+                        <div className="p-3 rounded-xl border border-black/[0.07] bg-white">
+                          <p className="text-[11px] text-slate-500">Avg Δ Peak RSRP</p>
+                          <p className="text-lg font-semibold text-slate-900 font-mono mt-0.5">
+                            {diffSummary.avgRsrpDeltaDbm > 0
+                              ? `+${diffSummary.avgRsrpDeltaDbm}`
+                              : diffSummary.avgRsrpDeltaDbm}{' '}
+                            dB
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Asset-Level Diff Table */}
+                      <div className="rounded-xl border border-black/[0.08] overflow-auto max-h-72">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead className="sticky top-0 bg-slate-50 text-slate-500 border-b border-black/[0.06]">
+                            <tr>
+                              <th className="py-2 px-3 font-medium">Diff Status</th>
+                              <th className="py-2 px-3 font-medium">Type / Band</th>
+                              <th className="py-2 px-3 font-medium">Ring</th>
+                              <th className="py-2 px-3 font-medium">Δ Azimuth</th>
+                              <th className="py-2 px-3 font-medium">Δ Total Tilt</th>
+                              <th className="py-2 px-3 font-medium">Δ Peak RSRP</th>
+                              <th className="py-2 px-3 font-medium text-right">PCI / Audit</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-black/[0.05] tabular-nums font-mono">
+                            {diffSummary.items.length === 0 ? (
+                              <tr>
+                                <td colSpan={7} className="py-6 text-center font-sans text-slate-500">
+                                  No segmented assets recorded in either snapshot.
+                                </td>
+                              </tr>
+                            ) : (
+                              diffSummary.items.map((item) => {
+                                const statusColor =
+                                  item.status === 'added'
+                                    ? 'text-emerald-700'
+                                    : item.status === 'removed'
+                                    ? 'text-red-600'
+                                    : item.status === 'changed'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-500';
+                                return (
+                                  <tr key={item.key} className="hover:bg-slate-50">
+                                    <td className={`py-2 px-3 font-sans font-semibold capitalize ${statusColor}`}>
+                                      {item.status}
+                                    </td>
+                                    <td className="py-2 px-3 font-sans text-slate-900">
+                                      {item.type} · <span className="font-mono text-slate-600">{item.band}</span>
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-600">R{item.ringNumber}</td>
+                                    <td className="py-2 px-3 text-slate-800">
+                                      {item.status === 'added' || item.status === 'removed'
+                                        ? '—'
+                                        : `${item.azimuthDeltaDeg > 0 ? '+' : ''}${item.azimuthDeltaDeg}°`}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-800">
+                                      {item.status === 'added' || item.status === 'removed'
+                                        ? '—'
+                                        : `${item.tiltDeltaDeg > 0 ? '+' : ''}${item.tiltDeltaDeg}°`}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-800">
+                                      {item.status === 'added' || item.status === 'removed'
+                                        ? '—'
+                                        : `${item.rsrpDeltaDbm > 0 ? '+' : ''}${item.rsrpDeltaDbm} dB`}
+                                    </td>
+                                    <td className="py-2 px-3 text-right text-slate-600">
+                                      PCI {item.pci} · {(item.current || item.baseline)?.auditStatus}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

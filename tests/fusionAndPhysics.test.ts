@@ -1,0 +1,261 @@
+import { describe, expect, it } from 'vitest';
+import {
+  encodePlyText,
+  encodeSplatBinary,
+  generateReal3DGaussianSplat,
+  haversineMeters,
+  parseDroneSrt,
+  parsePointCloudFile,
+  parseRfCsvOrJson,
+} from '../src/utils/fusionEngine';
+import { computeAuditDiff } from '../src/utils/auditDiff';
+import {
+  renderDataDrivenOrbitSvg,
+  renderDataDrivenRfHeatmapSvg,
+  renderDataDrivenSamSvg,
+  renderDataDrivenSplatSvg,
+} from '../src/utils/previewRenderer';
+import { AuditSnapshot, TelcoOperator, TowerAsset, TowerSite } from '../src/types/aerotower';
+
+const SAMPLE_OPERATORS: TelcoOperator[] = [
+  { id: 'op-tsel', name: 'Telkomsel', mcc: '510', mnc: '10', color: '#EF4444', shortCode: 'TSEL' },
+  { id: 'op-ioh', name: 'Indosat Ooredoo', mcc: '510', mnc: '01', color: '#F59E0B', shortCode: 'IOH' },
+];
+
+describe('Aero Tower Geospatial, Telemetry & 3DGS Fusion Engine', () => {
+  it('computes accurate Haversine distance between two coordinates', () => {
+    // Same coordinate = 0m
+    expect(haversineMeters(-6.15838, 106.90529, -6.15838, 106.90529)).toBeCloseTo(0, 3);
+    // ~111.1m north (~0.001 deg lat)
+    const dist = haversineMeters(-6.15838, 106.90529, -6.15738, 106.90529);
+    expect(dist).toBeGreaterThan(108);
+    expect(dist).toBeLessThan(114);
+  });
+
+  it('parses DJI bracket .SRT telemetry including gimbal yaw/pitch and focal length', () => {
+    const srt = `1
+00:00:00,000 --> 00:00:02,000
+<font size="28">SrtCnt : 1, DiffTime : 2000ms
+2026-12-14 09:41:12
+[iso : 100] [focal_len : 28.0] [latitude: -6.158380] [longitude: 106.905390] [rel_alt: 48.5 abs_alt: 54.5] [gb_yaw: 175.5 gb_pitch: -14.2]</font>
+
+2
+00:00:02,000 --> 00:00:04,000
+GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
+
+    const pts = parseDroneSrt(srt);
+    expect(pts).toHaveLength(2);
+    expect(pts[0].lat).toBeCloseTo(-6.15838, 5);
+    expect(pts[0].lon).toBeCloseTo(106.90539, 5);
+    expect(pts[0].relAltM).toBeCloseTo(48.5, 1);
+    expect(pts[0].altitudeMsl).toBeCloseTo(54.5, 1);
+    expect(pts[0].gimbalYawDeg).toBeCloseTo(175.5, 1);
+    expect(pts[0].gimbalPitchDeg).toBeCloseTo(-14.2, 1);
+    expect(pts[0].focalLenMm).toBeCloseTo(28.0, 1);
+
+    expect(pts[1].lat).toBeCloseTo(-6.15842, 5);
+    expect(pts[1].lon).toBeCloseTo(106.90541, 5);
+    expect(pts[1].relAltM).toBeCloseTo(52.0, 1);
+  });
+
+  it('parses Airborne RF Scanner CSV and skips malformed rows cleanly', () => {
+    const csv = `scan_time;latitude;longitude;alt_msl;mcc;mnc;operator;tech;band;nrarfcn;pci;ss_rsrp;sinr
+2026-12-14T09:41:12Z;-6.15838;106.90539;54.5;510;10;Telkomsel;5G NR;n40;465210;304;-51.4;24.2
+2026-12-14T09:41:14Z;INVALID;106.90540;55.0;510;1;Indosat;LTE;B3;1850;112;-62.1;17.0
+2026-12-14T09:41:16Z;-6.15845;106.90542;56.0;510;1;Indosat;LTE;B3;1850;112;-60.2;18.4`;
+
+    const res = parseRfCsvOrJson(csv, 'flight_scan.csv');
+    expect(res.entries).toHaveLength(2);
+    expect(res.warnings).toHaveLength(1);
+    expect(res.entries[0].rat).toBe('5G NR');
+    expect(res.entries[0].rsrp).toBeCloseTo(-51.4, 1);
+    expect(res.entries[1].mnc).toBe('01');
+    expect(res.entries[1].bandHint).toBe('B3');
+  });
+
+  it('encodes 32-byte binary .splat and ASCII .ply and round-trips through parsePointCloudFile', () => {
+    const srtPts = parseDroneSrt(`1
+00:00:00,000 --> 00:00:02,000
+[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 45.0 abs_alt: 51.0] [gb_yaw: 180.0 gb_pitch: -10.0]`);
+
+    const splat = generateReal3DGaussianSplat({
+      srtPoints: srtPts,
+      videoFrames: [],
+      towerLat: -6.15838,
+      towerLon: 106.90529,
+      heightMeters: 64,
+      structureType: 'SST 4-Leg',
+      datumM: 6,
+      sourceName: 'unit-test.srt',
+    });
+
+    expect(splat.pointCount).toBeGreaterThan(500);
+    expect(splat.scales?.length).toBe(splat.pointCount * 3);
+
+    const bin = encodeSplatBinary(splat);
+    expect(bin.byteLength).toBe(splat.pointCount * 32);
+
+    const parsed = parsePointCloudFile(bin.buffer as ArrayBuffer, 'test.splat', 64);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.positions.length / 3).toBe(splat.pointCount);
+    expect(parsed!.scales?.length).toBe(splat.pointCount * 3);
+
+    const ply = encodePlyText(splat);
+    expect(ply).toContain('format ascii 1.0');
+    expect(ply).toContain(`element vertex ${splat.pointCount}`);
+  });
+
+  it('renders data-driven SVG diagnostic previews from real tower metadata', () => {
+    const tower: TowerSite = {
+      id: 'tw-test',
+      code: 'JKT-01',
+      name: 'Test Tower Alpha',
+      region: 'DKI Jakarta',
+      address: 'Test St',
+      lat: -6.15838,
+      lon: 106.90529,
+      structureType: 'SST 4-Leg',
+      heightMeters: 60,
+      ringCount: 15,
+      groundElevationMsl: 6,
+      lastAuditAt: '2026-12-14T10:00:00Z',
+      opnameProgress: 95,
+      rfVerifiedProgress: 100,
+      summary: 'Test summary',
+      thumbnailUrl: '',
+      splatPreviewUrl: '',
+      samMaskUrl: '',
+      rfHeatmapUrl: '',
+      splatPointCount: 2400,
+      assets: [
+        {
+          id: 'tw-test-ANT-01',
+          towerId: 'tw-test',
+          type: 'Sectoral Antenna',
+          ringNumber: 13,
+          heightMeters: 52,
+          azimuth: 45,
+          mechanicalTilt: 2,
+          electricalTilt: 4,
+          operatorId: 'op-tsel',
+          rat: '5G NR',
+          band: 'n40',
+          frequencyLabel: '2300 MHz',
+          arfcn: 465210,
+          pci: 304,
+          peakRsrp: -51.4,
+          confidence: 0.96,
+          auditStatus: 'Verified',
+          mountAngleDeg: 45,
+          radialOffset: 2.0,
+        },
+      ],
+      flightFrames: [
+        {
+          index: 0,
+          scanTime: '09:41:12',
+          elapsedSec: 0,
+          lat: -6.1583,
+          lon: 106.9053,
+          altitudeAgl: 52,
+          orbitAngleDeg: 45,
+          orbitRadiusM: 10,
+          mcc: '510',
+          mnc: '10',
+          operatorName: 'Telkomsel',
+          rat: '5G NR',
+          band: 'n40',
+          arfcn: 465210,
+          pci: 304,
+          rsrp: -51.4,
+          rsrq: -7.1,
+          sinr: 22.0,
+          targetAssetId: 'tw-test-ANT-01',
+        },
+      ],
+    };
+
+    const splatSvg = decodeURIComponent(renderDataDrivenSplatSvg(tower, SAMPLE_OPERATORS));
+    const orbitSvg = decodeURIComponent(renderDataDrivenOrbitSvg(tower, SAMPLE_OPERATORS));
+    const samSvg = decodeURIComponent(renderDataDrivenSamSvg(tower, SAMPLE_OPERATORS));
+    const rfSvg = decodeURIComponent(renderDataDrivenRfHeatmapSvg(tower));
+
+    expect(splatSvg).toContain('2,400 SPLATS');
+    expect(orbitSvg).toContain('1 FRAMES');
+    expect(samSvg).toContain('1 OBJECTS');
+    expect(rfSvg).toContain('1 SAMPLES');
+  });
+
+  it('computes multi-survey audit diff with wrapped azimuth & tilt/RSRP deltas', () => {
+    const baseAsset: TowerAsset = {
+      id: 'asset-1',
+      towerId: 'tw-1',
+      type: 'Sectoral Antenna',
+      ringNumber: 12,
+      heightMeters: 48,
+      azimuth: 355,
+      mechanicalTilt: 2.0,
+      electricalTilt: 4.0,
+      operatorId: 'op-tsel',
+      rat: '5G NR',
+      band: 'n40',
+      frequencyLabel: '2300 MHz',
+      arfcn: 465210,
+      pci: 304,
+      peakRsrp: -55.0,
+      confidence: 0.94,
+      auditStatus: 'Verified',
+      mountAngleDeg: 355,
+      radialOffset: 2.0,
+    };
+    const nextAssetChanged: TowerAsset = {
+      ...baseAsset,
+      azimuth: 5, // +10 deg wrapped delta
+      mechanicalTilt: 3.5, // +1.5 deg tilt delta
+      peakRsrp: -52.0, // +3.0 dB RSRP gain
+    };
+    const addedDish: TowerAsset = {
+      ...baseAsset,
+      id: 'asset-2',
+      type: 'MW Dish',
+      ringNumber: 9,
+      heightMeters: 36,
+      azimuth: 180,
+      pci: 0,
+      band: '15 GHz',
+    };
+
+    const baseline: AuditSnapshot = {
+      id: 'snap-1',
+      towerId: 'tw-1',
+      capturedAt: '2026-11-01T08:00:00Z',
+      sourceLabel: 'Q4 Baseline',
+      opnameProgress: 95,
+      rfVerifiedProgress: 100,
+      splatPointCount: 3000,
+      assetCount: 1,
+      verifiedCount: 1,
+      assets: [baseAsset],
+      summary: 'Baseline',
+    };
+    const current: AuditSnapshot = {
+      ...baseline,
+      id: 'snap-2',
+      capturedAt: '2026-12-14T08:00:00Z',
+      sourceLabel: 'Q4 Re-Survey',
+      assetCount: 2,
+      assets: [nextAssetChanged, addedDish],
+    };
+
+    const diff = computeAuditDiff(baseline, current);
+    expect(diff.addedCount).toBe(1);
+    expect(diff.removedCount).toBe(0);
+    expect(diff.changedCount).toBe(1);
+    expect(diff.avgRsrpDeltaDbm).toBeCloseTo(3.0, 1);
+
+    const changedItem = diff.items.find((i) => i.status === 'changed');
+    expect(changedItem?.azimuthDeltaDeg).toBeCloseTo(10, 1);
+    expect(changedItem?.tiltDeltaDeg).toBeCloseTo(1.5, 1);
+    expect(changedItem?.rsrpDeltaDbm).toBeCloseTo(3.0, 1);
+  });
+});

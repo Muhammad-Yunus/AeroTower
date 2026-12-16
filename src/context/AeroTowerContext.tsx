@@ -1,12 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppRoute,
+  AuditSnapshot,
+  AuthStatus,
   FrequencyBand,
   FusionExecutionReport,
   PipelineConfig,
   RawRfLogEntry,
   SplatPointCloud,
   SrtTelemetryPoint,
+  StorageStatus,
   StructureType,
   TelcoOperator,
   TowerAsset,
@@ -88,6 +91,21 @@ interface AeroTowerContextValue {
   setProfile: React.Dispatch<React.SetStateAction<WorkspaceProfile>>;
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
+  // Auth, Storage & Multi-Survey Snapshots
+  authStatus: AuthStatus;
+  authModalOpen: boolean;
+  setAuthModalOpen: (open: boolean) => void;
+  claimWorkspacePasscode: (passcode: string) => Promise<void>;
+  loginWorkspacePasscode: (passcode: string) => Promise<void>;
+  logoutWorkspaceSession: () => Promise<void>;
+  storageStatus: StorageStatus | null;
+  refreshStorageStatus: () => Promise<void>;
+  colabApiToken: string;
+  setColabApiToken: (token: string) => void;
+  auditSnapshots: Record<string, AuditSnapshot[]>;
+  loadSnapshotsForTower: (towerId: string) => Promise<AuditSnapshot[]>;
+  createAuditSnapshot: (towerId: string, sourceLabel?: string) => Promise<AuditSnapshot | null>;
+  deleteAuditSnapshot: (towerId: string, snapshotId: string) => Promise<void>;
 }
 
 const DEFAULT_CONFIG: PipelineConfig = {
@@ -107,14 +125,57 @@ const DEFAULT_PROFILE: WorkspaceProfile = {
   unitCode: 'OPNAME-01',
 };
 
+const DEFAULT_AUTH_STATUS: AuthStatus = {
+  authRequired: false,
+  claimed: false,
+  envConfigured: false,
+  authenticated: true,
+};
+
 const OPERATOR_PALETTE = ['#EF4444', '#F59E0B', '#0078D4', '#EC4899', '#10B981', '#8B5CF6'];
 
 const AeroTowerContext = createContext<AeroTowerContextValue | null>(null);
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+// In-memory session Bearer token (never persisted to localStorage / sessionStorage)
+let _sessionBearerToken: string | null = null;
+let _onUnauthorizedCallback: (() => void) | null = null;
+
+function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (extra) {
+    if (extra instanceof Headers) {
+      extra.forEach((v, k) => {
+        merged[k] = v;
+      });
+    } else if (Array.isArray(extra)) {
+      extra.forEach(([k, v]) => {
+        merged[k] = v;
+      });
+    } else {
+      Object.assign(merged, extra);
+    }
+  }
+  if (_sessionBearerToken) {
+    merged.Authorization = `Bearer ${_sessionBearerToken}`;
+  }
+  return merged;
+}
+
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: buildAuthHeaders(init?.headers),
+  });
+  if (res.status === 401 && _onUnauthorizedCallback) {
+    _onUnauthorizedCallback();
+  }
+  return res;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await apiFetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
@@ -123,23 +184,87 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function persistMediaToBackend(bundle: TowerMediaBundle): Promise<void> {
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  const header = dataUrl.slice(0, commaIdx);
+  const b64 = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+  const binStr = atob(b64);
+  const arr = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    arr[i] = binStr.charCodeAt(i);
+  }
+  return new Blob([arr], { type: mime });
+}
+
+async function persistMediaToBackend(
+  bundle: TowerMediaBundle,
+  videoFile?: File | null
+): Promise<Record<string, string> | undefined> {
   const { towerId, splat, framePreviews, splatPreviewUrl, samMaskUrl, rfHeatmapUrl, thumbnailUrl } =
     bundle;
 
+  let uploadedFrameUrls: Record<string, string> | undefined;
+
+  // Stream video + .splat + JPEG frames via multipart/form-data to RustFS / confined backend disk
+  const fd = new FormData();
+  let hasMultipart = false;
+
+  if (videoFile) {
+    fd.append('video', videoFile, videoFile.name);
+    hasMultipart = true;
+  }
   if (splat) {
     const bin = encodeSplatBinary(splat);
-    const params = new URLSearchParams({
-      source: splat.source,
-      sourceName: splat.sourceName,
-      generatedAt: splat.generatedAt || new Date().toISOString(),
-    });
-    await fetch(`/api/towers/${encodeURIComponent(towerId)}/cloud.splat?${params.toString()}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: bin.buffer as ArrayBuffer,
-    });
+    fd.append(
+      'splat',
+      new Blob([bin.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+      `${towerId}.splat`
+    );
+    hasMultipart = true;
   }
+
+  const inlineFrames = Object.entries(framePreviews || {}).filter(([, url]) =>
+    typeof url === 'string' && url.startsWith('data:image/')
+  );
+  if (inlineFrames.length > 0) {
+    const frameIndices: number[] = [];
+    inlineFrames.slice(0, 64).forEach(([idxStr, dataUrl]) => {
+      const blob = dataUrlToBlob(dataUrl);
+      if (blob) {
+        fd.append('frames', blob, `frame_${idxStr}.jpg`);
+        frameIndices.push(Number(idxStr));
+      }
+    });
+    if (frameIndices.length > 0) {
+      fd.append('frameIndices', JSON.stringify(frameIndices));
+      hasMultipart = true;
+    }
+  }
+
+  if (hasMultipart) {
+    const upRes = await apiFetch(`/api/towers/${encodeURIComponent(towerId)}/media-upload`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (upRes.ok) {
+      const upJson = (await upRes.json()) as { framePreviews?: Record<string, string> };
+      uploadedFrameUrls = upJson.framePreviews;
+    }
+  }
+
+  // Persist lightweight metadata (non-base64 frame URLs + SVG previews)
+  const externalFramePreviews: Record<string, string> = {};
+  Object.entries(framePreviews || {}).forEach(([k, v]) => {
+    if (typeof v === 'string' && !v.startsWith('data:image/jpeg')) {
+      externalFramePreviews[k] = v;
+    }
+  });
+  const finalFramePreviews = uploadedFrameUrls
+    ? { ...externalFramePreviews, ...uploadedFrameUrls }
+    : externalFramePreviews;
 
   await apiJson(`/api/towers/${encodeURIComponent(towerId)}/media`, {
     method: 'POST',
@@ -152,9 +277,11 @@ async function persistMediaToBackend(bundle: TowerMediaBundle): Promise<void> {
       samMaskUrl,
       rfHeatmapUrl,
       thumbnailUrl,
-      framePreviews,
+      framePreviews: Object.keys(finalFramePreviews).length > 0 ? finalFramePreviews : undefined,
     }),
   });
+
+  return uploadedFrameUrls;
 }
 
 export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -170,9 +297,125 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [profile, setProfileState] = useState<WorkspaceProfile>(DEFAULT_PROFILE);
   const [towerMedia, setTowerMedia] = useState<Record<string, TowerMediaBundle>>({});
   const [searchOpen, setSearchOpen] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>(DEFAULT_AUTH_STATUS);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [colabApiToken, setColabApiToken] = useState<string>('');
+  const [auditSnapshots, setAuditSnapshots] = useState<Record<string, AuditSnapshot[]>>({});
 
   const splatFetchInFlight = useRef<Set<string>>(new Set());
   const splatMetaIndex = useRef<Record<string, { hasSplatBinary?: boolean; splatSource?: SplatPointCloud['source']; splatSourceName?: string; splatGeneratedAt?: string; heightMeters?: number }>>({});
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const st = await apiJson<AuthStatus>('/api/auth/status');
+      setAuthStatus(st);
+      if (st.authRequired && !st.authenticated) {
+        setAuthModalOpen(true);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshStorageStatus = useCallback(async () => {
+    try {
+      const st = await apiJson<StorageStatus>('/api/storage/status');
+      setStorageStatus(st);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    _onUnauthorizedCallback = () => {
+      setAuthModalOpen(true);
+      void refreshAuthStatus();
+    };
+    return () => {
+      _onUnauthorizedCallback = null;
+    };
+  }, [refreshAuthStatus]);
+
+  const claimWorkspacePasscode = useCallback(
+    async (passcode: string) => {
+      const res = await apiJson<{ ok: boolean; token: string }>('/api/auth/claim', {
+        method: 'POST',
+        body: JSON.stringify({ passcode }),
+      });
+      _sessionBearerToken = res.token;
+      await refreshAuthStatus();
+      setAuthModalOpen(false);
+    },
+    [refreshAuthStatus]
+  );
+
+  const loginWorkspacePasscode = useCallback(
+    async (passcode: string) => {
+      const res = await apiJson<{ ok: boolean; token: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ passcode }),
+      });
+      _sessionBearerToken = res.token;
+      await refreshAuthStatus();
+      setAuthModalOpen(false);
+    },
+    [refreshAuthStatus]
+  );
+
+  const logoutWorkspaceSession = useCallback(async () => {
+    _sessionBearerToken = null;
+    await refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const loadSnapshotsForTower = useCallback(async (towerId: string): Promise<AuditSnapshot[]> => {
+    if (!towerId) return [];
+    const data = await apiJson<{ snapshots: AuditSnapshot[] }>(
+      `/api/towers/${encodeURIComponent(towerId)}/snapshots`
+    );
+    const list = data.snapshots || [];
+    setAuditSnapshots((prev) => ({ ...prev, [towerId]: list }));
+    return list;
+  }, []);
+
+  const createAuditSnapshot = useCallback(
+    async (towerId: string, sourceLabel?: string): Promise<AuditSnapshot | null> => {
+      if (!towerId) return null;
+      const towerObj = towers.find((t) => t.id === towerId);
+      const data = await apiJson<{ ok: boolean; snapshot: AuditSnapshot | null; snapshots: AuditSnapshot[] }>(
+        `/api/towers/${encodeURIComponent(towerId)}/snapshots`,
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            towerObj
+              ? {
+                  sourceLabel: sourceLabel || towerObj.lastAuditAt || 'Manual Audit Snapshot',
+                  opnameProgress: towerObj.opnameProgress,
+                  rfVerifiedProgress: towerObj.rfVerifiedProgress,
+                  splatPointCount: towerObj.splatPointCount || 0,
+                  assets: towerObj.assets,
+                  summary: towerObj.summary,
+                }
+              : { sourceLabel: sourceLabel || 'Manual Audit Snapshot' }
+          ),
+        }
+      );
+      setAuditSnapshots((prev) => ({ ...prev, [towerId]: data.snapshots || [] }));
+      return data.snapshot || null;
+    },
+    [towers]
+  );
+
+  const deleteAuditSnapshot = useCallback(async (towerId: string, snapshotId: string) => {
+    await apiJson(
+      `/api/towers/${encodeURIComponent(towerId)}/snapshots/${encodeURIComponent(snapshotId)}`,
+      { method: 'DELETE' }
+    );
+    setAuditSnapshots((prev) => ({
+      ...prev,
+      [towerId]: (prev[towerId] || []).filter((s) => s.id !== snapshotId),
+    }));
+  }, []);
 
   const loadSplatFromBackend = useCallback(async (towerId: string, heightMeters = 60, sourceUrl?: string) => {
     if (!towerId || splatFetchInFlight.current.has(towerId)) return;
@@ -343,6 +586,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         setTowerMedia(bundles);
 
+        // Check auth policy & RustFS/S3 storage health in parallel
+        void refreshAuthStatus();
+        void refreshStorageStatus();
+
         // If Colab backend offload is configured in SQLite settings, sync remote Colab DB too
         if (data.pipelineConfig?.useColabBackend && data.pipelineConfig?.colabBackendUrl) {
           void syncFromColabBackend(data.pipelineConfig.colabBackendUrl).catch(() => undefined);
@@ -357,7 +604,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshAuthStatus, refreshStorageStatus]);
 
   const selectedTower = useMemo(
     () => towers.find((t) => t.id === selectedTowerId) || towers[0] || null,
@@ -441,14 +688,16 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
       if (pipelineConfig.useColabBackend && colabUrl) {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (colabApiToken.trim()) headers.Authorization = `Bearer ${colabApiToken.trim()}`;
         void fetch(`${colabUrl}/api/towers`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify(tower),
         }).catch(() => undefined);
       }
     },
-    [pipelineConfig.useColabBackend, pipelineConfig.colabBackendUrl]
+    [pipelineConfig.useColabBackend, pipelineConfig.colabBackendUrl, colabApiToken]
   );
 
   const navigate = (
@@ -508,12 +757,15 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       delete copy[id];
       return copy;
     });
-    void fetch(`/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    void apiFetch(`/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
     const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
     if (pipelineConfig.useColabBackend && colabUrl) {
-      void fetch(`${colabUrl}/api/towers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(
-        () => undefined
-      );
+      const headers: Record<string, string> = {};
+      if (colabApiToken.trim()) headers.Authorization = `Bearer ${colabApiToken.trim()}`;
+      void fetch(`${colabUrl}/api/towers/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+      }).catch(() => undefined);
     }
   };
 
@@ -538,7 +790,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteOperator = (id: string) => {
     setOperators((prev) => prev.filter((o) => o.id !== id));
     setBands((prev) => prev.filter((b) => b.operatorId !== id));
-    void fetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    void apiFetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
   const addBand = (band: FrequencyBand) => {
@@ -561,7 +813,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const deleteBand = (id: string) => {
     setBands((prev) => prev.filter((b) => b.id !== id));
-    void fetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    void apiFetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
   };
 
   // Auto-discover operators & bands from real uploaded RF CSV telemetry so a clean SQLite DB needs zero manual pre-seeding
@@ -896,16 +1148,121 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       fd.append('operators_json', JSON.stringify(nextOps));
       fd.append('bands_json', JSON.stringify(nextBands));
 
-      onStageProgress?.(3, 'Running PyTorch 3DGS + OpenCV Optical Flow on Colab GPU...');
-      const resp = await fetch(`${colabUrl}/api/fusion/process`, {
+      onStageProgress?.(0, `Submitting async 3DGS + SAM job to Colab GPU (${colabUrl})...`);
+      const colabHeaders: Record<string, string> = {};
+      if (colabApiToken.trim()) {
+        colabHeaders.Authorization = `Bearer ${colabApiToken.trim()}`;
+      }
+
+      // Prefer non-blocking async job queue + SSE/polling; fall back to synchronous /process if 404
+      let data: Record<string, any> | null = null;
+      const queueResp = await fetch(`${colabUrl}/api/fusion/jobs`, {
         method: 'POST',
+        headers: colabHeaders,
         body: fd,
       });
-      if (!resp.ok) {
-        const msg = await resp.text().catch(() => resp.statusText);
-        throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${msg}`);
+
+      if (queueResp.status === 202 || queueResp.ok) {
+        const queued = (await queueResp.json()) as { jobId: string; detail?: string };
+        const asyncJobId = queued.jobId;
+        onStageProgress?.(0, queued.detail || `Job ${asyncJobId} queued on Colab GPU...`);
+
+        // Stream live progress via EventSource (with HTTP polling fallback)
+        data = await new Promise<Record<string, any>>((resolve, reject) => {
+          let settled = false;
+          let pollTimer: number | undefined;
+          let es: EventSource | null = null;
+
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            if (pollTimer) window.clearInterval(pollTimer);
+            if (es) es.close();
+            fn();
+          };
+
+          const checkStatusPoll = async () => {
+            try {
+              const stRes = await fetch(`${colabUrl}/api/fusion/jobs/${asyncJobId}/status`, {
+                headers: colabHeaders,
+              });
+              if (!stRes.ok) return;
+              const st = (await stRes.json()) as {
+                status: string;
+                stageIndex: number;
+                detail: string;
+                error?: string;
+                result?: Record<string, any>;
+              };
+              onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
+              if (st.status === 'completed' && st.result) {
+                finish(() => resolve(st.result!));
+              } else if (st.status === 'failed') {
+                finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
+              }
+            } catch {
+              // retry on next tick
+            }
+          };
+
+          try {
+            es = new EventSource(`${colabUrl}/api/fusion/jobs/${asyncJobId}/events`);
+            es.onmessage = (ev) => {
+              try {
+                const st = JSON.parse(ev.data) as {
+                  status: string;
+                  stageIndex: number;
+                  detail: string;
+                  error?: string;
+                  result?: Record<string, any>;
+                };
+                onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
+                if (st.status === 'completed') {
+                  if (st.result) {
+                    finish(() => resolve(st.result!));
+                  } else {
+                    void checkStatusPoll();
+                  }
+                } else if (st.status === 'failed') {
+                  finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
+                }
+              } catch {
+                // ignore malformed SSE chunk
+              }
+            };
+            es.onerror = () => {
+              if (es) {
+                es.close();
+                es = null;
+              }
+            };
+          } catch {
+            // EventSource unavailable
+          }
+
+          pollTimer = window.setInterval(() => {
+            void checkStatusPoll();
+          }, 900);
+        });
+      } else if (queueResp.status === 404) {
+        onStageProgress?.(3, 'Running PyTorch 3DGS + OpenCV Optical Flow on Colab GPU...');
+        const resp = await fetch(`${colabUrl}/api/fusion/process`, {
+          method: 'POST',
+          headers: colabHeaders,
+          body: fd,
+        });
+        if (!resp.ok) {
+          const msg = await resp.text().catch(() => resp.statusText);
+          throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${msg}`);
+        }
+        data = await resp.json();
+      } else {
+        const msg = await queueResp.text().catch(() => queueResp.statusText);
+        throw new Error(`Colab GPU Backend HTTP ${queueResp.status}: ${msg}`);
       }
-      const data = await resp.json();
+      if (!data || !data.splat) {
+        throw new Error('Colab GPU backend returned an empty fusion payload.');
+      }
       onStageProgress?.(6, 'Persisting Colab 3DGS cloud & verified SAM assets to backend DB...');
 
       const colabSplat: SplatPointCloud = {
@@ -980,8 +1337,28 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       await Promise.all([
         apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
-        persistMediaToBackend(bundle),
+        persistMediaToBackend(bundle, videoFile),
       ]);
+
+      // Automatically record an audit snapshot for multi-survey time-series tracking
+      void apiJson(`/api/towers/${encodeURIComponent(updatedTower.id)}/snapshots`, {
+        method: 'POST',
+        body: JSON.stringify({
+          sourceLabel: updatedTower.lastAuditAt,
+          opnameProgress: updatedTower.opnameProgress,
+          rfVerifiedProgress: updatedTower.rfVerifiedProgress,
+          splatPointCount: colabSplat.pointCount,
+          assets: updatedTower.assets,
+          summary: updatedTower.summary,
+        }),
+      })
+        .then((res) => {
+          const snapRes = res as { snapshots?: AuditSnapshot[] };
+          if (snapRes.snapshots) {
+            setAuditSnapshots((prev) => ({ ...prev, [updatedTower.id]: snapRes.snapshots! }));
+          }
+        })
+        .catch(() => undefined);
 
       if (isNewTower) {
         setTowers((prev) => [updatedTower, ...prev]);
@@ -1122,23 +1499,63 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
     }));
 
-    await Promise.all([
-      apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
-      persistMediaToBackend(bundle),
-    ]);
+    const uploadedFrameMap = await persistMediaToBackend(bundle, videoFile);
+    const syncedFlightFrames = uploadedFrameMap
+      ? updatedTower.flightFrames.map((f) => ({
+          ...f,
+          framePreviewUrl: uploadedFrameMap[String(f.index)] || f.framePreviewUrl,
+        }))
+      : updatedTower.flightFrames;
+
+    const finalSavedTower: TowerSite = {
+      ...updatedTower,
+      flightFrames: syncedFlightFrames,
+    };
+
+    if (uploadedFrameMap) {
+      setTowerMedia((prev) => ({
+        ...prev,
+        [finalSavedTower.id]: {
+          ...prev[finalSavedTower.id],
+          framePreviews: uploadedFrameMap,
+        },
+      }));
+    }
+
+    await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(finalSavedTower) });
+
+    // Automatically record a time-series audit snapshot after every fusion run
+    void apiJson(`/api/towers/${encodeURIComponent(finalSavedTower.id)}/snapshots`, {
+      method: 'POST',
+      body: JSON.stringify({
+        sourceLabel: finalSavedTower.lastAuditAt,
+        opnameProgress: finalSavedTower.opnameProgress,
+        rfVerifiedProgress: finalSavedTower.rfVerifiedProgress,
+        splatPointCount: splat.pointCount,
+        assets: finalSavedTower.assets,
+        summary: finalSavedTower.summary,
+      }),
+    })
+      .then((res) => {
+        const snapRes = res as { snapshots?: AuditSnapshot[] };
+        if (snapRes.snapshots) {
+          setAuditSnapshots((prev) => ({ ...prev, [finalSavedTower.id]: snapRes.snapshots! }));
+        }
+      })
+      .catch(() => undefined);
 
     if (isNewTower) {
-      setTowers((prev) => [updatedTower, ...prev]);
+      setTowers((prev) => [finalSavedTower, ...prev]);
     } else {
-      setTowers((prev) => prev.map((t) => (t.id === updatedTower.id ? updatedTower : t)));
+      setTowers((prev) => prev.map((t) => (t.id === finalSavedTower.id ? finalSavedTower : t)));
     }
-    setSelectedTowerId(updatedTower.id);
+    setSelectedTowerId(finalSavedTower.id);
 
     setPipelineConfig((prev) => ({
       ...prev,
       timeDriftOffsetSec: timeDriftSec,
       groundElevationDatumM: datumM,
-      targetTowerId: updatedTower.id,
+      targetTowerId: finalSavedTower.id,
       lastFusionRunAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       lastMatchedCount: fusion.report.verifiedAssetCount,
       lastSplatCount: splat.pointCount,
@@ -1148,9 +1565,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const clearToEmptyWorkspace = async () => {
-    await apiJson('/api/workspace/clear', { method: 'POST' });
+    await apiJson('/api/workspace/clear', {
+      method: 'POST',
+      headers: { 'X-Confirm-Clear': 'true' },
+    });
     splatMetaIndex.current = {};
     setTowerMedia({});
+    setAuditSnapshots({});
     setTowers([]);
     setOperators([]);
     setBands([]);
@@ -1228,6 +1649,20 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setProfile,
         searchOpen,
         setSearchOpen,
+        authStatus,
+        authModalOpen,
+        setAuthModalOpen,
+        claimWorkspacePasscode,
+        loginWorkspacePasscode,
+        logoutWorkspaceSession,
+        storageStatus,
+        refreshStorageStatus,
+        colabApiToken,
+        setColabApiToken,
+        auditSnapshots,
+        loadSnapshotsForTower,
+        createAuditSnapshot,
+        deleteAuditSnapshot,
       }}
     >
       {children}

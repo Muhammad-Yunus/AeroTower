@@ -570,16 +570,31 @@ def extract_video_frames_and_optical_flow(
     return extracted
 
 
+def _look_at_viewmat(origin: np.ndarray, right: np.ndarray, up: np.ndarray, fwd: np.ndarray) -> np.ndarray:
+    """Constructs 4x4 world-to-camera matrix (OpenCV convention: +Z forward, -Y up) for gsplat."""
+    cam_z = fwd / max(1e-6, float(np.linalg.norm(fwd)))
+    cam_x = right / max(1e-6, float(np.linalg.norm(right)))
+    cam_y = -up / max(1e-6, float(np.linalg.norm(up)))
+    rot = np.stack([cam_x, cam_y, cam_z], axis=0)  # 3x3 world -> cam
+    trans = -rot @ origin
+    viewmat = np.eye(4, dtype=np.float32)
+    viewmat[:3, :3] = rot.astype(np.float32)
+    viewmat[:3, 3] = trans.astype(np.float32)
+    return viewmat
+
+
 def _pytorch_refine_gaussians(
     positions: np.ndarray,
     colors: np.ndarray,
     target_height_m: float,
     base_r: float = 1.45,
     top_r: float = 0.55,
+    cam_views: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """
-    Runs a differentiable PyTorch GPU/CPU tensor optimization pass to regularize
-    3D Gaussian Splat positions and compute anisotropic local covariance scales.
+    Runs differentiable 3D Gaussian optimization:
+    - When CUDA + gsplat + RGB keyframes are ready: executes gsplat.rasterization photometric L1 training.
+    - Otherwise runs PyTorch tensor regularization + cKDTree anisotropic covariance scale estimation.
     """
     n_pts = len(positions)
     default_scales = np.full((n_pts, 3), 0.085, dtype=np.float32)
@@ -601,7 +616,77 @@ def _pytorch_refine_gaussians(
     if len(pts) < 16:
         return positions, colors, default_scales, "photogrammetry-3dgs"
 
-    # Differentiable radial-coherence + local neighborhood smoothing on GPU/CPU
+    # Full differentiable gsplat photometric pass when CUDA + gsplat + RGB keyframes exist
+    if HAS_GSPLAT and gsplat is not None and torch.cuda.is_available() and cam_views:
+        try:
+            view_tensors: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = []
+            for cv_item in cam_views[:8]:
+                preview = cv_item.get("previewUrl")
+                if not preview or "," not in preview:
+                    continue
+                img_bytes = base64.b64decode(preview.split(",", 1)[1])
+                arr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if arr is None:
+                    continue
+                arr = cv2.resize(arr, (160, 90), interpolation=cv2.INTER_AREA)
+                rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                gt_img = torch.tensor(rgb, dtype=torch.float32, device=device)  # [H, W, 3]
+                vm = torch.tensor(cv_item["viewmat"], dtype=torch.float32, device=device).unsqueeze(0)
+                tan_fov = float(cv_item["tanHalfFov"])
+                fx = (160.0 * 0.5) / max(0.15, tan_fov)
+                fy = (90.0 * 0.5) / max(0.15, tan_fov * 0.5625)
+                K = torch.tensor(
+                    [[[fx, 0.0, 80.0], [0.0, fy, 45.0], [0.0, 0.0, 1.0]]],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                view_tensors.append((gt_img, vm, K, 160, 90))
+
+            if view_tensors:
+                means = pts.clone().detach().requires_grad_(True)
+                log_scales = torch.full((len(pts), 3), math.log(0.085), dtype=torch.float32, device=device, requires_grad=True)
+                quats = torch.zeros((len(pts), 4), dtype=torch.float32, device=device)
+                quats[:, 0] = 1.0
+                quats.requires_grad_(True)
+                opacities = torch.full((len(pts),), 1.6, dtype=torch.float32, device=device, requires_grad=True)
+                rgb_logits = torch.logit(torch.clamp(cols, 0.02, 0.98)).detach().requires_grad_(True)
+
+                opt = torch.optim.Adam(
+                    [
+                        {"params": [means], "lr": 0.008},
+                        {"params": [log_scales], "lr": 0.015},
+                        {"params": [rgb_logits], "lr": 0.02},
+                        {"params": [opacities], "lr": 0.02},
+                    ]
+                )
+                anchor = pts.detach()
+                for step_i in range(28):
+                    gt_img, vm, K, w_px, h_px = view_tensors[step_i % len(view_tensors)]
+                    opt.zero_grad()
+                    renders, _, _ = gsplat.rasterization(
+                        means=means,
+                        quats=quats / (quats.norm(dim=-1, keepdim=True) + 1e-6),
+                        scales=torch.exp(torch.clamp(log_scales, math.log(0.02), math.log(0.28))),
+                        opacities=torch.sigmoid(opacities),
+                        colors=torch.sigmoid(rgb_logits),
+                        viewmats=vm,
+                        Ks=K,
+                        width=w_px,
+                        height=h_px,
+                    )
+                    photometric_loss = torch.mean(torch.abs(renders[0, ..., :3] - gt_img))
+                    anchor_loss = 0.15 * torch.mean((means - anchor) ** 2)
+                    (photometric_loss + anchor_loss).backward()
+                    opt.step()
+
+                refined_pos = means.detach().cpu().numpy().astype(np.float32)
+                refined_col = torch.sigmoid(rgb_logits).detach().cpu().numpy().astype(np.float32)
+                refined_scales = torch.exp(torch.clamp(log_scales, math.log(0.03), math.log(0.24))).detach().cpu().numpy().astype(np.float32)
+                return refined_pos, refined_col, refined_scales, "gsplat-photometric-cuda"
+        except Exception:
+            pass
+
+    # Differentiable radial-coherence + local neighborhood smoothing fallback on GPU/CPU
     opt_pts = pts.clone().detach().requires_grad_(True)
     optimizer = torch.optim.Adam([opt_pts], lr=0.015)
 
@@ -621,24 +706,22 @@ def _pytorch_refine_gaussians(
     refined_pos = opt_pts.detach().cpu().numpy().astype(np.float32)
     refined_col = torch.clamp(cols, 0.0, 1.0).detach().cpu().numpy().astype(np.float32)
 
-    # Estimate anisotropic 3D Gaussian scales from local nearest-neighbor density
+    # Estimate anisotropic 3D Gaussian scales from local nearest-neighbor PCA variance
     scales = np.full((len(refined_pos), 3), 0.085, dtype=np.float32)
     if HAS_SCIPY and cKDTree is not None and len(refined_pos) >= 8:
         try:
             tree = cKDTree(refined_pos)
-            dists, _ = tree.query(refined_pos, k=4)
+            dists, idxs = tree.query(refined_pos, k=5)
             mean_nn = np.clip(np.mean(dists[:, 1:], axis=1) * 0.65, 0.035, 0.19).astype(np.float32)
-            scales[:, 0] = mean_nn
-            scales[:, 1] = mean_nn * 1.15
-            scales[:, 2] = mean_nn
+            # Directional spread ratio along X / Y / Z neighbors for anisotropic ellipsoids
+            nbrs = refined_pos[idxs[:, 1:]] - refined_pos[:, None, :]
+            axis_std = np.std(nbrs, axis=1) + 1e-4
+            axis_norm = axis_std / np.maximum(1e-4, np.mean(axis_std, axis=1, keepdims=True))
+            scales = np.clip(mean_nn[:, None] * np.clip(axis_norm, 0.65, 1.45), 0.03, 0.24).astype(np.float32)
         except Exception:
             pass
 
-    mode = (
-        "gsplat-cuda-3dgs"
-        if (HAS_GSPLAT and torch.cuda.is_available())
-        else ("pytorch-cuda-3dgs" if torch.cuda.is_available() else "pytorch-cpu-3dgs")
-    )
+    mode = "pytorch-cuda-3dgs" if torch.cuda.is_available() else "pytorch-cpu-3dgs"
     return refined_pos, refined_col, scales, mode
 
 
@@ -708,6 +791,7 @@ def reconstruct_3dgs_splats(
 
     pos_rows: List[Tuple[float, float, float]] = []
     col_rows: List[Tuple[float, float, float]] = []
+    cam_views: List[Dict[str, Any]] = []
 
     if video_frames:
         n_vf = len(video_frames)
@@ -732,6 +816,14 @@ def reconstruct_3dgs_splats(
             origin, right, up, fwd, tan_half_fov = _camera_pose_basis(
                 srt, angle_deg, cam_y, cam_dist_world
             )
+            if vf.get("previewUrl"):
+                cam_views.append(
+                    {
+                        "previewUrl": vf["previewUrl"],
+                        "viewmat": _look_at_viewmat(origin, right, up, fwd),
+                        "tanHalfFov": tan_half_fov,
+                    }
+                )
 
             for feat in vf["features"]:
                 parallax_norm = float(feat.get("parallax", 0.05))
@@ -787,7 +879,7 @@ def reconstruct_3dgs_splats(
     col_np = np.array(col_rows, dtype=np.float32)
 
     pos_np, col_np, scales_np, gsplat_mode = _pytorch_refine_gaussians(
-        pos_np, col_np, height_meters, base_r=base_r, top_r=top_r
+        pos_np, col_np, height_meters, base_r=base_r, top_r=top_r, cam_views=cam_views
     )
 
     return {

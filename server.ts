@@ -1,18 +1,33 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  CreateBucketCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import multer from 'multer';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const MEDIA_DIR = path.join(DATA_DIR, 'media');
-const DB_PATH = path.join(DATA_DIR, 'aerotower.db');
+const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
+const TMP_UPLOAD_DIR = path.resolve(DATA_DIR, 'tmp_uploads');
+const DB_PATH = path.resolve(DATA_DIR, 'aerotower.db');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true });
+
+// Server-side Session Signing Key (never hardcoded; ephemeral fallback in memory if env unset)
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const ENV_API_KEY = process.env.AEROTOWER_API_KEY?.trim() || '';
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
@@ -59,6 +74,10 @@ db.exec(`
     rf_heatmap_url TEXT DEFAULT '',
     thumbnail_url TEXT DEFAULT '',
     frame_previews_json TEXT NOT NULL DEFAULT '{}',
+    rustfs_splat_key TEXT DEFAULT '',
+    rustfs_video_key TEXT DEFAULT '',
+    video_path TEXT DEFAULT '',
+    frame_keys_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
   );
 
@@ -114,9 +133,36 @@ db.exec(`
     selected_tower_id TEXT NOT NULL DEFAULT '',
     pipeline_config_json TEXT NOT NULL,
     profile_json TEXT NOT NULL,
+    admin_passcode_hash TEXT DEFAULT '',
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS audit_snapshots (
+    id TEXT PRIMARY KEY,
+    tower_id TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    opname_progress INTEGER NOT NULL DEFAULT 0,
+    rf_verified_progress INTEGER NOT NULL DEFAULT 0,
+    splat_point_count INTEGER NOT NULL DEFAULT 0,
+    assets_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT ''
+  );
 `);
+
+// Safe column migrations for existing aerotower.db files
+function ensureColumn(table: string, col: string, defSql: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === col)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+  }
+}
+
+ensureColumn('workspace_settings', 'admin_passcode_hash', "TEXT DEFAULT ''");
+ensureColumn('tower_media', 'rustfs_splat_key', "TEXT DEFAULT ''");
+ensureColumn('tower_media', 'rustfs_video_key', "TEXT DEFAULT ''");
+ensureColumn('tower_media', 'video_path', "TEXT DEFAULT ''");
+ensureColumn('tower_media', 'frame_keys_json', "TEXT NOT NULL DEFAULT '{}'");
 
 const DEFAULT_PIPELINE_CONFIG = {
   timeDriftOffsetSec: -1.5,
@@ -138,6 +184,242 @@ const DEFAULT_PROFILE = {
 function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'tower';
 }
+
+function resolveConfinedPath(baseDir: string, ...parts: string[]): string {
+  const resolved = path.resolve(baseDir, ...parts);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Blocked out-of-bounds file path');
+  }
+  return resolved;
+}
+
+// ---------- Server-Side Passcode Hashing & HMAC Bearer Session Auth ----------
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPasscodeHash(passcode: string, stored: string): boolean {
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(passcode, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function getClaimedPasscodeHash(): string {
+  const row = db
+    .prepare('SELECT admin_passcode_hash FROM workspace_settings WHERE id = ?')
+    .get('default') as { admin_passcode_hash?: string } | undefined;
+  return String(row?.admin_passcode_hash || '');
+}
+
+function getAuthPolicy() {
+  const envConfigured = Boolean(ENV_API_KEY);
+  const claimed = Boolean(getClaimedPasscodeHash());
+  return {
+    envConfigured,
+    claimed,
+    authRequired: envConfigured || claimed,
+  };
+}
+
+function verifyWorkspacePasscode(candidate: string): boolean {
+  if (!candidate) return false;
+  if (ENV_API_KEY) {
+    return timingSafeMatch(candidate, ENV_API_KEY);
+  }
+  const claimedHash = getClaimedPasscodeHash();
+  if (!claimedHash) return false;
+  return verifyPasscodeHash(candidate, claimedHash);
+}
+
+function signSessionToken(ttlMs = 12 * 60 * 60 * 1000): { token: string; expiresAt: string } {
+  const exp = Date.now() + ttlMs;
+  const payload = Buffer.from(JSON.stringify({ sub: 'workspace-admin', exp }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return {
+    token: `${payload}.${sig}`,
+    expiresAt: new Date(exp).toISOString(),
+  };
+}
+
+function verifySessionToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  if (!timingSafeMatch(sigB64, expectedSig)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { exp?: number };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function isRequestAuthenticated(req: Request): boolean {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (verifySessionToken(token)) return true;
+    if (ENV_API_KEY && timingSafeMatch(token, ENV_API_KEY)) return true;
+  }
+  const headerKey = String(req.headers['x-api-key'] || '').trim();
+  if (headerKey && ENV_API_KEY && timingSafeMatch(headerKey, ENV_API_KEY)) {
+    return true;
+  }
+  return false;
+}
+
+function requireMutationAuth(req: Request, res: Response, next: NextFunction) {
+  const policy = getAuthPolicy();
+  if (!policy.authRequired) {
+    return next();
+  }
+  if (!isRequestAuthenticated(req)) {
+    return res.status(401).json({
+      error: 'Authentication required. Sign in with your workspace passcode or API key.',
+      authRequired: true,
+    });
+  }
+  return next();
+}
+
+// ---------- RustFS / S3-Compatible Object Storage Adapter ----------
+
+class RustFSAdapter {
+  private endpoint: string;
+  private accessKey: string;
+  private secretKey: string;
+  public bucket: string;
+  private region: string;
+  private client: S3Client | null = null;
+  private bucketReady = false;
+
+  constructor() {
+    this.endpoint = (process.env.RUSTFS_ENDPOINT || '').trim();
+    this.accessKey = (process.env.RUSTFS_ACCESS_KEY || '').trim();
+    this.secretKey = (process.env.RUSTFS_SECRET_KEY || '').trim();
+    this.bucket = (process.env.RUSTFS_BUCKET || 'aerotower-scans').trim() || 'aerotower-scans';
+    this.region = (process.env.RUSTFS_REGION || 'us-east-1').trim() || 'us-east-1';
+  }
+
+  get configured(): boolean {
+    return Boolean(this.endpoint && this.accessKey && this.secretKey);
+  }
+
+  private getClient(): S3Client | null {
+    if (!this.configured) return null;
+    if (!this.client) {
+      this.client = new S3Client({
+        endpoint: this.endpoint,
+        region: this.region,
+        forcePathStyle: true,
+        credentials: {
+          accessKeyId: this.accessKey,
+          secretAccessKey: this.secretKey,
+        },
+      });
+    }
+    return this.client;
+  }
+
+  async ensureBucket(): Promise<{
+    backend: 'rustfs-s3' | 'local-disk';
+    configured: boolean;
+    connected: boolean;
+    bucket: string;
+    endpoint?: string;
+    reason?: string;
+  }> {
+    if (!this.configured) {
+      return {
+        backend: 'local-disk',
+        configured: false,
+        connected: false,
+        bucket: this.bucket,
+        reason: 'Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY to enable S3/RustFS',
+      };
+    }
+    const client = this.getClient()!;
+    try {
+      if (!this.bucketReady) {
+        try {
+          await client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+        } catch {
+          await client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+        }
+        this.bucketReady = true;
+      }
+      return {
+        backend: 'rustfs-s3',
+        configured: true,
+        connected: true,
+        bucket: this.bucket,
+        endpoint: this.endpoint,
+      };
+    } catch (err) {
+      return {
+        backend: 'local-disk',
+        configured: true,
+        connected: false,
+        bucket: this.bucket,
+        endpoint: this.endpoint,
+        reason: err instanceof Error ? err.message : 'RustFS connection failed',
+      };
+    }
+  }
+
+  async putObject(key: string, body: Buffer, contentType: string): Promise<boolean> {
+    const status = await this.ensureBucket();
+    if (!status.connected) return false;
+    const client = this.getClient();
+    if (!client) return false;
+    await client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+      })
+    );
+    return true;
+  }
+
+  async getObjectBuffer(key: string): Promise<Buffer | null> {
+    if (!key) return null;
+    const client = this.getClient();
+    if (!client) return null;
+    try {
+      const resp = await client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        })
+      );
+      if (!resp.Body) return null;
+      const bytes = await resp.Body.transformToByteArray();
+      return Buffer.from(bytes);
+    } catch {
+      return null;
+    }
+  }
+}
+
+const rustfs = new RustFSAdapter();
+
+// ---------- Database Query Helpers ----------
 
 function getSettingsRow() {
   const row = db
@@ -265,9 +547,10 @@ function listMediaMetaFromDb() {
   for (const r of rows) {
     const tid = String(r.tower_id);
     const splatPath = String(r.splat_path || '');
+    const rustfsSplatKey = String(r.rustfs_splat_key || '');
     out[tid] = {
       towerId: tid,
-      hasSplatBinary: Boolean(splatPath && fs.existsSync(splatPath)),
+      hasSplatBinary: Boolean((splatPath && fs.existsSync(splatPath)) || rustfsSplatKey),
       splatPointCount: Number(r.splat_point_count || 0),
       splatSource: String(r.splat_source || 'photogrammetry'),
       splatSourceName: String(r.splat_source_name || ''),
@@ -277,9 +560,33 @@ function listMediaMetaFromDb() {
       rfHeatmapUrl: r.rf_heatmap_url ? String(r.rf_heatmap_url) : undefined,
       thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : undefined,
       framePreviews: JSON.parse(String(r.frame_previews_json || '{}')),
+      hasVideoStream: Boolean((r.video_path && fs.existsSync(String(r.video_path))) || r.rustfs_video_key),
     };
   }
   return out;
+}
+
+function listSnapshotsForTower(towerId: string) {
+  const rows = db
+    .prepare('SELECT * FROM audit_snapshots WHERE tower_id = ? ORDER BY captured_at DESC')
+    .all(towerId) as Record<string, unknown>[];
+  return rows.map((r) => {
+    const assets = JSON.parse(String(r.assets_json || '[]')) as Array<{ auditStatus?: string }>;
+    const verifiedCount = assets.filter((a) => a.auditStatus === 'Verified').length;
+    return {
+      id: String(r.id),
+      towerId: String(r.tower_id),
+      capturedAt: String(r.captured_at),
+      sourceLabel: String(r.source_label),
+      opnameProgress: Number(r.opname_progress || 0),
+      rfVerifiedProgress: Number(r.rf_verified_progress || 0),
+      splatPointCount: Number(r.splat_point_count || 0),
+      assetCount: assets.length,
+      verifiedCount,
+      assets,
+      summary: String(r.summary || ''),
+    };
+  });
 }
 
 function upsertTowerInDb(tower: Record<string, unknown>) {
@@ -288,15 +595,17 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
   const lat = Number(tower.lat);
   const lon = Number(tower.lon);
   if (!id || !name || !Number.isFinite(lat) || !Number.isFinite(lon)) {
-    throw new Error('Invalid tower payload: id, name, lat, lon are required.');
+    throw new Error('Invalid tower record: id, name, finite lat, and finite lon are required');
   }
+  const framesRaw = Array.isArray(tower.flightFrames) ? tower.flightFrames : [];
+  // Keep lightweight frame URLs or empty metadata inside flight_frames_json (never giant data URIs)
+  const compactFrames = framesRaw.map((f: Record<string, unknown>) => {
+    const preview = typeof f.framePreviewUrl === 'string' && !f.framePreviewUrl.startsWith('data:image/jpeg')
+      ? f.framePreviewUrl
+      : undefined;
+    return preview ? { ...f, framePreviewUrl: preview } : { ...f, framePreviewUrl: undefined };
+  });
   const nowIso = new Date().toISOString();
-  const compactFrames = Array.isArray(tower.flightFrames)
-    ? tower.flightFrames.map((f: Record<string, unknown>) => {
-        const { framePreviewUrl: _omit, ...rest } = f;
-        return rest;
-      })
-    : [];
 
   db.prepare(`
     INSERT INTO towers (
@@ -361,19 +670,105 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
   );
 }
 
+// Multipart upload configuration (streamed to disk temp then persisted to RustFS or confined MEDIA_DIR)
+const uploadMiddleware = multer({
+  dest: TMP_UPLOAD_DIR,
+  limits: {
+    fileSize: 250 * 1024 * 1024, // 250MB max per uploaded drone video / point cloud
+    files: 80,
+  },
+});
+
+function cleanupTempFiles(files: Express.Multer.File[]) {
+  for (const f of files) {
+    try {
+      if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '16mb' }));
 
+  // Health & Storage Checks
   app.get('/api/health', (_req: Request, res: Response) => {
+    const auth = getAuthPolicy();
     res.json({
       status: 'ok',
       engine: 'express-sqlite',
       dbPath: DB_PATH,
       towersCount: listTowersFromDb().length,
+      authRequired: auth.authRequired,
     });
   });
 
+  app.get('/api/storage/status', async (_req: Request, res: Response) => {
+    const st = await rustfs.ensureBucket();
+    res.json(st);
+  });
+
+  // Auth Endpoints (Passcode Claim + Login -> In-Memory Bearer Token)
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const policy = getAuthPolicy();
+    res.json({
+      ...policy,
+      authenticated: policy.authRequired ? isRequestAuthenticated(req) : true,
+    });
+  });
+
+  app.post('/api/auth/claim', (req: Request, res: Response) => {
+    const policy = getAuthPolicy();
+    if (policy.envConfigured || policy.claimed) {
+      return res.status(409).json({
+        error: 'Workspace passcode is already configured. Please sign in instead.',
+      });
+    }
+    const passcode = String((req.body as Record<string, unknown>)?.passcode || '').trim();
+    if (passcode.length < 6) {
+      return res.status(400).json({ error: 'Workspace passcode must be at least 6 characters.' });
+    }
+    const hash = hashPasscode(passcode);
+    const nowIso = new Date().toISOString();
+    const current = getSettingsRow();
+    db.prepare(`
+      INSERT INTO workspace_settings (id, selected_tower_id, pipeline_config_json, profile_json, admin_passcode_hash, updated_at)
+      VALUES ('default', ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        admin_passcode_hash = CASE
+          WHEN COALESCE(admin_passcode_hash, '') = '' THEN excluded.admin_passcode_hash
+          ELSE admin_passcode_hash
+        END,
+        updated_at = excluded.updated_at
+    `).run(
+      current.selectedTowerId || '',
+      JSON.stringify(current.pipelineConfig),
+      JSON.stringify(current.profile),
+      hash,
+      nowIso
+    );
+    const session = signSessionToken();
+    res.json({ ok: true, ...session, claimed: true });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const policy = getAuthPolicy();
+    if (!policy.authRequired) {
+      const session = signSessionToken();
+      return res.json({ ok: true, ...session });
+    }
+    const passcode = String((req.body as Record<string, unknown>)?.passcode || '').trim();
+    if (!verifyWorkspacePasscode(passcode)) {
+      return res.status(401).json({ error: 'Invalid workspace passcode or API key.' });
+    }
+    const session = signSessionToken();
+    return res.json({ ok: true, ...session });
+  });
+
+  // Bootstrap Hydration
   app.get('/api/bootstrap', (_req: Request, res: Response) => {
     const settings = getSettingsRow();
     res.json({
@@ -388,15 +783,30 @@ async function startServer() {
     });
   });
 
-  app.put('/api/config', (req: Request, res: Response) => {
+  // Workspace Settings (Protected)
+  app.put('/api/config', requireMutationAuth, (req: Request, res: Response) => {
     const current = getSettingsRow();
     const body = (req.body || {}) as Record<string, unknown>;
     const selectedTowerId =
       typeof body.selectedTowerId === 'string' ? body.selectedTowerId : current.selectedTowerId;
-    const pipelineConfig =
-      body.pipelineConfig && typeof body.pipelineConfig === 'object'
-        ? { ...current.pipelineConfig, ...(body.pipelineConfig as Record<string, unknown>) }
-        : current.pipelineConfig;
+
+    let nextPipelineConfig = current.pipelineConfig;
+    if (body.pipelineConfig && typeof body.pipelineConfig === 'object') {
+      const rawCfg = body.pipelineConfig as Record<string, unknown>;
+      // Validate colabBackendUrl protocol if provided
+      if (typeof rawCfg.colabBackendUrl === 'string' && rawCfg.colabBackendUrl.trim()) {
+        try {
+          const parsed = new URL(rawCfg.colabBackendUrl.trim());
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return res.status(400).json({ error: 'Colab backend URL must use http:// or https://' });
+          }
+        } catch {
+          return res.status(400).json({ error: 'Invalid Colab backend URL format' });
+        }
+      }
+      nextPipelineConfig = { ...current.pipelineConfig, ...rawCfg };
+    }
+
     const profile =
       body.profile && typeof body.profile === 'object'
         ? { ...current.profile, ...(body.profile as Record<string, unknown>) }
@@ -412,25 +822,33 @@ async function startServer() {
         updated_at=excluded.updated_at
     `).run(
       selectedTowerId,
-      JSON.stringify(pipelineConfig),
+      JSON.stringify(nextPipelineConfig),
       JSON.stringify(profile),
       new Date().toISOString()
     );
-    res.json({ ok: true, selectedTowerId, pipelineConfig, profile });
+    res.json({ ok: true, selectedTowerId, pipelineConfig: nextPipelineConfig, profile });
   });
 
-  app.post('/api/workspace/clear', (_req: Request, res: Response) => {
+  app.post('/api/workspace/clear', requireMutationAuth, (req: Request, res: Response) => {
+    const policy = getAuthPolicy();
+    if (!policy.authRequired && String(req.headers['x-confirm-clear'] || '') !== 'true') {
+      return res.status(400).json({
+        error: 'Explicit confirmation header (X-Confirm-Clear: true) is required to clear workspace records.',
+      });
+    }
     db.exec(`
       DELETE FROM towers;
       DELETE FROM tower_media;
       DELETE FROM operators;
       DELETE FROM bands;
       DELETE FROM rf_logs;
+      DELETE FROM audit_snapshots;
       UPDATE workspace_settings SET selected_tower_id = '' WHERE id = 'default';
     `);
     try {
       for (const f of fs.readdirSync(MEDIA_DIR)) {
-        fs.unlinkSync(path.join(MEDIA_DIR, f));
+        const target = resolveConfinedPath(MEDIA_DIR, f);
+        if (fs.statSync(target).isFile()) fs.unlinkSync(target);
       }
     } catch {
       // ignore missing files
@@ -443,7 +861,7 @@ async function startServer() {
     res.json({ towers: listTowersFromDb() });
   });
 
-  app.post('/api/towers', (req: Request, res: Response) => {
+  app.post('/api/towers', requireMutationAuth, (req: Request, res: Response) => {
     try {
       const payload = req.body as Record<string, unknown>;
       upsertTowerInDb(payload);
@@ -453,25 +871,292 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/towers/:id', (req: Request, res: Response) => {
+  app.delete('/api/towers/:id', requireMutationAuth, (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     db.prepare('DELETE FROM towers WHERE id = ?').run(id);
-    const mediaRow = db.prepare('SELECT splat_path FROM tower_media WHERE tower_id = ?').get(id) as
-      | { splat_path?: string }
+    db.prepare('DELETE FROM audit_snapshots WHERE tower_id = ?').run(id);
+    const mediaRow = db.prepare('SELECT splat_path, video_path FROM tower_media WHERE tower_id = ?').get(id) as
+      | { splat_path?: string; video_path?: string }
       | undefined;
-    if (mediaRow?.splat_path && fs.existsSync(mediaRow.splat_path)) {
-      try {
-        fs.unlinkSync(mediaRow.splat_path);
-      } catch {
-        // ignore
+    for (const p of [mediaRow?.splat_path, mediaRow?.video_path]) {
+      if (p && p.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(p)) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
       }
     }
     db.prepare('DELETE FROM tower_media WHERE tower_id = ?').run(id);
     res.json({ ok: true });
   });
 
-  // Tower Media & 3DGS Binary Storage (no browser IndexedDB)
-  app.post('/api/towers/:id/media', (req: Request, res: Response) => {
+  // Multi-Survey Audit Snapshots (Time-Series Diff History)
+  app.get('/api/towers/:id/snapshots', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    res.json({ snapshots: listSnapshotsForTower(id) });
+  });
+
+  app.post('/api/towers/:id/snapshots', requireMutationAuth, (req: Request, res: Response) => {
+    const towerId = String(req.params.id || '').trim();
+    if (!towerId) return res.status(400).json({ error: 'Missing tower id' });
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const towerRow = db.prepare('SELECT * FROM towers WHERE id = ?').get(towerId) as
+      | Record<string, unknown>
+      | undefined;
+
+    const snapshotId = String(body.id || `snap-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
+    const capturedAt = String(body.capturedAt || new Date().toISOString());
+    const sourceLabel = String(
+      body.sourceLabel || (towerRow ? String(towerRow.last_audit_at) : 'Manual Audit Snapshot')
+    );
+    const opnameProgress = Number(
+      body.opnameProgress !== undefined ? body.opnameProgress : towerRow?.opname_progress || 0
+    );
+    const rfVerifiedProgress = Number(
+      body.rfVerifiedProgress !== undefined
+        ? body.rfVerifiedProgress
+        : towerRow?.rf_verified_progress || 0
+    );
+    const splatPointCount = Number(
+      body.splatPointCount !== undefined ? body.splatPointCount : towerRow?.splat_point_count || 0
+    );
+    const assets = Array.isArray(body.assets)
+      ? body.assets
+      : towerRow
+        ? JSON.parse(String(towerRow.assets_json || '[]'))
+        : [];
+    const summary = String(body.summary || (towerRow ? String(towerRow.summary || '') : ''));
+
+    db.prepare(`
+      INSERT INTO audit_snapshots (
+        id, tower_id, captured_at, source_label, opname_progress, rf_verified_progress,
+        splat_point_count, assets_json, summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      snapshotId,
+      towerId,
+      capturedAt,
+      sourceLabel,
+      opnameProgress,
+      rfVerifiedProgress,
+      splatPointCount,
+      JSON.stringify(assets),
+      summary
+    );
+
+    const snapshots = listSnapshotsForTower(towerId);
+    res.json({
+      ok: true,
+      snapshot: snapshots.find((s) => s.id === snapshotId),
+      snapshots,
+    });
+  });
+
+  app.delete(
+    '/api/towers/:id/snapshots/:snapshotId',
+    requireMutationAuth,
+    (req: Request, res: Response) => {
+      const towerId = String(req.params.id || '');
+      const snapshotId = String(req.params.snapshotId || '');
+      db.prepare('DELETE FROM audit_snapshots WHERE id = ? AND tower_id = ?').run(snapshotId, towerId);
+      res.json({ ok: true });
+    }
+  );
+
+  // Multipart Streaming Upload for Drone Video + .splat + JPEG Frame Previews (RustFS / Confined Disk)
+  app.post(
+    '/api/towers/:id/media-upload',
+    requireMutationAuth,
+    uploadMiddleware.fields([
+      { name: 'video', maxCount: 1 },
+      { name: 'splat', maxCount: 1 },
+      { name: 'frames', maxCount: 64 },
+    ]),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '');
+      const safeId = sanitizeId(id);
+      const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+      const allTempFiles = Object.values(filesMap).flat();
+
+      try {
+        if (!id) {
+          return res.status(400).json({ error: 'Missing tower id' });
+        }
+
+        const existing = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
+          | Record<string, unknown>
+          | undefined;
+
+        const framePreviews: Record<string, string> = JSON.parse(
+          String(existing?.frame_previews_json || '{}')
+        );
+        const frameKeys: Record<string, string> = JSON.parse(String(existing?.frame_keys_json || '{}'));
+
+        let rustfsVideoKey = String(existing?.rustfs_video_key || '');
+        let localVideoPath = String(existing?.video_path || '');
+        let rustfsSplatKey = String(existing?.rustfs_splat_key || '');
+        let localSplatPath = String(existing?.splat_path || '');
+        let splatPointCount = Number(existing?.splat_point_count || 0);
+
+        const videoUpload = filesMap.video?.[0];
+        if (videoUpload) {
+          const ext = path.extname(videoUpload.originalname || '.mp4').replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+          const videoBuf = fs.readFileSync(videoUpload.path);
+          const s3Key = `videos/${safeId}/scan${ext}`;
+          const uploadedS3 = await rustfs.putObject(s3Key, videoBuf, videoUpload.mimetype || 'video/mp4');
+          if (uploadedS3) {
+            rustfsVideoKey = s3Key;
+          } else {
+            const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}_video${ext}`);
+            fs.writeFileSync(diskPath, videoBuf);
+            localVideoPath = diskPath;
+          }
+        }
+
+        const splatUpload = filesMap.splat?.[0];
+        if (splatUpload) {
+          const splatBuf = fs.readFileSync(splatUpload.path);
+          splatPointCount = Math.floor(splatBuf.byteLength / 32);
+          const s3Key = `clouds/${safeId}/model.splat`;
+          const uploadedS3 = await rustfs.putObject(s3Key, splatBuf, 'application/octet-stream');
+          if (uploadedS3) {
+            rustfsSplatKey = s3Key;
+          } else {
+            const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}.splat`);
+            fs.writeFileSync(diskPath, splatBuf);
+            localSplatPath = diskPath;
+          }
+        }
+
+        const frameIndicesRaw = req.body?.frameIndices;
+        let frameIndices: number[] = [];
+        if (typeof frameIndicesRaw === 'string') {
+          try {
+            frameIndices = JSON.parse(frameIndicesRaw);
+          } catch {
+            frameIndices = [];
+          }
+        }
+
+        const frameFiles = filesMap.frames || [];
+        for (let i = 0; i < frameFiles.length; i++) {
+          const ff = frameFiles[i];
+          const frameIdx = Number.isFinite(frameIndices[i]) ? Number(frameIndices[i]) : i;
+          const buf = fs.readFileSync(ff.path);
+          const s3Key = `frames/${safeId}/frame_${frameIdx}.jpg`;
+          const uploadedS3 = await rustfs.putObject(s3Key, buf, 'image/jpeg');
+          if (uploadedS3) {
+            frameKeys[String(frameIdx)] = `s3:${s3Key}`;
+          } else {
+            const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}_frame_${frameIdx}.jpg`);
+            fs.writeFileSync(diskPath, buf);
+            frameKeys[String(frameIdx)] = `disk:${diskPath}`;
+          }
+          framePreviews[String(frameIdx)] = `/api/towers/${encodeURIComponent(id)}/frames/${frameIdx}`;
+        }
+
+        const nowIso = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO tower_media (
+            tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
+            splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url,
+            frame_previews_json, rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(tower_id) DO UPDATE SET
+            splat_path=excluded.splat_path,
+            splat_point_count=excluded.splat_point_count,
+            frame_previews_json=excluded.frame_previews_json,
+            rustfs_splat_key=excluded.rustfs_splat_key,
+            rustfs_video_key=excluded.rustfs_video_key,
+            video_path=excluded.video_path,
+            frame_keys_json=excluded.frame_keys_json,
+            updated_at=excluded.updated_at
+        `).run(
+          id,
+          localSplatPath,
+          splatPointCount,
+          String(existing?.splat_source || 'video-3dgs'),
+          String(existing?.splat_source_name || ''),
+          String(existing?.splat_generated_at || nowIso),
+          String(existing?.splat_preview_url || ''),
+          String(existing?.sam_mask_url || ''),
+          String(existing?.rf_heatmap_url || ''),
+          String(existing?.thumbnail_url || ''),
+          JSON.stringify(framePreviews),
+          rustfsSplatKey,
+          rustfsVideoKey,
+          localVideoPath,
+          JSON.stringify(frameKeys),
+          nowIso
+        );
+
+        res.json({
+          ok: true,
+          framePreviews,
+          storageBackend: rustfsSplatKey || rustfsVideoKey ? 'rustfs-s3' : 'local-disk',
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Multipart upload failed' });
+      } finally {
+        cleanupTempFiles(allTempFiles);
+      }
+    }
+  );
+
+  // Serve individual extracted frame JPEG from RustFS or confined local disk
+  app.get('/api/towers/:id/frames/:frameIndex', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const frameIndex = String(req.params.frameIndex || '').replace(/[^0-9]/g, '');
+    const row = db
+      .prepare('SELECT frame_keys_json, frame_previews_json FROM tower_media WHERE tower_id = ?')
+      .get(id) as { frame_keys_json?: string; frame_previews_json?: string } | undefined;
+
+    if (!row) return res.status(404).end();
+    const frameKeys = JSON.parse(String(row.frame_keys_json || '{}')) as Record<string, string>;
+    const ref = frameKeys[frameIndex];
+    if (ref?.startsWith('s3:')) {
+      const buf = await rustfs.getObjectBuffer(ref.slice(3));
+      if (buf) {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.send(buf);
+      }
+    }
+    if (ref?.startsWith('disk:')) {
+      const diskPath = ref.slice(5);
+      if (diskPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(diskPath)) {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.send(fs.readFileSync(diskPath));
+      }
+    }
+    return res.status(404).end();
+  });
+
+  // Serve uploaded drone video from RustFS or confined local disk
+  app.get('/api/towers/:id/video', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const row = db
+      .prepare('SELECT rustfs_video_key, video_path FROM tower_media WHERE tower_id = ?')
+      .get(id) as { rustfs_video_key?: string; video_path?: string } | undefined;
+
+    if (row?.rustfs_video_key) {
+      const buf = await rustfs.getObjectBuffer(row.rustfs_video_key);
+      if (buf) {
+        res.setHeader('Content-Type', 'video/mp4');
+        return res.send(buf);
+      }
+    }
+    if (row?.video_path && row.video_path.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(row.video_path)) {
+      return res.sendFile(row.video_path);
+    }
+    return res.status(404).json({ error: 'Drone video stream not found' });
+  });
+
+  // Tower Media Metadata
+  app.post('/api/towers/:id/media', requireMutationAuth, (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!id) return res.status(400).json({ error: 'Missing tower id' });
 
@@ -481,16 +1166,19 @@ async function startServer() {
       | undefined;
 
     const nowIso = new Date().toISOString();
-    const framePreviewsJson =
-      body.framePreviews !== undefined
-        ? JSON.stringify(body.framePreviews || {})
-        : String(existing?.frame_previews_json || '{}');
+    const existingFrames = JSON.parse(String(existing?.frame_previews_json || '{}')) as Record<string, string>;
+    const incomingFrames =
+      body.framePreviews && typeof body.framePreviews === 'object'
+        ? (body.framePreviews as Record<string, string>)
+        : null;
+    const mergedFrames = incomingFrames ? { ...existingFrames, ...incomingFrames } : existingFrames;
 
     db.prepare(`
       INSERT INTO tower_media (
         tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
-        splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json,
+        rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(tower_id) DO UPDATE SET
         splat_point_count=excluded.splat_point_count,
         splat_source=excluded.splat_source,
@@ -513,7 +1201,11 @@ async function startServer() {
       body.samMaskUrl !== undefined ? String(body.samMaskUrl || '') : String(existing?.sam_mask_url || ''),
       body.rfHeatmapUrl !== undefined ? String(body.rfHeatmapUrl || '') : String(existing?.rf_heatmap_url || ''),
       body.thumbnailUrl !== undefined ? String(body.thumbnailUrl || '') : String(existing?.thumbnail_url || ''),
-      framePreviewsJson,
+      JSON.stringify(mergedFrames),
+      String(existing?.rustfs_splat_key || ''),
+      String(existing?.rustfs_video_key || ''),
+      String(existing?.video_path || ''),
+      String(existing?.frame_keys_json || '{}'),
       nowIso
     );
     res.json({ ok: true });
@@ -521,16 +1213,23 @@ async function startServer() {
 
   app.post(
     '/api/towers/:id/cloud.splat',
+    requireMutationAuth,
     express.raw({ type: 'application/octet-stream', limit: '64mb' }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const id = String(req.params.id || '');
       const buf = req.body as Buffer;
       if (!id || !Buffer.isBuffer(buf) || buf.byteLength < 32) {
         return res.status(400).json({ error: 'Invalid binary .splat payload' });
       }
-      const safeName = `${sanitizeId(id)}.splat`;
-      const outPath = path.join(MEDIA_DIR, safeName);
-      fs.writeFileSync(outPath, buf);
+      const safeId = sanitizeId(id);
+      const s3Key = `clouds/${safeId}/model.splat`;
+      const uploadedToRustfs = await rustfs.putObject(s3Key, buf, 'application/octet-stream');
+
+      let outPath = '';
+      if (!uploadedToRustfs) {
+        outPath = resolveConfinedPath(MEDIA_DIR, `${safeId}.splat`);
+        fs.writeFileSync(outPath, buf);
+      }
 
       const pointCount = Math.floor(buf.byteLength / 32);
       const source = String(req.query.source || 'photogrammetry');
@@ -545,14 +1244,16 @@ async function startServer() {
       db.prepare(`
         INSERT INTO tower_media (
           tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
-          splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json,
+          rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(tower_id) DO UPDATE SET
           splat_path=excluded.splat_path,
           splat_point_count=excluded.splat_point_count,
           splat_source=excluded.splat_source,
           splat_source_name=excluded.splat_source_name,
           splat_generated_at=excluded.splat_generated_at,
+          rustfs_splat_key=excluded.rustfs_splat_key,
           updated_at=excluded.updated_at
       `).run(
         id,
@@ -566,22 +1267,42 @@ async function startServer() {
         String(existing?.rf_heatmap_url || ''),
         String(existing?.thumbnail_url || ''),
         String(existing?.frame_previews_json || '{}'),
+        uploadedToRustfs ? s3Key : '',
+        String(existing?.rustfs_video_key || ''),
+        String(existing?.video_path || ''),
+        String(existing?.frame_keys_json || '{}'),
         nowIso
       );
-      res.json({ ok: true, pointCount });
+      res.json({
+        ok: true,
+        pointCount,
+        storageBackend: uploadedToRustfs ? 'rustfs-s3' : 'local-disk',
+      });
     }
   );
 
-  app.get('/api/towers/:id/cloud.splat', (req: Request, res: Response) => {
+  app.get('/api/towers/:id/cloud.splat', async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    const row = db.prepare('SELECT splat_path FROM tower_media WHERE tower_id = ?').get(id) as
-      | { splat_path?: string }
-      | undefined;
-    if (!row?.splat_path || !fs.existsSync(row.splat_path)) {
-      return res.status(404).json({ error: '3DGS .splat binary not found' });
+    const row = db
+      .prepare('SELECT splat_path, rustfs_splat_key FROM tower_media WHERE tower_id = ?')
+      .get(id) as { splat_path?: string; rustfs_splat_key?: string } | undefined;
+
+    if (row?.rustfs_splat_key) {
+      const s3Buf = await rustfs.getObjectBuffer(row.rustfs_splat_key);
+      if (s3Buf) {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        return res.send(s3Buf);
+      }
     }
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.send(fs.readFileSync(row.splat_path));
+    if (
+      row?.splat_path &&
+      row.splat_path.startsWith(MEDIA_DIR + path.sep) &&
+      fs.existsSync(row.splat_path)
+    ) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      return res.send(fs.readFileSync(row.splat_path));
+    }
+    return res.status(404).json({ error: '3DGS .splat binary not found' });
   });
 
   // Operators CRUD
@@ -589,7 +1310,7 @@ async function startServer() {
     res.json({ operators: listOperatorsFromDb() });
   });
 
-  app.post('/api/operators', (req: Request, res: Response) => {
+  app.post('/api/operators', requireMutationAuth, (req: Request, res: Response) => {
     const op = req.body as Record<string, unknown>;
     if (!op.id || !op.name || !op.mcc || !op.mnc) {
       return res.status(400).json({ error: 'id, name, mcc, and mnc are required' });
@@ -614,7 +1335,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.delete('/api/operators/:id', (req: Request, res: Response) => {
+  app.delete('/api/operators/:id', requireMutationAuth, (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     db.prepare('DELETE FROM operators WHERE id = ?').run(id);
     db.prepare('DELETE FROM bands WHERE operator_id = ?').run(id);
@@ -626,7 +1347,7 @@ async function startServer() {
     res.json({ bands: listBandsFromDb() });
   });
 
-  app.post('/api/bands', (req: Request, res: Response) => {
+  app.post('/api/bands', requireMutationAuth, (req: Request, res: Response) => {
     const b = req.body as Record<string, unknown>;
     if (!b.id || !b.operatorId || !b.band) {
       return res.status(400).json({ error: 'id, operatorId, and band are required' });
@@ -661,7 +1382,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.delete('/api/bands/:id', (req: Request, res: Response) => {
+  app.delete('/api/bands/:id', requireMutationAuth, (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     db.prepare('DELETE FROM bands WHERE id = ?').run(id);
     res.json({ ok: true });
@@ -672,7 +1393,7 @@ async function startServer() {
     res.json({ rawLogs: listRfLogsFromDb() });
   });
 
-  app.put('/api/rf-logs', (req: Request, res: Response) => {
+  app.put('/api/rf-logs', requireMutationAuth, (req: Request, res: Response) => {
     const body = (req.body || {}) as { rawLogs?: Record<string, unknown>[] };
     const logs = Array.isArray(body.rawLogs) ? body.rawLogs : [];
     const insertStmt = db.prepare(`
