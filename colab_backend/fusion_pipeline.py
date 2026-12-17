@@ -13,6 +13,7 @@ import math
 import os
 import re
 import struct
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,18 +21,27 @@ import cv2
 import numpy as np
 
 try:
+    from logging_utils import get_logger
+except ImportError:  # pragma: no cover
+    from colab_backend.logging_utils import get_logger
+
+logger = get_logger("pipeline")
+
+try:
     import torch
     HAS_TORCH = True
-except Exception:
+except Exception as exc:
     torch = None  # type: ignore
     HAS_TORCH = False
+    logger.warning("PyTorch unavailable (%s); 3DGS will run in CPU numpy mode.", exc)
 
 try:
     from scipy.spatial import cKDTree
     HAS_SCIPY = True
-except Exception:
+except Exception as exc:
     cKDTree = None  # type: ignore
     HAS_SCIPY = False
+    logger.warning("SciPy cKDTree unavailable (%s); using isotropic Gaussian scale fallback.", exc)
 
 try:
     import huggingface_hub
@@ -56,119 +66,287 @@ except Exception:
 
 
 WORLD_SCALE = 0.25  # 1m real = 0.25 Three.js world units
+DEFAULT_SAM_MODEL_ID = "facebook/sam3"
+FALLBACK_SAM_MODEL_ID = "facebook/sam2.1-hiera-large"
+SAM_TOWER_CONCEPTS: List[Tuple[str, str]] = [
+    ("cellular panel antenna", "Sectoral Antenna"),
+    ("parabolic microwave dish", "MW Dish"),
+    ("remote radio unit", "RRU"),
+]
 
 _SAM_CACHE: Dict[str, Any] = {
-    "attempted": False,
+    "cacheKey": None,
     "pipeline": None,
+    "sam3Model": None,
+    "sam3Processor": None,
+    "backendKind": None,  # "sam3-pcs" | "mask-generation"
     "modelId": None,
     "notice": None,
 }
 
 
+def _resolve_sam_model_id() -> str:
+    env_id = os.environ.get("SAM_MODEL_ID", "").strip()
+    return env_id or DEFAULT_SAM_MODEL_ID
+
+
 def get_sam_status() -> Dict[str, Any]:
     hf_token = os.environ.get("HF_TOKEN", "").strip()
-    model_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large").strip() or "facebook/sam2.1-hiera-large"
+    model_id = _SAM_CACHE["modelId"] or _resolve_sam_model_id()
+    loaded = bool(_SAM_CACHE["sam3Model"] is not None or _SAM_CACHE["pipeline"] is not None)
     return {
         "modelId": model_id,
+        "backendKind": _SAM_CACHE["backendKind"],
         "hfTokenConfigured": bool(hf_token),
         "hfHubInstalled": HAS_HF_HUB,
         "transformersInstalled": HAS_TRANSFORMERS,
-        "samLoaded": _SAM_CACHE["pipeline"] is not None,
+        "samLoaded": loaded,
         "samNotice": _SAM_CACHE["notice"],
         "gsplatInstalled": HAS_GSPLAT,
     }
 
 
-def _load_sam_pipeline():
-    """Loads gated Hugging Face SAM model using HF_TOKEN when available."""
-    if _SAM_CACHE["attempted"]:
-        return _SAM_CACHE["pipeline"]
-
-    _SAM_CACHE["attempted"] = True
+def _load_sam_pipeline() -> Dict[str, Any]:
+    """Loads Hugging Face SAM 3 (PCS) or mask-generation pipeline using HF_TOKEN when available."""
     hf_token = os.environ.get("HF_TOKEN", "").strip()
-    model_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large").strip() or "facebook/sam2.1-hiera-large"
-    _SAM_CACHE["modelId"] = model_id
+    env_explicit_id = os.environ.get("SAM_MODEL_ID", "").strip()
+    requested_model_id = env_explicit_id or DEFAULT_SAM_MODEL_ID
+    cache_key = (requested_model_id, bool(hf_token), HAS_TORCH, HAS_TRANSFORMERS)
 
-    if not HAS_TORCH or not HAS_TRANSFORMERS:
-        _SAM_CACHE["notice"] = "transformers/torch unavailable; using 3DGS spatial clustering fallback."
-        return None
+    if _SAM_CACHE["cacheKey"] == cache_key:
+        return _SAM_CACHE
+
+    _SAM_CACHE["cacheKey"] = cache_key
+    _SAM_CACHE["pipeline"] = None
+    _SAM_CACHE["sam3Model"] = None
+    _SAM_CACHE["sam3Processor"] = None
+    _SAM_CACHE["backendKind"] = None
+    _SAM_CACHE["modelId"] = requested_model_id
+
+    if not HAS_TORCH or not HAS_TRANSFORMERS or transformers is None:
+        msg = "transformers/torch unavailable; using 3DGS spatial clustering fallback."
+        _SAM_CACHE["notice"] = msg
+        logger.info("SAM fallback active: %s", msg)
+        return _SAM_CACHE
+
     if not hf_token:
-        _SAM_CACHE["notice"] = f"HF_TOKEN not set for gated model ({model_id}); using 3DGS spatial clustering fallback."
-        return None
+        msg = f"HF_TOKEN not set for gated model ({requested_model_id}); using 3DGS spatial clustering fallback."
+        _SAM_CACHE["notice"] = msg
+        logger.info("SAM fallback active: %s", msg)
+        return _SAM_CACHE
 
-    try:
-        if HAS_HF_HUB and huggingface_hub is not None:
+    if HAS_HF_HUB and huggingface_hub is not None:
+        try:
             huggingface_hub.login(token=hf_token, add_to_git_credential=False)
-        device = 0 if (torch is not None and torch.cuda.is_available()) else -1
-        pipe = transformers.pipeline(
-            "mask-generation",
-            model=model_id,
-            token=hf_token,
-            device=device,
-        )
-        _SAM_CACHE["pipeline"] = pipe
-        _SAM_CACHE["notice"] = f"Loaded gated HF SAM checkpoint: {model_id}"
-        return pipe
-    except Exception as exc:
-        _SAM_CACHE["notice"] = f"SAM model ({model_id}) load failed ({exc}); using 3DGS spatial clustering fallback."
+        except Exception as exc:
+            logger.warning("huggingface_hub.login warning (continuing with token param): %s", exc)
+
+    candidates = [requested_model_id]
+    if not env_explicit_id and requested_model_id != FALLBACK_SAM_MODEL_ID:
+        candidates.append(FALLBACK_SAM_MODEL_ID)
+
+    cuda_ok = bool(torch is not None and torch.cuda.is_available())
+    device = 0 if cuda_ok else -1
+    torch_device = "cuda" if cuda_ok else "cpu"
+
+    errors: List[str] = []
+    for candidate_id in candidates:
+        # Path A: Native Sam3Model + Sam3Processor Promptable Concept Segmentation when supported
+        if "sam3" in candidate_id.lower() and hasattr(transformers, "Sam3Model") and hasattr(transformers, "Sam3Processor"):
+            try:
+                t0 = time.perf_counter()
+                logger.info("Loading native SAM 3 concept model %s on %s...", candidate_id, torch_device)
+                model = transformers.Sam3Model.from_pretrained(candidate_id, token=hf_token)
+                model = model.to(torch_device)
+                model.eval()
+                processor = transformers.Sam3Processor.from_pretrained(candidate_id, token=hf_token)
+                _SAM_CACHE["sam3Model"] = model
+                _SAM_CACHE["sam3Processor"] = processor
+                _SAM_CACHE["backendKind"] = "sam3-pcs"
+                _SAM_CACHE["modelId"] = candidate_id
+                _SAM_CACHE["notice"] = f"Loaded HF SAM 3 PCS model: {candidate_id}"
+                logger.info("SAM 3 PCS model ready in %.2fs", time.perf_counter() - t0)
+                return _SAM_CACHE
+            except Exception as exc:
+                err_msg = f"{candidate_id} (Sam3Model): {exc}"
+                errors.append(err_msg)
+                logger.warning("Sam3Model load failed (%s); trying transformers mask-generation pipeline.", exc)
+
+        # Path B: Standard transformers mask-generation pipeline (works for SAM 3, SAM 2.1, SAM 1)
+        try:
+            t0 = time.perf_counter()
+            logger.info("Loading HF mask-generation pipeline %s (device=%s)...", candidate_id, device)
+            pipe = transformers.pipeline(
+                "mask-generation",
+                model=candidate_id,
+                token=hf_token,
+                device=device,
+            )
+            _SAM_CACHE["pipeline"] = pipe
+            _SAM_CACHE["backendKind"] = "mask-generation"
+            _SAM_CACHE["modelId"] = candidate_id
+            _SAM_CACHE["notice"] = f"Loaded HF SAM mask-generation checkpoint: {candidate_id}"
+            logger.info("SAM mask-generation pipeline (%s) ready in %.2fs", candidate_id, time.perf_counter() - t0)
+            return _SAM_CACHE
+        except Exception as exc:
+            err_msg = f"{candidate_id} (mask-generation): {exc}"
+            errors.append(err_msg)
+            logger.warning("SAM pipeline load failed for %s: %s", candidate_id, exc)
+
+    _SAM_CACHE["notice"] = f"SAM model load failed ({'; '.join(errors)}); using 3DGS spatial clustering fallback."
+    logger.warning(_SAM_CACHE["notice"])
+    return _SAM_CACHE
+
+
+def _extract_mask_record(
+    mask_arr: np.ndarray,
+    w: int,
+    h: int,
+    frame_idx: int,
+    conf: float,
+    label_hint: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    arr = np.asarray(mask_arr, dtype=bool)
+    if arr.ndim > 2:
+        arr = arr.squeeze()
+    if arr.ndim != 2:
         return None
+    area = int(arr.sum())
+    area_ratio = area / max(1, w * h)
+    # Filter out sky/ground giant regions and tiny noise specks
+    if area_ratio < 0.0035 or area_ratio > 0.24:
+        return None
+    ys, xs = np.where(arr)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    cx = float(xs.mean())
+    cy = float(ys.mean())
+    bw = float(xs.max() - xs.min() + 1)
+    bh = float(ys.max() - ys.min() + 1)
+    aspect = bh / max(1.0, bw)
+    inferred_label = label_hint
+    if not inferred_label:
+        if aspect >= 1.65:
+            inferred_label = "Sectoral Antenna"
+        elif 0.72 <= aspect <= 1.38 and area_ratio >= 0.012:
+            inferred_label = "MW Dish"
+        else:
+            inferred_label = "RRU"
+    return {
+        "frameIndex": frame_idx,
+        "u": (cx / max(1, w)) * 2.0 - 1.0,
+        "v": 1.0 - (cy / max(1, h)) * 2.0,
+        "aspect": aspect,
+        "areaRatio": area_ratio,
+        "score": float(conf),
+        "labelHint": inferred_label,
+    }
 
 
-def _run_sam_neural_masks(video_frames: List[Dict[str, Any]], max_keyframes: int = 6) -> List[Dict[str, Any]]:
-    """Runs Hugging Face SAM mask generation on sampled drone keyframes if HF_TOKEN & model are ready."""
-    pipe = _load_sam_pipeline()
-    if pipe is None or not video_frames:
-        return []
+def _run_sam_neural_masks(
+    video_frames: List[Dict[str, Any]], max_keyframes: int = 8
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Runs Hugging Face SAM 3 / SAM mask generation on sampled drone keyframes."""
+    t0 = time.perf_counter()
+    cache = _load_sam_pipeline()
+    sam3_model = cache.get("sam3Model")
+    sam3_proc = cache.get("sam3Processor")
+    pipe = cache.get("pipeline")
+    stats: Dict[str, Any] = {
+        "backendKind": cache.get("backendKind"),
+        "modelId": cache.get("modelId"),
+        "keyframesEvaluated": 0,
+        "rawMasks": 0,
+        "keptDetections": 0,
+        "failedKeyframes": 0,
+        "elapsedMs": 0.0,
+    }
+
+    if (sam3_model is None and pipe is None) or not video_frames:
+        stats["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return [], stats
 
     try:
         from PIL import Image
-    except Exception:
-        return []
+    except Exception as exc:
+        logger.warning("Pillow unavailable for SAM inference: %s", exc)
+        stats["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return [], stats
 
     detections: List[Dict[str, Any]] = []
     step = max(1, len(video_frames) // max_keyframes)
+
     for idx in range(0, len(video_frames), step):
         vf = video_frames[idx]
         preview = vf.get("previewUrl")
         if not preview or "," not in preview:
             continue
+        frame_idx = int(vf.get("index", idx))
+        stats["keyframesEvaluated"] += 1
         try:
             raw_b64 = preview.split(",", 1)[1]
             img_bytes = base64.b64decode(raw_b64)
             pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
             w, h = pil_img.size
-            outputs = pipe(pil_img, points_per_batch=32)
-            masks = outputs.get("masks", []) if isinstance(outputs, dict) else []
-            scores = outputs.get("scores", []) if isinstance(outputs, dict) else []
-            for m_idx, mask in enumerate(masks):
-                arr = np.asarray(mask, dtype=bool)
-                area = int(arr.sum())
-                area_ratio = area / max(1, w * h)
-                # Filter out sky/ground giant regions and tiny noise specks
-                if area_ratio < 0.004 or area_ratio > 0.22:
-                    continue
-                ys, xs = np.where(arr)
-                if len(xs) == 0 or len(ys) == 0:
-                    continue
-                cx = float(xs.mean())
-                cy = float(ys.mean())
-                bw = float(xs.max() - xs.min() + 1)
-                bh = float(ys.max() - ys.min() + 1)
-                conf = float(scores[m_idx]) if m_idx < len(scores) else 0.91
-                detections.append(
-                    {
-                        "frameIndex": vf.get("index", idx),
-                        "u": (cx / w) * 2.0 - 1.0,
-                        "v": 1.0 - (cy / h) * 2.0,
-                        "aspect": bh / max(1.0, bw),
-                        "areaRatio": area_ratio,
-                        "score": conf,
+
+            if sam3_model is not None and sam3_proc is not None and torch is not None:
+                for prompt_text, mapped_type in SAM_TOWER_CONCEPTS:
+                    inputs = sam3_proc(images=pil_img, text=prompt_text, return_tensors="pt")
+                    inputs = {
+                        k: v.to(sam3_model.device) if hasattr(v, "to") else v
+                        for k, v in inputs.items()
                     }
-                )
-        except Exception:
+                    with torch.no_grad():
+                        outputs = sam3_model(**inputs)
+                    if hasattr(sam3_proc, "post_process_instance_segmentation"):
+                        post = sam3_proc.post_process_instance_segmentation(
+                            outputs, threshold=0.35, target_sizes=[(h, w)]
+                        )[0]
+                        masks_iter = post.get("masks", [])
+                        scores_iter = post.get("scores", [])
+                    else:
+                        post = sam3_proc.post_process_masks(outputs, original_sizes=[(h, w)])[0]
+                        masks_iter = post
+                        scores_iter = []
+                    for m_idx, mask in enumerate(masks_iter):
+                        stats["rawMasks"] += 1
+                        mask_np = mask.detach().cpu().numpy() if hasattr(mask, "detach") else np.asarray(mask)
+                        conf = (
+                            float(scores_iter[m_idx].item() if hasattr(scores_iter[m_idx], "item") else scores_iter[m_idx])
+                            if m_idx < len(scores_iter)
+                            else 0.92
+                        )
+                        rec = _extract_mask_record(mask_np, w, h, frame_idx, conf, label_hint=mapped_type)
+                        if rec is not None:
+                            detections.append(rec)
+            elif pipe is not None:
+                outputs = pipe(pil_img, points_per_batch=32)
+                masks = outputs.get("masks", []) if isinstance(outputs, dict) else []
+                scores = outputs.get("scores", []) if isinstance(outputs, dict) else []
+                for m_idx, mask in enumerate(masks):
+                    stats["rawMasks"] += 1
+                    conf = float(scores[m_idx]) if m_idx < len(scores) else 0.91
+                    rec = _extract_mask_record(np.asarray(mask), w, h, frame_idx, conf, label_hint=None)
+                    if rec is not None:
+                        detections.append(rec)
+        except Exception as exc:
+            stats["failedKeyframes"] += 1
+            logger.warning("SAM inference failed on keyframe %d: %s", frame_idx, exc, exc_info=True)
             continue
 
-    return detections
+    stats["keptDetections"] = len(detections)
+    stats["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    logger.info(
+        "SAM inference completed (%s, model=%s): keyframes=%d, raw_masks=%d, kept=%d, failed=%d in %.1f ms",
+        stats["backendKind"],
+        stats["modelId"],
+        stats["keyframesEvaluated"],
+        stats["rawMasks"],
+        stats["keptDetections"],
+        stats["failedKeyframes"],
+        stats["elapsedMs"],
+    )
+    return detections, stats
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -438,20 +616,35 @@ def extract_video_frames_and_optical_flow(
     detects structural Sobel + Shi-Tomasi keypoints, and computes Lucas-Kanade optical flow
     between consecutive frames for genuine parallax depth estimation.
     """
+    t0 = time.perf_counter()
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
+        logger.error("OpenCV failed to open uploaded video: %s", video_path)
         raise RuntimeError(f"OpenCV could not open uploaded video: {video_path}")
 
     extracted: List[Dict[str, Any]] = []
+    failed_reads = 0
+    total_features = 0
+    flow_samples: List[float] = []
     try:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 30.0
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         if total_frames <= 0:
             raise RuntimeError("Uploaded video contains 0 frames.")
 
         sample_count = min(max_frames, max(8, len(srt_points) if srt_points else 24), total_frames)
         indices = np.linspace(0, total_frames - 1, sample_count, dtype=int)
+        logger.info(
+            "Video opened: %dx%d @ %.2f fps, %d total frames -> sampling %d keyframes",
+            vid_w,
+            vid_h,
+            fps,
+            total_frames,
+            sample_count,
+        )
 
         prev_gray: Optional[np.ndarray] = None
         prev_pts: Optional[np.ndarray] = None
@@ -460,6 +653,7 @@ def extract_video_frames_and_optical_flow(
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_no))
             ok, frame_bgr = cap.read()
             if not ok or frame_bgr is None:
+                failed_reads += 1
                 continue
 
             # Encode compact 320x180 JPEG preview for 4D scrubber HUD
@@ -543,16 +737,24 @@ def extract_video_frames_and_optical_flow(
 
             # Keep strongest edge features per frame
             features.sort(key=lambda f: f["strength"], reverse=True)
+            kept = features[:420]
+            total_features += len(kept)
+            flow_samples.append(mean_flow_px)
             extracted.append(
                 {
                     "index": out_idx,
                     "timeSec": round(float(frame_no) / max(1.0, fps), 2),
                     "previewUrl": preview_url,
-                    "features": features[:420],
+                    "features": kept,
                 }
             )
 
         if not extracted:
+            logger.warning(
+                "Random frame seek failed (%d reads failed); switching to sequential VFR decode for %s",
+                failed_reads,
+                video_path,
+            )
             # Sequential fallback for VFR/stream codecs that ignore CAP_PROP_POS_FRAMES seeks
             cap.release()
             cap = cv2.VideoCapture(video_path)
@@ -581,6 +783,15 @@ def extract_video_frames_and_optical_flow(
                 frame_i += 1
     finally:
         cap.release()
+    avg_flow = float(np.mean(flow_samples)) if flow_samples else 0.0
+    logger.info(
+        "Extracted %d keyframes (failed_seeks=%d, sobel_features=%d, mean_lk_flow=%.2fpx) in %.1f ms",
+        len(extracted),
+        failed_reads,
+        total_features,
+        avg_flow,
+        (time.perf_counter() - t0) * 1000.0,
+    )
     return extracted
 
 
@@ -604,62 +815,79 @@ def _pytorch_refine_gaussians(
     base_r: float = 1.45,
     top_r: float = 0.55,
     cam_views: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, Optional[str]]:
     """
     Runs differentiable 3D Gaussian optimization:
     - When CUDA + gsplat + RGB keyframes are ready: executes gsplat.rasterization photometric L1 training.
     - Otherwise runs PyTorch tensor regularization + cKDTree anisotropic covariance scale estimation.
     """
+    t0 = time.perf_counter()
     n_pts = len(positions)
     default_scales = np.full((n_pts, 3), 0.085, dtype=np.float32)
     default_quats = np.zeros((n_pts, 4), dtype=np.float32)
     default_quats[:, 0] = 1.0
     default_opacities = np.full((n_pts,), 0.92, dtype=np.float32)
+    gsplat_notice: Optional[str] = None
 
-    if not HAS_TORCH or n_pts < 32:
-        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs"
+    if not HAS_TORCH or torch is None or n_pts < 32:
+        gsplat_notice = "PyTorch unavailable or insufficient splats; using photogrammetric covariance."
+        logger.info("3DGS skipping torch refinement (has_torch=%s, pts=%d)", HAS_TORCH, n_pts)
+        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs", gsplat_notice
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pts = torch.tensor(positions, dtype=torch.float32, device=device)
     cols = torch.tensor(colors, dtype=torch.float32, device=device)
 
-    # Clamp extreme radial outliers while keeping antenna protrusions intact
+    # Clamp extreme radial outliers while keeping antenna protrusions and outer ground compound pad intact
     radial = torch.sqrt(pts[:, 0] ** 2 + pts[:, 2] ** 2)
-    max_rad = max(2.8, target_height_m * WORLD_SCALE * 0.45)
+    max_rad = max(6.2, target_height_m * WORLD_SCALE * 0.55)
     mask = (pts[:, 1] >= 0.05) & (radial <= max_rad)
+    filtered_out = int((~mask).sum().item())
     pts = pts[mask]
     cols = cols[mask]
+    if filtered_out > 0:
+        logger.info("3DGS filtered %d extreme outlier vertices (max_rad=%.2f)", filtered_out, max_rad)
 
     if len(pts) < 16:
-        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs"
+        logger.warning("Too few points remained after 3DGS filtering (%d); reverting to unfiltered cloud.", len(pts))
+        return positions, colors, default_scales, default_quats, default_opacities, "photogrammetry-3dgs", "Outlier filter reverted on sparse cloud."
 
     # Full differentiable gsplat photometric pass when CUDA + gsplat + RGB keyframes exist
     if HAS_GSPLAT and gsplat is not None and torch.cuda.is_available() and cam_views:
         try:
             view_tensors: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]] = []
-            for cv_item in cam_views[:8]:
+            for v_i, cv_item in enumerate(cam_views[:8]):
                 preview = cv_item.get("previewUrl")
                 if not preview or "," not in preview:
                     continue
-                img_bytes = base64.b64decode(preview.split(",", 1)[1])
-                arr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-                if arr is None:
-                    continue
-                arr = cv2.resize(arr, (160, 90), interpolation=cv2.INTER_AREA)
-                rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-                gt_img = torch.tensor(rgb, dtype=torch.float32, device=device)  # [H, W, 3]
-                vm = torch.tensor(cv_item["viewmat"], dtype=torch.float32, device=device).unsqueeze(0)
-                tan_fov = float(cv_item["tanHalfFov"])
-                fx = (160.0 * 0.5) / max(0.15, tan_fov)
-                fy = (90.0 * 0.5) / max(0.15, tan_fov * 0.5625)
-                K = torch.tensor(
-                    [[[fx, 0.0, 80.0], [0.0, fy, 45.0], [0.0, 0.0, 1.0]]],
-                    dtype=torch.float32,
-                    device=device,
-                )
-                view_tensors.append((gt_img, vm, K, 160, 90))
+                try:
+                    img_bytes = base64.b64decode(preview.split(",", 1)[1])
+                    arr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if arr is None:
+                        logger.warning("3DGS view %d failed JPEG decode; skipping view.", v_i)
+                        continue
+                    arr = cv2.resize(arr, (160, 90), interpolation=cv2.INTER_AREA)
+                    rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                    gt_img = torch.tensor(rgb, dtype=torch.float32, device=device)  # [H, W, 3]
+                    vm_np = np.asarray(cv_item["viewmat"], dtype=np.float32)
+                    if vm_np.shape != (4, 4) or not np.all(np.isfinite(vm_np)):
+                        logger.warning("3DGS view %d has invalid viewmat; skipping view.", v_i)
+                        continue
+                    vm = torch.tensor(vm_np, dtype=torch.float32, device=device).unsqueeze(0)
+                    tan_fov = float(cv_item["tanHalfFov"])
+                    fx = (160.0 * 0.5) / max(0.15, tan_fov)
+                    fy = (90.0 * 0.5) / max(0.15, tan_fov * 0.5625)
+                    K = torch.tensor(
+                        [[[fx, 0.0, 80.0], [0.0, fy, 45.0], [0.0, 0.0, 1.0]]],
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    view_tensors.append((gt_img, vm, K, 160, 90))
+                except Exception as view_exc:
+                    logger.warning("3DGS view %d prep failed: %s", v_i, view_exc)
 
             if view_tensors:
+                torch.cuda.reset_peak_memory_stats(device)
                 means = pts.clone().detach().requires_grad_(True)
                 log_scales = torch.full((len(pts), 3), math.log(0.085), dtype=torch.float32, device=device, requires_grad=True)
                 quats = torch.zeros((len(pts), 4), dtype=torch.float32, device=device)
@@ -678,10 +906,12 @@ def _pytorch_refine_gaussians(
                     ]
                 )
                 anchor = pts.detach()
+                losses: List[float] = []
+                nan_aborted = False
                 for step_i in range(28):
                     gt_img, vm, K, w_px, h_px = view_tensors[step_i % len(view_tensors)]
                     opt.zero_grad()
-                    renders, _, _ = gsplat.rasterization(
+                    rast_out = gsplat.rasterization(
                         means=means,
                         quats=quats / (quats.norm(dim=-1, keepdim=True) + 1e-6),
                         scales=torch.exp(torch.clamp(log_scales, math.log(0.02), math.log(0.28))),
@@ -692,19 +922,59 @@ def _pytorch_refine_gaussians(
                         width=w_px,
                         height=h_px,
                     )
+                    renders = rast_out[0] if isinstance(rast_out, (tuple, list)) else rast_out
                     photometric_loss = torch.mean(torch.abs(renders[0, ..., :3] - gt_img))
                     anchor_loss = 0.15 * torch.mean((means - anchor) ** 2)
-                    (photometric_loss + anchor_loss).backward()
+                    total_loss = photometric_loss + anchor_loss
+                    if not torch.isfinite(total_loss):
+                        nan_aborted = True
+                        logger.warning("CUDA gsplat hit non-finite loss at step %d; falling back cleanly.", step_i)
+                        break
+                    total_loss.backward()
                     opt.step()
+                    losses.append(float(total_loss.detach().item()))
 
-                refined_pos = means.detach().cpu().numpy().astype(np.float32)
-                refined_col = torch.sigmoid(rgb_logits).detach().cpu().numpy().astype(np.float32)
-                refined_scales = torch.exp(torch.clamp(log_scales, math.log(0.03), math.log(0.24))).detach().cpu().numpy().astype(np.float32)
-                refined_quats = (quats / (quats.norm(dim=-1, keepdim=True) + 1e-6)).detach().cpu().numpy().astype(np.float32)
-                refined_opacities = torch.sigmoid(opacities).detach().cpu().numpy().astype(np.float32)
-                return refined_pos, refined_col, refined_scales, refined_quats, refined_opacities, "gsplat-photometric-cuda"
-        except Exception:
-            pass
+                if not nan_aborted and losses:
+                    refined_pos = means.detach().cpu().numpy().astype(np.float32)
+                    refined_col = torch.sigmoid(rgb_logits).detach().cpu().numpy().astype(np.float32)
+                    refined_scales = torch.exp(torch.clamp(log_scales, math.log(0.03), math.log(0.24))).detach().cpu().numpy().astype(np.float32)
+                    refined_quats = (quats / (quats.norm(dim=-1, keepdim=True) + 1e-6)).detach().cpu().numpy().astype(np.float32)
+                    refined_opacities = torch.sigmoid(opacities).detach().cpu().numpy().astype(np.float32)
+                    if not np.all(np.isfinite(refined_pos)):
+                        raise FloatingPointError("CUDA gsplat produced non-finite Gaussian coordinates.")
+                    peak_mb = torch.cuda.max_memory_allocated(device) / (1024 * 1024)
+                    logger.info(
+                        "CUDA gsplat photometric optimization done: pts=%d, views=%d, loss=%.4f->%.4f, peak_vram=%.1fMB in %.1f ms",
+                        len(refined_pos),
+                        len(view_tensors),
+                        losses[0],
+                        losses[-1],
+                        peak_mb,
+                        (time.perf_counter() - t0) * 1000.0,
+                    )
+                    return (
+                        refined_pos,
+                        refined_col,
+                        refined_scales,
+                        refined_quats,
+                        refined_opacities,
+                        "gsplat-photometric-cuda",
+                        f"CUDA gsplat converged across {len(view_tensors)} views (L1 {losses[0]:.3f}->{losses[-1]:.3f}).",
+                    )
+                gsplat_notice = "CUDA gsplat aborted due to non-finite gradient; used PyTorch 3DGS fallback."
+        except Exception as exc:
+            gsplat_notice = f"CUDA gsplat photometric pass failed ({exc}); used PyTorch 3DGS regularization."
+            logger.warning("CUDA gsplat optimization error; falling back to PyTorch 3DGS: %s", exc, exc_info=True)
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    else:
+        if not cam_views:
+            gsplat_notice = "No video keyframes provided; ran PyTorch 3DGS geometric regularization."
+        elif not HAS_GSPLAT:
+            gsplat_notice = "gsplat CUDA extension not installed; ran PyTorch 3DGS geometric regularization."
+        elif not torch.cuda.is_available():
+            gsplat_notice = "CUDA GPU not active; ran CPU PyTorch 3DGS geometric regularization."
 
     # Differentiable radial-coherence + local neighborhood smoothing fallback on GPU/CPU
     opt_pts = pts.clone().detach().requires_grad_(True)
@@ -714,7 +984,9 @@ def _pytorch_refine_gaussians(
     h_frac = torch.clamp(anchor[:, 1] / max(2.0, target_height_m * WORLD_SCALE), 0.0, 1.0)
     shell_r = base_r + (top_r - base_r) * h_frac
 
-    for _ in range(25):
+    init_loss_val = 0.0
+    final_loss_val = 0.0
+    for step_i in range(25):
         optimizer.zero_grad()
         cur_r = torch.sqrt(opt_pts[:, 0] ** 2 + opt_pts[:, 2] ** 2 + 1e-6)
         data_loss = torch.mean((opt_pts - anchor) ** 2)
@@ -722,6 +994,9 @@ def _pytorch_refine_gaussians(
         loss = data_loss + radial_loss
         loss.backward()
         optimizer.step()
+        if step_i == 0:
+            init_loss_val = float(loss.detach().item())
+        final_loss_val = float(loss.detach().item())
 
     refined_pos = opt_pts.detach().cpu().numpy().astype(np.float32)
     refined_col = torch.clamp(cols, 0.0, 1.0).detach().cpu().numpy().astype(np.float32)
@@ -738,14 +1013,22 @@ def _pytorch_refine_gaussians(
             axis_std = np.std(nbrs, axis=1) + 1e-4
             axis_norm = axis_std / np.maximum(1e-4, np.mean(axis_std, axis=1, keepdims=True))
             scales = np.clip(mean_nn[:, None] * np.clip(axis_norm, 0.65, 1.45), 0.03, 0.24).astype(np.float32)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("SciPy cKDTree anisotropic scale estimation failed (%s); using isotropic scales.", exc)
 
     fallback_quats = np.zeros((len(refined_pos), 4), dtype=np.float32)
     fallback_quats[:, 0] = 1.0
     fallback_opacities = np.full((len(refined_pos),), 0.92, dtype=np.float32)
     mode = "pytorch-cuda-3dgs" if torch.cuda.is_available() else "pytorch-cpu-3dgs"
-    return refined_pos, refined_col, scales, fallback_quats, fallback_opacities, mode
+    logger.info(
+        "PyTorch 3DGS refinement (%s) complete: pts=%d, loss=%.4f->%.4f in %.1f ms",
+        mode,
+        len(refined_pos),
+        init_loss_val,
+        final_loss_val,
+        (time.perf_counter() - t0) * 1000.0,
+    )
+    return refined_pos, refined_col, scales, fallback_quats, fallback_opacities, mode, gsplat_notice
 
 
 def _camera_pose_basis(
@@ -901,7 +1184,7 @@ def reconstruct_3dgs_splats(
     pos_np = np.array(pos_rows, dtype=np.float32)
     col_np = np.array(col_rows, dtype=np.float32)
 
-    pos_np, col_np, scales_np, quats_np, opacities_np, gsplat_mode = _pytorch_refine_gaussians(
+    pos_np, col_np, scales_np, quats_np, opacities_np, gsplat_mode, gsplat_notice = _pytorch_refine_gaussians(
         pos_np, col_np, height_meters, base_r=base_r, top_r=top_r, cam_views=cam_views
     )
 
@@ -912,6 +1195,7 @@ def reconstruct_3dgs_splats(
         "quats": quats_np,
         "opacities": opacities_np,
         "gsplatMode": gsplat_mode,
+        "gsplatNotice": gsplat_notice,
         "pointCount": int(len(pos_np)),
         "source": "video-3dgs" if video_frames else "photogrammetry",
         "sourceName": source_name,
@@ -1180,9 +1464,14 @@ def run_sam31_segmentation_and_rf_fusion(
                 "minAltM": agl,
                 "maxAltM": agl,
                 "radSumM": 0.0,
+                "neuralSamHits": 0,
+                "neuralSamScoreSum": 0.0,
+                "neuralLabelVotes": {},
             }
         clusters[key]["samples"].append(log)
 
+    # Track structural 3DGS spatial lobes per (ring, azimuth) for visual/protrusion segmentation
+    spatial_lobes: Dict[Tuple[int, int], Dict[str, Any]] = {}
     pos = splat["positions"]
     for i in range(0, len(pos), 4):
         x, y, z = float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2])
@@ -1193,6 +1482,27 @@ def run_sam31_segmentation_and_rf_fusion(
         ring_num = max(3, min(ring_count - 1, round(alt_m / ring_step)))
         az = (math.degrees(math.atan2(x, z)) + 360.0) % 360.0
         sector_az = (round(az / 30.0) * 30) % 360
+
+        lobe_key = (ring_num, sector_az)
+        if lobe_key not in spatial_lobes:
+            spatial_lobes[lobe_key] = {
+                "ringNumber": ring_num,
+                "heightMeters": round(ring_num * ring_step, 1),
+                "azimuth": sector_az,
+                "count": 0,
+                "outerCount": 0,
+                "minAltM": alt_m,
+                "maxAltM": alt_m,
+                "radSumM": 0.0,
+            }
+        lb = spatial_lobes[lobe_key]
+        lb["count"] += 1
+        if rad_m >= 1.15:
+            lb["outerCount"] += 1
+        lb["minAltM"] = min(lb["minAltM"], alt_m)
+        lb["maxAltM"] = max(lb["maxAltM"], alt_m)
+        lb["radSumM"] += rad_m
+
         for cl in clusters.values():
             if abs(cl["ringNumber"] - ring_num) <= 1 and abs(((cl["azimuth"] - sector_az + 540) % 360) - 180) <= 45:
                 cl["splatWeight"] += 1
@@ -1200,59 +1510,11 @@ def run_sam31_segmentation_and_rf_fusion(
                 cl["maxAltM"] = max(cl["maxAltM"], alt_m)
                 cl["radSumM"] += rad_m
 
-    assets: List[Dict[str, Any]] = []
-    used_keys = set()
-    added_idx = 1
+    # Run Hugging Face SAM 3 / SAM neural segmentation BEFORE building assets so detections fuse directly!
+    sam_detections, sam_stats = _run_sam_neural_masks(video_frames)
+    visual_sam_clusters: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    matched_sam_to_rf = 0
 
-    for cl in clusters.values():
-        rep = max(cl["samples"], key=lambda s: s["rsrp"])
-        sig_key = f"{rep['pci']}-{rep['arfcn']}"
-        if sig_key in used_keys and len(assets) >= 6:
-            continue
-        used_keys.add(sig_key)
-
-        op, band_name, freq_label = resolve_band(rep["mcc"], rep["mnc"], rep["arfcn"], rep["rat"])
-        vert_span = cl["maxAltM"] - cl["minAltM"]
-        mean_rad = cl["radSumM"] / cl["splatWeight"] if cl["splatWeight"] > 0 else 2.0
-
-        if rep["rsrp"] < -67 and cl["ringNumber"] < ring_count - 3:
-            asset_type = "MW Dish"
-        elif vert_span < 2.4 and mean_rad < 1.85 and cl["ringNumber"] < ring_count - 1:
-            asset_type = "RRU"
-        else:
-            asset_type = "Sectoral Antenna"
-
-        prefix = "ANT" if asset_type == "Sectoral Antenna" else ("RRU" if asset_type == "RRU" else "MW")
-        assets.append(
-            {
-                "id": f"{tower_id}-SAM-{prefix}-{added_idx:02d}",
-                "towerId": tower_id,
-                "type": asset_type,
-                "ringNumber": cl["ringNumber"],
-                "heightMeters": cl["heightMeters"],
-                "azimuth": cl["azimuth"],
-                "mechanicalTilt": 2.0 if asset_type == "Sectoral Antenna" else 0.5,
-                "electricalTilt": 4.0 if asset_type == "Sectoral Antenna" else 0.0,
-                "operatorId": op["id"] if op else "",
-                "rat": rep["rat"],
-                "band": rep.get("bandHint") or band_name,
-                "frequencyLabel": freq_label,
-                "arfcn": rep["arfcn"],
-                "pci": rep["pci"],
-                "peakRsrp": round(rep["rsrp"], 1),
-                "confidence": round(min(0.99, 0.89 + min(0.09, cl["splatWeight"] * 0.002)), 2),
-                "auditStatus": "Verified",
-                "mountAngleDeg": cl["azimuth"],
-                "radialOffset": 1.55 if asset_type == "RRU" else 2.05,
-            }
-        )
-        added_idx += 1
-
-    # Optional Hugging Face neural SAM keyframe segmentation (uses HF_TOKEN if configured)
-    sam_detections = _run_sam_neural_masks(video_frames)
-    sam_mode = "hf-neural-sam" if sam_detections else "spatial-3dgs-clustering"
-
-    # Anchor neural SAM 2D detections into 3D elevation/azimuth sectors via camera pose rays
     for det in sam_detections:
         f_idx = int(det.get("frameIndex", 0))
         srt = (
@@ -1278,9 +1540,180 @@ def run_sam31_segmentation_and_rf_fusion(
         ring_num = max(3, min(ring_count - 1, round(alt_m / ring_step)))
         az = (math.degrees(math.atan2(float(pt3d[0]), float(pt3d[2]))) + 360.0) % 360.0
         sector_az = (round(az / 30.0) * 30) % 360
+
+        matched_existing = False
+        label_hint = det.get("labelHint") or "Sectoral Antenna"
         for cl in clusters.values():
             if abs(cl["ringNumber"] - ring_num) <= 1 and abs(((cl["azimuth"] - sector_az + 540) % 360) - 180) <= 45:
                 cl["splatWeight"] += int(round(det["score"] * 12))
+                cl["neuralSamHits"] += 1
+                cl["neuralSamScoreSum"] += float(det["score"])
+                cl["neuralLabelVotes"][label_hint] = cl["neuralLabelVotes"].get(label_hint, 0) + 1
+                matched_existing = True
+        if matched_existing:
+            matched_sam_to_rf += 1
+        else:
+            v_key = (ring_num, sector_az)
+            if v_key not in visual_sam_clusters:
+                visual_sam_clusters[v_key] = {
+                    "ringNumber": ring_num,
+                    "heightMeters": round(ring_num * ring_step, 1),
+                    "azimuth": sector_az,
+                    "hits": 0,
+                    "scoreSum": 0.0,
+                    "labelVotes": {},
+                }
+            vc = visual_sam_clusters[v_key]
+            vc["hits"] += 1
+            vc["scoreSum"] += float(det["score"])
+            vc["labelVotes"][label_hint] = vc["labelVotes"].get(label_hint, 0) + 1
+
+    assets: List[Dict[str, Any]] = []
+    used_keys = set()
+    occupied_sectors: List[Tuple[int, int]] = []
+    added_idx = 1
+
+    for cl in clusters.values():
+        rep = max(cl["samples"], key=lambda s: s["rsrp"])
+        sig_key = f"{rep['pci']}-{rep['arfcn']}"
+        if sig_key in used_keys and len(assets) >= 6:
+            continue
+        used_keys.add(sig_key)
+        occupied_sectors.append((cl["ringNumber"], cl["azimuth"]))
+
+        op, band_name, freq_label = resolve_band(rep["mcc"], rep["mnc"], rep["arfcn"], rep["rat"])
+        vert_span = cl["maxAltM"] - cl["minAltM"]
+        mean_rad = cl["radSumM"] / cl["splatWeight"] if cl["splatWeight"] > 0 else 2.0
+
+        # Prioritize neural SAM hardware class vote when strongly observed, else geometric/RF rules
+        label_votes = cl.get("neuralLabelVotes", {})
+        top_neural_label = max(label_votes.items(), key=lambda kv: kv[1])[0] if label_votes else None
+        if rep["rsrp"] < -67 and cl["ringNumber"] < ring_count - 3:
+            asset_type = "MW Dish"
+        elif top_neural_label in ("Sectoral Antenna", "MW Dish", "RRU") and cl["neuralSamHits"] >= 2:
+            asset_type = top_neural_label
+        elif vert_span < 2.4 and mean_rad < 1.85 and cl["ringNumber"] < ring_count - 1:
+            asset_type = "RRU"
+        else:
+            asset_type = "Sectoral Antenna"
+
+        neural_boost = min(0.05, cl["neuralSamHits"] * 0.015)
+        conf_val = round(min(0.99, 0.89 + min(0.07, cl["splatWeight"] * 0.002) + neural_boost), 2)
+        prefix = "ANT" if asset_type == "Sectoral Antenna" else ("RRU" if asset_type == "RRU" else "MW")
+        assets.append(
+            {
+                "id": f"{tower_id}-SAM-{prefix}-{added_idx:02d}",
+                "towerId": tower_id,
+                "type": asset_type,
+                "ringNumber": cl["ringNumber"],
+                "heightMeters": cl["heightMeters"],
+                "azimuth": cl["azimuth"],
+                "mechanicalTilt": 2.0 if asset_type == "Sectoral Antenna" else 0.5,
+                "electricalTilt": 4.0 if asset_type == "Sectoral Antenna" else 0.0,
+                "operatorId": op["id"] if op else "",
+                "rat": rep["rat"],
+                "band": rep.get("bandHint") or band_name,
+                "frequencyLabel": freq_label,
+                "arfcn": rep["arfcn"],
+                "pci": rep["pci"],
+                "peakRsrp": round(rep["rsrp"], 1),
+                "confidence": conf_val,
+                "auditStatus": "Verified",
+                "mountAngleDeg": cl["azimuth"],
+                "radialOffset": 1.55 if asset_type == "RRU" else 2.05,
+            }
+        )
+        added_idx += 1
+
+    # Promote unverified neural SAM visual detections (e.g. Video+.SRT scan or unpowered hardware)
+    for vc in sorted(visual_sam_clusters.values(), key=lambda item: item["scoreSum"], reverse=True)[:12]:
+        if any(
+            abs(r - vc["ringNumber"]) <= 1 and abs(((a - vc["azimuth"] + 540) % 360) - 180) <= 30
+            for r, a in occupied_sectors
+        ):
+            continue
+        occupied_sectors.append((vc["ringNumber"], vc["azimuth"]))
+        asset_type = max(vc["labelVotes"].items(), key=lambda kv: kv[1])[0] if vc["labelVotes"] else "Sectoral Antenna"
+        prefix = "ANT" if asset_type == "Sectoral Antenna" else ("RRU" if asset_type == "RRU" else "MW")
+        mean_score = vc["scoreSum"] / max(1, vc["hits"])
+        assets.append(
+            {
+                "id": f"{tower_id}-SAM-{prefix}-{added_idx:02d}",
+                "towerId": tower_id,
+                "type": asset_type,
+                "ringNumber": vc["ringNumber"],
+                "heightMeters": vc["heightMeters"],
+                "azimuth": vc["azimuth"],
+                "mechanicalTilt": 2.0 if asset_type == "Sectoral Antenna" else 0.5,
+                "electricalTilt": 4.0 if asset_type == "Sectoral Antenna" else 0.0,
+                "operatorId": "",
+                "rat": "LTE",
+                "band": "N/A",
+                "frequencyLabel": "--",
+                "arfcn": 0,
+                "pci": 0,
+                "peakRsrp": -120.0,
+                "confidence": round(min(0.96, max(0.72, mean_score)), 2),
+                "auditStatus": "Pending RF",
+                "mountAngleDeg": vc["azimuth"],
+                "radialOffset": 1.55 if asset_type == "RRU" else 2.05,
+            }
+        )
+        added_idx += 1
+
+    # When Video keypoints exist (not SRT-only!) and HF SAM wasn't active, promote dense 3DGS protrusions as Pending RF
+    if video_frames and not sam_detections:
+        prominent_lobes = sorted(
+            [lb for lb in spatial_lobes.values() if lb["outerCount"] >= 8],
+            key=lambda lb: lb["outerCount"],
+            reverse=True,
+        )
+        for lb in prominent_lobes[:9]:
+            if any(
+                abs(r - lb["ringNumber"]) <= 1 and abs(((a - lb["azimuth"] + 540) % 360) - 180) <= 35
+                for r, a in occupied_sectors
+            ):
+                continue
+            occupied_sectors.append((lb["ringNumber"], lb["azimuth"]))
+            vert_span = lb["maxAltM"] - lb["minAltM"]
+            mean_rad = lb["radSumM"] / max(1, lb["count"])
+            if vert_span < 2.2 and mean_rad < 1.9 and lb["ringNumber"] < ring_count - 1:
+                asset_type = "RRU"
+            elif lb["ringNumber"] < max(5, ring_count - 4) and mean_rad >= 2.2:
+                asset_type = "MW Dish"
+            else:
+                asset_type = "Sectoral Antenna"
+            prefix = "ANT" if asset_type == "Sectoral Antenna" else ("RRU" if asset_type == "RRU" else "MW")
+            assets.append(
+                {
+                    "id": f"{tower_id}-SAM-{prefix}-{added_idx:02d}",
+                    "towerId": tower_id,
+                    "type": asset_type,
+                    "ringNumber": lb["ringNumber"],
+                    "heightMeters": lb["heightMeters"],
+                    "azimuth": lb["azimuth"],
+                    "mechanicalTilt": 2.0 if asset_type == "Sectoral Antenna" else 0.5,
+                    "electricalTilt": 4.0 if asset_type == "Sectoral Antenna" else 0.0,
+                    "operatorId": "",
+                    "rat": "LTE",
+                    "band": "N/A",
+                    "frequencyLabel": "--",
+                    "arfcn": 0,
+                    "pci": 0,
+                    "peakRsrp": -120.0,
+                    "confidence": round(min(0.92, 0.74 + lb["outerCount"] * 0.004), 2),
+                    "auditStatus": "Pending RF",
+                    "mountAngleDeg": lb["azimuth"],
+                    "radialOffset": 1.55 if asset_type == "RRU" else 2.05,
+                }
+            )
+            added_idx += 1
+
+    if sam_detections:
+        backend_kind = sam_stats.get("backendKind")
+        sam_mode = "hf-sam3-pcs" if backend_kind == "sam3-pcs" else "hf-neural-sam"
+    else:
+        sam_mode = "spatial-3dgs-clustering"
 
     # Synthesize virtual flight poses when user uploads RF CSV only or Video only (no .SRT)
     pose_points = list(srt_points)
@@ -1390,11 +1823,11 @@ def run_sam31_segmentation_and_rf_fusion(
         if not op_obj and target_asset and target_asset.get("operatorId"):
             op_obj = next((o for o in operators if o.get("id") == target_asset.get("operatorId")), None)
 
-        rf_matched = bool(matched_rf or target_asset)
+        rf_matched = bool(matched_rf or (target_asset and target_asset.get("auditStatus") == "Verified"))
         _, b_name, _ = (
             resolve_band(matched_rf["mcc"], matched_rf["mnc"], matched_rf["arfcn"], matched_rf["rat"])
             if matched_rf
-            else (op_obj, target_asset.get("band", "N/A") if target_asset else "N/A", "--")
+            else (op_obj, target_asset.get("band", "N/A") if (target_asset and rf_matched) else "N/A", "--")
         )
         vf = (
             video_frames[min(len(video_frames) - 1, int((idx / max(1, len(pose_points))) * len(video_frames)))]
@@ -1432,9 +1865,9 @@ def run_sam31_segmentation_and_rf_fusion(
                 "operatorName": op_name_val,
                 "rat": matched_rf["rat"] if matched_rf else (target_asset["rat"] if target_asset else "LTE"),
                 "band": (matched_rf.get("bandHint") if matched_rf else None) or b_name,
-                "arfcn": matched_rf["arfcn"] if matched_rf else (target_asset["arfcn"] if target_asset else 0),
-                "pci": matched_rf["pci"] if matched_rf else (target_asset["pci"] if target_asset else 0),
-                "rsrp": matched_rf["rsrp"] if matched_rf else (target_asset["peakRsrp"] if target_asset else -120.0),
+                "arfcn": matched_rf["arfcn"] if matched_rf else (target_asset["arfcn"] if (target_asset and rf_matched) else 0),
+                "pci": matched_rf["pci"] if matched_rf else (target_asset["pci"] if (target_asset and rf_matched) else 0),
+                "rsrp": matched_rf["rsrp"] if matched_rf else (target_asset["peakRsrp"] if (target_asset and rf_matched) else -120.0),
                 "rsrq": matched_rf["rsrq"] if matched_rf else -20.0,
                 "sinr": matched_rf["sinr"] if matched_rf else 0.0,
                 "targetAssetId": target_asset["id"] if target_asset else "",
@@ -1455,6 +1888,16 @@ def run_sam31_segmentation_and_rf_fusion(
 
     verified_count = sum(1 for a in assets if a.get("auditStatus") == "Verified")
     sam_status = get_sam_status()
+    logger.info(
+        "SAM 3.1 + RF fusion summary: mode=%s, neural_dets=%d (rf_matched=%d), assets=%d (verified=%d, pending_rf=%d), frames=%d",
+        sam_mode,
+        len(sam_detections),
+        matched_sam_to_rf,
+        len(assets),
+        verified_count,
+        len(assets) - verified_count,
+        len(flight_frames),
+    )
 
     return {
         "assets": assets,
@@ -1466,6 +1909,8 @@ def run_sam31_segmentation_and_rf_fusion(
         "samMode": sam_mode,
         "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
         "samNotice": sam_status.get("samNotice"),
+        "gsplatNotice": splat.get("gsplatNotice"),
+        "samStats": sam_stats,
         "report": {
             "towerId": tower_id,
             "towerName": tower_name,
@@ -1481,5 +1926,7 @@ def run_sam31_segmentation_and_rf_fusion(
             "samMode": sam_mode,
             "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
             "samNeuralDetections": len(sam_detections),
+            "samNotice": sam_status.get("samNotice"),
+            "gsplatNotice": splat.get("gsplatNotice"),
         },
     }

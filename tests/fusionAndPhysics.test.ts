@@ -401,4 +401,103 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(validateVideoUploadFile(badExt)).toContain('Unsupported');
     expect(validateVideoUploadFile(tooBig)).toContain('exceeds');
   });
+
+  it('uniformly strides .splat clouds exceeding 48,000 points instead of truncating the top tower rings', () => {
+    const totalPoints = 60000;
+    const buf = new ArrayBuffer(totalPoints * 32);
+    const view = new DataView(buf);
+    for (let i = 0; i < totalPoints; i++) {
+      const off = i * 32;
+      view.setFloat32(off, 0, true);
+      view.setFloat32(off + 4, (i / (totalPoints - 1)) * 12, true); // Y spans 0m -> 12m
+      view.setFloat32(off + 8, 0, true);
+      view.setFloat32(off + 12, 0.05, true);
+      view.setFloat32(off + 16, 0.05, true);
+      view.setFloat32(off + 20, 0.05, true);
+      view.setUint8(off + 24, 200);
+      view.setUint8(off + 25, 200);
+      view.setUint8(off + 26, 200);
+      view.setUint8(off + 27, 255);
+      view.setUint8(off + 28, 255);
+      view.setUint8(off + 29, 128);
+      view.setUint8(off + 30, 128);
+      view.setUint8(off + 31, 128);
+    }
+
+    const parsed = parsePointCloudFile(buf, 'dense_60k.splat', 60);
+    expect(parsed).not.toBeNull();
+    const parsedCount = parsed!.positions.length / 3;
+    expect(parsedCount).toBeLessThanOrEqual(48000);
+    expect(parsedCount).toBeGreaterThan(20000);
+    let maxY = 0;
+    for (let i = 1; i < parsed!.positions.length; i += 3) {
+      if (parsed!.positions[i] > maxY) maxY = parsed!.positions[i];
+    }
+    expect(maxY).toBeGreaterThan(11.5);
+  });
+
+  it('detects Pending RF visual assemblies when drone video keyframes are fused with 3DGS without RF logs', () => {
+    const srtPts = parseDroneSrt(`1
+00:00:00,000 --> 00:00:02,000
+[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0 abs_alt: 52.0]`);
+
+    const splat = generateReal3DGaussianSplat({
+      srtPoints: srtPts,
+      videoFrames: [],
+      towerLat: -6.15838,
+      towerLon: 106.90529,
+      heightMeters: 60,
+      structureType: 'SST 4-Leg',
+      datumM: 6,
+      sourceName: 'video-no-rf.mp4',
+    });
+
+    const tower: TowerSite = {
+      id: 'tw-vid-no-rf',
+      code: 'VID-01',
+      name: 'Video No RF Site',
+      region: 'Test',
+      address: 'Test',
+      lat: -6.15838,
+      lon: 106.90529,
+      structureType: 'SST 4-Leg',
+      heightMeters: 60,
+      ringCount: 15,
+      groundElevationMsl: 6,
+      lastAuditAt: 'Pending',
+      opnameProgress: 0,
+      rfVerifiedProgress: 0,
+      summary: '',
+      thumbnailUrl: '',
+      splatPreviewUrl: '',
+      samMaskUrl: '',
+      rfHeatmapUrl: '',
+      assets: [],
+      flightFrames: [],
+    };
+
+    const res = runSam31AutoSegmentationAndFusion({
+      tower,
+      srtPoints: srtPts,
+      rfLogs: [],
+      videoFrames: [
+        {
+          index: 0,
+          timeSec: 0,
+          previewUrl: 'data:image/jpeg;base64,test',
+          features: [{ u: 0.1, v: -0.2, strength: 0.85, r: 0.72, g: 0.76, b: 0.81 }],
+        },
+      ],
+      splat,
+      timeDriftSec: 0,
+      datumM: 6,
+      operators: SAMPLE_OPERATORS,
+      bands: [],
+    });
+
+    expect(res.assets.length).toBeGreaterThan(0);
+    expect(res.assets.every((a) => a.auditStatus === 'Pending RF')).toBe(true);
+    expect(res.flightFrames.every((f) => f.rfMatched === false && f.operatorName === 'No RF Lock')).toBe(true);
+  });
 });
+

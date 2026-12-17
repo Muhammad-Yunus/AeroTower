@@ -3,6 +3,7 @@ import {
   AppRoute,
   AuditSnapshot,
   AuthStatus,
+  ColabLogEntry,
   FrequencyBand,
   FusionExecutionReport,
   PipelineConfig,
@@ -1492,6 +1493,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             stageIndex?: number;
             detail?: string;
             error?: string;
+            logs?: ColabLogEntry[];
             result?: Record<string, any>;
           }) => {
             onStageProgress?.(st.stageIndex ?? 3, st.detail || 'Processing...');
@@ -1504,7 +1506,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             } else if (st.status === 'cancelled') {
               finish(() => reject(new DOMException(st.detail || 'Colab job cancelled.', 'AbortError')));
             } else if (st.status === 'failed') {
-              finish(() => reject(new Error(st.error || st.detail || 'Colab job failed')));
+              const err = new Error(st.error || st.detail || 'Colab job failed') as Error & {
+                colabLogs?: ColabLogEntry[];
+              };
+              if (Array.isArray(st.logs)) {
+                err.colabLogs = st.logs;
+              }
+              finish(() => reject(err));
             }
           };
 
@@ -1521,6 +1529,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 stageIndex: number;
                 detail: string;
                 error?: string;
+                logs?: ColabLogEntry[];
                 result?: Record<string, any>;
               };
               handleStatusEvent(st);
@@ -1753,6 +1762,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         jobId: data.jobId,
         samMode: data.samMode || data.report?.samMode,
         gsplatMode: data.gsplatMode || data.report?.gsplatMode,
+        samNotice: data.samNotice ?? data.report?.samNotice ?? null,
+        gsplatNotice: data.gsplatNotice ?? data.report?.gsplatNotice ?? null,
+        stageTimingsMs: data.stageTimingsMs ?? data.report?.stageTimingsMs,
+        logs: Array.isArray(data.logs) ? (data.logs as ColabLogEntry[]) : undefined,
         rustfsBucket: data.rustfs?.bucket ?? null,
         rustfsSplatKey: data.rustfs?.splatKey ?? null,
         rustfsSplatUrl: data.rustfs?.splatPresignedUrl ?? null,

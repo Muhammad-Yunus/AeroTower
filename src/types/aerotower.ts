@@ -192,6 +192,17 @@ export interface PipelineConfig {
   useColabBackend?: boolean;
 }
 
+export interface ColabLogEntry {
+  timestamp: string;
+  level: string;
+  logger?: string;
+  module?: string;
+  func?: string;
+  line?: number;
+  jobId?: string | null;
+  message: string;
+}
+
 export interface FusionExecutionReport {
   towerId: string;
   towerName: string;
@@ -207,7 +218,11 @@ export interface FusionExecutionReport {
   jobId?: string;
   samMode?: string;
   gsplatMode?: string;
+  samNotice?: string | null;
+  gsplatNotice?: string | null;
   samNeuralDetections?: number;
+  stageTimingsMs?: Record<string, number>;
+  logs?: ColabLogEntry[];
   rustfsBucket?: string | null;
   rustfsSplatKey?: string | null;
   rustfsSplatUrl?: string | null;
@@ -275,10 +290,10 @@ export interface StorageStatus {
 
 export interface ColabJobProgress {
   jobId: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   stageIndex: number;
   progressPct: number;
   detail: string;
   error?: string;
+  logs?: ColabLogEntry[];
 }
-

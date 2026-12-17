@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
+    from logging_utils import get_logger
+except ImportError:  # pragma: no cover
+    from colab_backend.logging_utils import get_logger
+
+logger = get_logger("storage")
+
+try:
     import boto3
     from botocore.client import Config as BotoConfig
     HAS_BOTO3 = True
@@ -48,7 +55,8 @@ def _safe_json_loads(raw: Any, fallback: Any) -> Any:
         return fallback
     try:
         return json.loads(raw)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to decode persisted JSON column (%s); using fallback.", exc)
         return fallback
 
 
@@ -161,7 +169,8 @@ class RustFSClient:
             assert client is not None
             try:
                 client.head_bucket(Bucket=self.bucket)
-            except Exception:
+            except Exception as head_exc:
+                logger.info("RustFS bucket %s not found (%s); attempting create_bucket.", self.bucket, head_exc)
                 client.create_bucket(Bucket=self.bucket)
             self._last_error = None
             return {
@@ -172,6 +181,7 @@ class RustFSClient:
             }
         except Exception as exc:
             self._last_error = str(exc)
+            logger.warning("RustFS health check failed (%s): %s", self.endpoint, exc)
             return {
                 "configured": True,
                 "connected": False,
@@ -196,9 +206,11 @@ class RustFSClient:
                 Body=data,
                 ContentType=content_type,
             )
+            logger.info("Uploaded %d bytes to RustFS s3://%s/%s", len(data), self.bucket, key)
             return key
         except Exception as exc:
             self._last_error = str(exc)
+            logger.warning("RustFS put_bytes failed for %s: %s", key, exc, exc_info=True)
             return None
 
     def put_file(self, key: str, file_path: str, content_type: str = "application/octet-stream") -> Optional[str]:
@@ -211,15 +223,18 @@ class RustFSClient:
                 client.head_bucket(Bucket=self.bucket)
             except Exception:
                 client.create_bucket(Bucket=self.bucket)
+            file_size = os.path.getsize(file_path)
             client.upload_file(
                 file_path,
                 self.bucket,
                 key,
                 ExtraArgs={"ContentType": content_type},
             )
+            logger.info("Uploaded file (%d bytes) to RustFS s3://%s/%s", file_size, self.bucket, key)
             return key
         except Exception as exc:
             self._last_error = str(exc)
+            logger.warning("RustFS put_file failed for %s (%s): %s", key, file_path, exc, exc_info=True)
             return None
 
     def get_bytes(self, key: str) -> Optional[bytes]:
@@ -232,6 +247,7 @@ class RustFSClient:
             return obj["Body"].read()
         except Exception as exc:
             self._last_error = str(exc)
+            logger.warning("RustFS get_bytes failed for %s: %s", key, exc)
             return None
 
     def presign_get(self, key: str, expires_sec: int = 3600) -> Optional[str]:
@@ -245,7 +261,8 @@ class RustFSClient:
                 Params={"Bucket": self.bucket, "Key": key},
                 ExpiresIn=expires_sec,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("RustFS presign_get failed for %s: %s", key, exc)
             return None
 
 
@@ -401,6 +418,15 @@ def persist_fusion_job(
             ),
         )
         conn.commit()
+        logger.info(
+            "Persisted fusion job %s (tower=%s, splats=%d, assets=%d, sam=%s, 3dgs=%s)",
+            job_id,
+            tower_meta["towerId"],
+            int(report.get("splatPointCount", 0)),
+            len(assets),
+            sam_mode,
+            gsplat_mode,
+        )
     finally:
         conn.close()
 

@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,14 @@ from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, R
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
+from logging_utils import (
+    configure_logging,
+    get_log_file_path,
+    get_logger,
+    get_recent_logs,
+    reset_log_job_id,
+    set_log_job_id,
+)
 from fusion_pipeline import (
     HAS_GSPLAT,
     HAS_TORCH,
@@ -57,6 +66,9 @@ from storage_db import (
     persist_fusion_job,
     upsert_tower_record,
 )
+
+configure_logging()
+logger = get_logger("api")
 
 try:
     import torch
@@ -247,6 +259,7 @@ def _update_async_job(
             entry["error"] = error
         if result is not None:
             entry["result"] = result
+        entry["logs"] = get_recent_logs(job_id=job_id, limit=80)
 
 
 def _execute_fusion_pipeline(
@@ -290,7 +303,20 @@ def _execute_fusion_pipeline(
     if not (math.isfinite(float(tower_lat)) and math.isfinite(float(tower_lon))):
         raise ValueError("Invalid tower_lat / tower_lon coordinates.")
 
+    t_pipeline_start = time.perf_counter()
+    stage_timings_ms: Dict[str, float] = {}
+    logger.info(
+        "Starting fusion pipeline (tower=%s, srt=%d, rf=%d, has_video=%s, height=%.1fm, type=%s)",
+        tower_id,
+        len(srt_points),
+        len(rf_entries),
+        has_video_input,
+        float(height_meters),
+        structure_type,
+    )
+
     video_frames: List[Dict[str, Any]] = []
+    t_video_start = time.perf_counter()
     if video_path and os.path.exists(video_path):
         if progress_cb:
             progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
@@ -308,10 +334,12 @@ def _execute_fusion_pipeline(
             _cleanup_temp_path(tmp_path)
     elif progress_cb:
         progress_cb(1, 24, "Aligning .SRT telemetry poses & airborne RF logs...")
+    stage_timings_ms["videoOpticalFlowMs"] = round((time.perf_counter() - t_video_start) * 1000.0, 2)
 
     if progress_cb:
         progress_cb(3, 48, "Training volumetric 3D Gaussian Splatting cloud...")
 
+    t_splat_start = time.perf_counter()
     splat = reconstruct_3dgs_splats(
         srt_points=srt_points,
         video_frames=video_frames,
@@ -322,6 +350,7 @@ def _execute_fusion_pipeline(
         datum_m=float(datum_m),
         source_name=video_filename or srt_filename or "colab-3dgs",
     )
+    stage_timings_ms["gaussianSplattingMs"] = round((time.perf_counter() - t_splat_start) * 1000.0, 2)
 
     resolved_tower_id = (
         f"tower-colab-{uuid.uuid4().hex[:8]}"
@@ -332,6 +361,7 @@ def _execute_fusion_pipeline(
     if progress_cb:
         progress_cb(4, 72, "Running SAM segmentation & RF boresight raycast fusion...")
 
+    t_sam_start = time.perf_counter()
     fusion = run_sam31_segmentation_and_rf_fusion(
         tower_id=resolved_tower_id,
         tower_name=tower_name,
@@ -348,10 +378,12 @@ def _execute_fusion_pipeline(
         operators=operators,
         bands=bands,
     )
+    stage_timings_ms["samAndRfFusionMs"] = round((time.perf_counter() - t_sam_start) * 1000.0, 2)
 
     if progress_cb:
         progress_cb(6, 90, "Persisting .splat binary, SQLite DB & RustFS object store...")
 
+    t_persist_start = time.perf_counter()
     splat_bytes = encode_splat_binary(
         splat["positions"],
         splat["colors"],
@@ -393,6 +425,17 @@ def _execute_fusion_pipeline(
         video_path=video_path,
         video_filename=video_filename,
     )
+    stage_timings_ms["persistAndStoreMs"] = round((time.perf_counter() - t_persist_start) * 1000.0, 2)
+    stage_timings_ms["totalMs"] = round((time.perf_counter() - t_pipeline_start) * 1000.0, 2)
+    fusion["report"]["stageTimingsMs"] = stage_timings_ms
+    logger.info(
+        "Completed fusion pipeline in %.1f ms (splats=%d [%s], assets=%d [%s])",
+        stage_timings_ms["totalMs"],
+        splat["pointCount"],
+        fusion.get("gsplatMode"),
+        len(fusion["assets"]),
+        fusion.get("samMode"),
+    )
 
     return {
         "jobId": job_id,
@@ -411,6 +454,8 @@ def _execute_fusion_pipeline(
             "sourceName": splat["sourceName"],
             "generatedAt": splat["generatedAt"],
         },
+        "stageTimingsMs": stage_timings_ms,
+        "logs": get_recent_logs(job_id=job_id, limit=80),
         "downloadSplatPath": f"/api/jobs/{job_id}/cloud.splat",
         "downloadPlyPath": f"/api/jobs/{job_id}/cloud.ply",
         "downloadReportCsvPath": f"/api/jobs/{job_id}/report.csv",
@@ -440,7 +485,19 @@ def health() -> Dict[str, Any]:
         "authRequired": bool(os.environ.get("COLAB_API_TOKEN", "").strip()),
         "cachedJobs": cached_count,
         "maxVideoUploadMb": MAX_VIDEO_UPLOAD_MB,
+        "logFilePath": get_log_file_path(),
     }
+
+
+@app.get("/api/logs", dependencies=[Depends(verify_colab_token)])
+def get_logs_endpoint(job_id: Optional[str] = None, limit: int = 120) -> Dict[str, Any]:
+    return _sanitize_json(
+        {
+            "jobId": job_id,
+            "logFilePath": get_log_file_path(),
+            "logs": get_recent_logs(job_id=job_id, limit=limit),
+        }
+    )
 
 
 @app.post("/api/rf/parse")
@@ -542,10 +599,12 @@ async def enqueue_fusion_job(
             return bool(ASYNC_JOBS.get(job_id, {}).get("cancelled"))
 
     def _worker() -> None:
+        tok = set_log_job_id(job_id)
         try:
             if _is_cancelled():
                 _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
                 return
+            logger.info("Async worker picked up job %s (video=%s, srt=%d, rf=%d)", job_id, video_name, len(srt_points), len(rf_entries))
             _update_async_job(job_id, status="running", stage_index=0, progress_pct=10, detail="Starting scan pipeline...")
             try:
                 def _progress(stg: int, pct: int, msg: str) -> None:
@@ -590,8 +649,10 @@ async def enqueue_fusion_job(
                 )
             except Exception as exc:
                 if _is_cancelled():
+                    logger.info("Async fusion job %s cancelled during execution.", job_id)
                     _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
                     return
+                logger.exception("Async fusion job %s failed: %s", job_id, exc)
                 _update_async_job(
                     job_id,
                     status="failed",
@@ -601,6 +662,7 @@ async def enqueue_fusion_job(
                 )
         finally:
             _cleanup_temp_path(video_temp_path)
+            reset_log_job_id(tok)
 
     try:
         JOB_EXECUTOR.submit(_worker)
@@ -712,6 +774,7 @@ async def process_fusion(
     video_temp_path, video_name, _video_bytes_len = await _spool_upload_to_tempfile(video)
 
     job_id = uuid.uuid4().hex[:12]
+    tok = set_log_job_id(job_id)
     try:
         return _sanitize_json(
             _execute_fusion_pipeline(
@@ -739,9 +802,14 @@ async def process_fusion(
             )
         )
     except ValueError as exc:
+        logger.warning("Sync fusion validation error on job %s: %s", job_id, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Sync fusion job %s failed unexpectedly: %s", job_id, exc)
+        raise HTTPException(status_code=500, detail=f"Fusion pipeline failed: {exc}") from exc
     finally:
         _cleanup_temp_path(video_temp_path)
+        reset_log_job_id(tok)
 
 
 @app.get("/api/towers", dependencies=[Depends(verify_colab_token)])

@@ -1020,6 +1020,20 @@ export function runSam31AutoSegmentationAndFusion(params: {
   });
 
   // Measure real 3DGS spatial extent & point density around each cluster
+  const spatialLobes = new Map<
+    string,
+    {
+      ringNumber: number;
+      heightMeters: number;
+      azimuth: number;
+      count: number;
+      outerCount: number;
+      minAltM: number;
+      maxAltM: number;
+      radSumM: number;
+    }
+  >();
+
   for (let i = 0; i < splat.pointCount; i += 4) {
     const x = splat.positions[i * 3];
     const y = splat.positions[i * 3 + 1];
@@ -1031,6 +1045,24 @@ export function runSam31AutoSegmentationAndFusion(params: {
     const ringNum = Math.max(3, Math.min(tower.ringCount - 1, Math.round(altM / ringStep)));
     const az = ((Math.atan2(x, z) * 180) / Math.PI + 360) % 360;
     const sectorAz = (Math.round(az / 30) * 30) % 360;
+
+    const lobeKey = `${ringNum}-${sectorAz}`;
+    const lobe = spatialLobes.get(lobeKey) || {
+      ringNumber: ringNum,
+      heightMeters: Number((ringNum * ringStep).toFixed(1)),
+      azimuth: sectorAz,
+      count: 0,
+      outerCount: 0,
+      minAltM: altM,
+      maxAltM: altM,
+      radSumM: 0,
+    };
+    lobe.count++;
+    if (radM >= 1.15) lobe.outerCount++;
+    if (altM < lobe.minAltM) lobe.minAltM = altM;
+    if (altM > lobe.maxAltM) lobe.maxAltM = altM;
+    lobe.radSumM += radM;
+    spatialLobes.set(lobeKey, lobe);
 
     candidateClusters.forEach((cluster) => {
       if (Math.abs(cluster.ringNumber - ringNum) <= 1 && Math.abs(((cluster.azimuth - sectorAz + 540) % 360) - 180) <= 45) {
@@ -1045,8 +1077,10 @@ export function runSam31AutoSegmentationAndFusion(params: {
   // Convert real clusters + existing tower SAM assemblies into calibrated TowerAssets
   const mergedAssets: TowerAsset[] = [];
   const usedKeys = new Set<string>();
+  const occupiedSectors: Array<{ ringNumber: number; azimuth: number }> = [];
 
   tower.assets.forEach((existing) => {
+    occupiedSectors.push({ ringNumber: existing.ringNumber, azimuth: existing.azimuth });
     let bestLog: RawRfLogEntry | null = null;
     let bestScore = Infinity;
 
@@ -1091,6 +1125,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
     const sigKey = `${rep.pci}-${rep.arfcn}`;
     if (usedKeys.has(sigKey) && mergedAssets.length >= 6) return;
     usedKeys.add(sigKey);
+    occupiedSectors.push({ ringNumber: cluster.ringNumber, azimuth: cluster.azimuth });
 
     const resolved = resolveBand(rep.mcc, rep.mnc, rep.arfcn, rep.rat);
     const vertSpanM = cluster.maxAltM - cluster.minAltM;
@@ -1126,6 +1161,55 @@ export function runSam31AutoSegmentationAndFusion(params: {
       radialOffset: assetType === 'RRU' ? 1.55 : 2.05,
     });
   });
+
+  // When video keyframes are present (never on SRT-only scans), promote outer 3DGS hardware lobes as Pending RF
+  if (videoFrames.length > 0) {
+    const prominentLobes = Array.from(spatialLobes.values())
+      .filter((lb) => lb.outerCount >= 8)
+      .sort((a, b) => b.outerCount - a.outerCount)
+      .slice(0, 9);
+
+    prominentLobes.forEach((lb) => {
+      const overlaps = occupiedSectors.some(
+        (occ) =>
+          Math.abs(occ.ringNumber - lb.ringNumber) <= 1 &&
+          Math.abs(((occ.azimuth - lb.azimuth + 540) % 360) - 180) <= 35
+      );
+      if (overlaps) return;
+      occupiedSectors.push({ ringNumber: lb.ringNumber, azimuth: lb.azimuth });
+
+      const vertSpanM = lb.maxAltM - lb.minAltM;
+      const meanRadM = lb.count > 0 ? lb.radSumM / lb.count : 2.0;
+      const assetType: AssetType =
+        vertSpanM < 2.2 && meanRadM < 1.9 && lb.ringNumber < tower.ringCount - 1
+          ? 'RRU'
+          : lb.ringNumber < Math.max(5, tower.ringCount - 4) && meanRadM >= 2.2
+          ? 'MW Dish'
+          : 'Sectoral Antenna';
+      const prefix = assetType === 'Sectoral Antenna' ? 'ANT' : assetType === 'RRU' ? 'RRU' : 'MW';
+      mergedAssets.push({
+        id: `${tower.id}-SAM-${prefix}-${String(addedIdx++).padStart(2, '0')}`,
+        towerId: tower.id,
+        type: assetType,
+        ringNumber: lb.ringNumber,
+        heightMeters: lb.heightMeters,
+        azimuth: lb.azimuth,
+        mechanicalTilt: assetType === 'Sectoral Antenna' ? 2.0 : 0.5,
+        electricalTilt: assetType === 'Sectoral Antenna' ? 4.0 : 0.0,
+        operatorId: '',
+        rat: 'LTE',
+        band: 'N/A',
+        frequencyLabel: '--',
+        arfcn: 0,
+        pci: 0,
+        peakRsrp: -120.0,
+        confidence: Number(Math.min(0.92, 0.74 + lb.outerCount * 0.004).toFixed(2)),
+        auditStatus: 'Pending RF',
+        mountAngleDeg: lb.azimuth,
+        radialOffset: assetType === 'RRU' ? 1.55 : 2.05,
+      });
+    });
+  }
 
   // Compute flight baseline epochs so relative-clock .SRT files also honor Δt drift accurately
   const srtBaseMs = sourceSrt[0]?.epochMs || 0;
@@ -1201,7 +1285,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
         ? operators.find((o) => o.id === targetAsset.operatorId)
         : undefined);
 
-    const rfMatched = Boolean(matchedRf || targetAsset);
+    const rfMatched = Boolean(matchedRf || (targetAsset && targetAsset.auditStatus === 'Verified'));
     const resolvedBand = matchedRf
       ? resolveBand(matchedRf.mcc, matchedRf.mnc, matchedRf.arfcn, matchedRf.rat)
       : null;
@@ -1243,10 +1327,10 @@ export function runSam31AutoSegmentationAndFusion(params: {
       mnc: mncVal,
       operatorName: operatorNameVal,
       rat: matchedRf?.rat || targetAsset?.rat || 'LTE',
-      band: matchedRf?.bandHint || resolvedBand?.bandName || targetAsset?.band || 'N/A',
-      arfcn: matchedRf?.arfcn ?? targetAsset?.arfcn ?? 0,
-      pci: matchedRf?.pci ?? targetAsset?.pci ?? 0,
-      rsrp: matchedRf?.rsrp ?? targetAsset?.peakRsrp ?? -120.0,
+      band: matchedRf?.bandHint || resolvedBand?.bandName || (rfMatched ? targetAsset?.band : undefined) || 'N/A',
+      arfcn: matchedRf?.arfcn ?? (rfMatched ? targetAsset?.arfcn : undefined) ?? 0,
+      pci: matchedRf?.pci ?? (rfMatched ? targetAsset?.pci : undefined) ?? 0,
+      rsrp: matchedRf?.rsrp ?? (rfMatched ? targetAsset?.peakRsrp : undefined) ?? -120.0,
       rsrq: matchedRf?.rsrq ?? -20.0,
       sinr: matchedRf?.sinr ?? 0.0,
       targetAssetId: targetAsset?.id || '',
@@ -1366,8 +1450,11 @@ export function parsePointCloudFile(
   let opacities: Float32Array | null = null;
 
   if (lower.endsWith('.splat')) {
-    const count = Math.min(24000, Math.floor(buffer.byteLength / 32));
-    if (count <= 0) return null;
+    const rawCount = Math.floor(buffer.byteLength / 32);
+    if (rawCount <= 0) return null;
+    const maxBudget = 48000;
+    const stride = rawCount > maxBudget ? rawCount / maxBudget : 1;
+    const count = rawCount > maxBudget ? maxBudget : rawCount;
     const view = new DataView(buffer);
     positions = new Float32Array(count * 3);
     colors = new Float32Array(count * 3);
@@ -1376,7 +1463,8 @@ export function parsePointCloudFile(
     opacities = new Float32Array(count);
     let validCount = 0;
     for (let i = 0; i < count; i++) {
-      const off = i * 32;
+      const srcIdx = Math.min(rawCount - 1, Math.floor(i * stride));
+      const off = srcIdx * 32;
       const px = view.getFloat32(off, true);
       const py = view.getFloat32(off + 4, true);
       const pz = view.getFloat32(off + 8, true);
@@ -1428,19 +1516,22 @@ export function parsePointCloudFile(
       opacities = opacities.slice(0, validCount);
     }
   } else if (lower.endsWith('.ply')) {
-    const text = new TextDecoder().decode(buffer.slice(0, Math.min(buffer.byteLength, 4000000)));
+    const text = new TextDecoder().decode(buffer.slice(0, Math.min(buffer.byteLength, 12_000_000)));
     const lines = text.split(/\r?\n/);
     const headerEnd = lines.findIndex((l) => l.trim() === 'end_header');
     if (headerEnd === -1) return null;
     const dataLines = lines.slice(headerEnd + 1).filter((l) => l.trim().length > 0);
-    const maxPts = Math.min(24000, dataLines.length);
-    if (maxPts === 0) return null;
+    if (dataLines.length === 0) return null;
+    const maxBudget = 48000;
+    const stride = dataLines.length > maxBudget ? dataLines.length / maxBudget : 1;
+    const maxPts = dataLines.length > maxBudget ? maxBudget : dataLines.length;
 
     positions = new Float32Array(maxPts * 3);
     colors = new Float32Array(maxPts * 3);
     let validCount = 0;
     for (let i = 0; i < maxPts; i++) {
-      const parts = dataLines[i].trim().split(/\s+/).map(Number);
+      const srcIdx = Math.min(dataLines.length - 1, Math.floor(i * stride));
+      const parts = dataLines[srcIdx].trim().split(/\s+/).map(Number);
       if (!Number.isFinite(parts[0]) || !Number.isFinite(parts[1]) || !Number.isFinite(parts[2])) {
         continue;
       }

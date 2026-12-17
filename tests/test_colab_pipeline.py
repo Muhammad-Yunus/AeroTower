@@ -297,6 +297,97 @@ class TestColabFusionAndStorage(unittest.TestCase):
         new_aerotower_tmps = [f for f in (after_files - before_files) if f.startswith("aerotower_vid_")]
         self.assertEqual(new_aerotower_tmps, [])
 
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_short_tower_3dgs_retains_ground_ring_and_video_detects_pending_rf(self):
+        assert fp is not None
+        srt_pts = fp.parse_drone_srt(
+            "1\n00:00:00,000 --> 00:00:02,000\n[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 20.0]\n"
+            "2\n00:00:02,000 --> 00:00:04,000\n[latitude: -6.15844] [longitude: 106.90524] [rel_alt: 18.0]\n"
+        )
+        cloud = fp.reconstruct_3dgs_splats(
+            srt_points=srt_pts,
+            video_frames=[],
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=24.0,
+            structure_type="Monopole",
+            datum_m=2.0,
+            source_name="short-tower.srt",
+        )
+        pos = cloud["positions"]
+        ground_pts = pos[pos[:, 1] < 0.25]
+        radial = (ground_pts[:, 0] ** 2 + ground_pts[:, 2] ** 2) ** 0.5
+        self.assertGreater(len(ground_pts), 50)
+        self.assertGreater(float(radial.max()), 4.0)
+        self.assertIn("gsplatNotice", cloud)
+
+        # Simulated extracted video keyframe (minimal JPEG bytes + motion telemetry)
+        from PIL import Image
+        import io as _io
+
+        img_buf = _io.BytesIO()
+        Image.new("RGB", (64, 64), color=(180, 190, 200)).save(img_buf, format="JPEG")
+        fake_frames = [
+            {
+                "frameIndex": 0,
+                "elapsedSec": 0.0,
+                "timestamp": "2026-12-14T09:41:12Z",
+                "lat": -6.15830,
+                "lon": 106.90535,
+                "altitudeAgl": 20.0,
+                "headingDeg": 180.0,
+                "gimbalPitchDeg": -12.0,
+                "width": 64,
+                "height": 64,
+                "flowPx": 4.2,
+                "dataUrl": "data:image/jpeg;base64,test",
+                "jpegBytes": img_buf.getvalue(),
+            }
+        ]
+        result = fp.run_sam31_segmentation_and_rf_fusion(
+            tower_id="tw-video-only",
+            tower_name="Video No RF Tower",
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=24.0,
+            ring_count=8,
+            srt_points=srt_pts,
+            rf_logs=[],
+            video_frames=fake_frames,
+            splat=cloud,
+            time_drift_sec=0.0,
+            datum_m=2.0,
+            operators=[],
+            bands=[],
+        )
+        self.assertGreater(len(result["assets"]), 0)
+        self.assertTrue(all(a["auditStatus"] == "Pending RF" for a in result["assets"]))
+        self.assertTrue(all(not f["rfMatched"] and f["operatorName"] == "No RF Lock" for f in result["flightFrames"]))
+
+    def test_colab_logging_utils_job_ring_isolation(self):
+        from colab_backend import logging_utils
+
+        logging_utils.configure_logging()
+        test_logger = logging_utils.get_logger("aerotower.test")
+        t1 = logging_utils.set_log_job_id("job-unit-alpha")
+        try:
+            test_logger.info("alpha stage marker")
+        finally:
+            logging_utils.reset_log_job_id(t1)
+
+        t2 = logging_utils.set_log_job_id("job-unit-beta")
+        try:
+            test_logger.warning("beta warning marker")
+        finally:
+            logging_utils.reset_log_job_id(t2)
+
+        alpha_logs = logging_utils.get_recent_logs(job_id="job-unit-alpha", limit=20)
+        beta_logs = logging_utils.get_recent_logs(job_id="job-unit-beta", limit=20)
+        self.assertTrue(any("alpha stage marker" in row["message"] for row in alpha_logs))
+        self.assertFalse(any("beta warning marker" in row["message"] for row in alpha_logs))
+        self.assertTrue(any("beta warning marker" in row["message"] for row in beta_logs))
+
 
 if __name__ == "__main__":
     unittest.main()
+

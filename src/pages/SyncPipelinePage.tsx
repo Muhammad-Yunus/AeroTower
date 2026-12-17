@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Box,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   Download,
   FileSpreadsheet,
@@ -18,6 +21,7 @@ import {
   RotateCcw,
   Scan,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -27,6 +31,7 @@ import {
 } from 'lucide-react';
 import { useAeroTower } from '../context/AeroTowerContext';
 import {
+  ColabLogEntry,
   FusionExecutionReport,
   RawRfLogEntry,
   SrtTelemetryPoint,
@@ -166,7 +171,15 @@ export const SyncPipelinePage: React.FC = () => {
     device?: string;
     cuda?: boolean;
     gsplatInstalled?: boolean;
-    samStatus?: { hfTokenConfigured?: boolean; mode?: string };
+    gsplatNotice?: string | null;
+    samStatus?: {
+      modelId?: string;
+      backendKind?: string;
+      hfTokenConfigured?: boolean;
+      samLoaded?: boolean;
+      samNotice?: string | null;
+      mode?: string;
+    };
     rustfs?: { connected?: boolean; bucket?: string };
   }
   const [colabHealth, setColabHealth] = useState<ColabHealthSummary | null>(null);
@@ -269,6 +282,8 @@ export const SyncPipelinePage: React.FC = () => {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [fusionReport, setFusionReport] = useState<FusionExecutionReport | null>(null);
   const [fusionError, setFusionError] = useState<string | null>(null);
+  const [fusionErrorLogs, setFusionErrorLogs] = useState<ColabLogEntry[]>([]);
+  const [showDiagLogs, setShowDiagLogs] = useState(false);
 
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [zoom, setZoom] = useState<number>(1);
@@ -447,6 +462,8 @@ export const SyncPipelinePage: React.FC = () => {
     if (runningStep >= 0) return;
     setFusionReport(null);
     setFusionError(null);
+    setFusionErrorLogs([]);
+    setShowDiagLogs(false);
 
     const existingTarget = towers.find((t) => t.id === targetTowerId);
     if (
@@ -517,6 +534,11 @@ export const SyncPipelinePage: React.FC = () => {
         setFusionError('Pipeline execution cancelled by operator.');
       } else {
         setFusionError(err instanceof Error ? err.message : 'Pipeline processing failed.');
+        const maybeLogs = (err as Error & { colabLogs?: ColabLogEntry[] })?.colabLogs;
+        if (Array.isArray(maybeLogs) && maybeLogs.length > 0) {
+          setFusionErrorLogs(maybeLogs);
+          setShowDiagLogs(true);
+        }
       }
     } finally {
       abortControllerRef.current = null;
@@ -1285,7 +1307,14 @@ export const SyncPipelinePage: React.FC = () => {
               {pipelineConfig.useColabBackend && colabHealth && (
                 <div className="px-3 py-2 rounded-xl bg-slate-50 border border-black/[0.06] text-[10px] font-mono text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
                   <span>
-                    SAM: {colabHealth.samStatus?.hfTokenConfigured ? 'HF Neural' : '3DGS Cluster'}
+                    SAM:{' '}
+                    {colabHealth.samStatus?.samLoaded
+                      ? colabHealth.samStatus.backendKind === 'sam3-pcs'
+                        ? 'SAM3 PCS Loaded'
+                        : 'SAM Loaded'
+                      : colabHealth.samStatus?.hfTokenConfigured
+                      ? 'HF Ready'
+                      : '3DGS Cluster'}
                   </span>
                   <span>
                     3DGS: {colabHealth.gsplatInstalled ? 'gsplat CUDA' : 'PyTorch 3DGS'}
@@ -1534,8 +1563,34 @@ export const SyncPipelinePage: React.FC = () => {
               </div>
 
               {fusionError && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {fusionError}
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 space-y-2">
+                  <p>{fusionError}</p>
+                  {fusionErrorLogs.length > 0 && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowDiagLogs((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-red-800 hover:underline cursor-pointer"
+                      >
+                        <Terminal className="w-3 h-3" />
+                        Colab Job Logs ({fusionErrorLogs.length})
+                        {showDiagLogs ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      </button>
+                      {showDiagLogs && (
+                        <div className="max-h-40 overflow-y-auto rounded-lg bg-slate-900 text-slate-100 p-2 font-mono text-[10px] space-y-1">
+                          {fusionErrorLogs.map((entry, idx) => (
+                            <div key={`${entry.timestamp}-${idx}`} className="leading-snug break-words">
+                              <span className="text-slate-400">{entry.timestamp.slice(11, 19)}</span>{' '}
+                              <span className={entry.level === 'ERROR' ? 'text-red-400' : entry.level === 'WARNING' ? 'text-amber-300' : 'text-lime-300'}>
+                                [{entry.level}]
+                              </span>{' '}
+                              <span>{entry.message}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1559,7 +1614,66 @@ export const SyncPipelinePage: React.FC = () => {
                         {fusionReport.rustfsBucket ? ` · RustFS: ${fusionReport.rustfsBucket}` : ''}
                       </p>
                     )}
+                    {(fusionReport.samNotice || fusionReport.gsplatNotice) && (
+                      <div className="mt-1.5 p-2 rounded-lg bg-amber-50/90 border border-amber-200 text-[10px] text-amber-900 space-y-0.5">
+                        {fusionReport.gsplatNotice && (
+                          <p className="flex items-start gap-1">
+                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
+                            <span>{fusionReport.gsplatNotice}</span>
+                          </p>
+                        )}
+                        {fusionReport.samNotice && (
+                          <p className="flex items-start gap-1">
+                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
+                            <span>{fusionReport.samNotice}</span>
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
+
+                  {(fusionReport.stageTimingsMs || (fusionReport.logs && fusionReport.logs.length > 0)) && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowDiagLogs((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        <Terminal className="w-3 h-3" />
+                        Colab Pipeline Diagnostics
+                        {fusionReport.stageTimingsMs?.totalMs
+                          ? ` (${(fusionReport.stageTimingsMs.totalMs / 1000).toFixed(1)}s)`
+                          : ''}
+                        {showDiagLogs ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      </button>
+
+                      {showDiagLogs && (
+                        <div className="space-y-1.5">
+                          {fusionReport.stageTimingsMs && (
+                            <div className="grid grid-cols-2 gap-1 text-[10px] font-mono bg-white/80 rounded-lg p-2 border border-black/[0.06] text-slate-700 tabular-nums">
+                              <span>Video/Flow: {fusionReport.stageTimingsMs.videoOpticalFlowMs ?? 0}ms</span>
+                              <span>3DGS Opt: {fusionReport.stageTimingsMs.gaussianSplattingMs ?? 0}ms</span>
+                              <span>SAM+RF: {fusionReport.stageTimingsMs.samAndRfFusionMs ?? 0}ms</span>
+                              <span>Persist: {fusionReport.stageTimingsMs.persistAndStoreMs ?? 0}ms</span>
+                            </div>
+                          )}
+                          {fusionReport.logs && fusionReport.logs.length > 0 && (
+                            <div className="max-h-36 overflow-y-auto rounded-lg bg-slate-900 text-slate-100 p-2 font-mono text-[10px] space-y-1">
+                              {fusionReport.logs.map((entry, idx) => (
+                                <div key={`${entry.timestamp}-${idx}`} className="leading-snug break-words">
+                                  <span className="text-slate-400">{entry.timestamp.slice(11, 19)}</span>{' '}
+                                  <span className={entry.level === 'ERROR' ? 'text-red-400' : entry.level === 'WARNING' ? 'text-amber-300' : 'text-lime-300'}>
+                                    [{entry.level}]
+                                  </span>{' '}
+                                  <span>{entry.message}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
