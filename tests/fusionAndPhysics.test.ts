@@ -499,5 +499,90 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(res.assets.every((a) => a.auditStatus === 'Pending RF')).toBe(true);
     expect(res.flightFrames.every((f) => f.rfMatched === false && f.operatorName === 'No RF Lock')).toBe(true);
   });
+
+  it('strips UTF-8 BOM, rejects (0,0) GPS loss & impossible RSRP, and honors monotonic >300s time penalties', () => {
+    const bomCsv = `\uFEFFscan_time,lat,lon,altitude,mcc,mnc,operator_name,rat,band,arfcn,pci,rsrp,sinr
+2026-12-14T09:41:12Z,0,0,50,510,10,Telkomsel,5G NR,n40,465210,101,-52.0,20.0
+2026-12-14T09:41:14Z,-6.15830,106.90535,52,510,10,Telkomsel,LTE,B3,1850,102,42.0,15.0
+2026-12-14T09:41:15Z,-6.15830,106.90535,52,510,10,Telkomsel,5G NR,n40,465210,304,-53.0,22.0
+2026-12-14T09:48:30Z,-6.15830,106.90535,52,510,10,Telkomsel,LTE,B3,1850,999,-51.0,21.0`;
+
+    const parsedRf = parseRfCsvOrJson(bomCsv, 'bom_mixed.csv');
+    expect(parsedRf.entries).toHaveLength(2);
+    expect(parsedRf.warnings).toHaveLength(2);
+
+    const srtPts = parseDroneSrt(`\uFEFF1
+00:00:00,000 --> 00:00:02,000
+2026-12-14 09:41:14
+[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0 abs_alt: 52.0]`);
+
+    const splat = generateReal3DGaussianSplat({
+      srtPoints: srtPts,
+      videoFrames: [],
+      towerLat: -6.15838,
+      towerLon: 106.90529,
+      heightMeters: 60,
+      structureType: 'SST 4-Leg',
+      datumM: 6,
+      sourceName: 'drift.srt',
+    });
+
+    const tower: TowerSite = {
+      id: 'tw-edge',
+      code: 'EDGE-01',
+      name: 'Edge Case Site',
+      region: 'Test',
+      address: 'Test',
+      lat: -6.15838,
+      lon: 106.90529,
+      structureType: 'SST 4-Leg',
+      heightMeters: 60,
+      ringCount: 15,
+      groundElevationMsl: 6,
+      lastAuditAt: 'Pending',
+      opnameProgress: 0,
+      rfVerifiedProgress: 0,
+      summary: '',
+      thumbnailUrl: '',
+      splatPreviewUrl: '',
+      samMaskUrl: '',
+      rfHeatmapUrl: '',
+      assets: [],
+      flightFrames: [],
+    };
+
+    const res = runSam31AutoSegmentationAndFusion({
+      tower,
+      srtPoints: srtPts,
+      rfLogs: parsedRf.entries,
+      videoFrames: [],
+      splat,
+      timeDriftSec: 0,
+      datumM: 6,
+      operators: SAMPLE_OPERATORS,
+      bands: [],
+    });
+
+    // Must lock onto the 09:41:15 entry (PCI 304, dt=1s), NOT the 09:48:30 entry (PCI 999, dt=436s)
+    expect(res.flightFrames).toHaveLength(1);
+    expect(res.flightFrames[0].rfMatched).toBe(true);
+    expect(res.flightFrames[0].pci).toBe(304);
+
+    // RF-CSV-only scan (no .SRT) must synthesize chronological flightFrames rather than empty []
+    const rfOnlyRes = runSam31AutoSegmentationAndFusion({
+      tower,
+      srtPoints: [],
+      rfLogs: parsedRf.entries,
+      videoFrames: [],
+      splat,
+      timeDriftSec: 0,
+      datumM: 6,
+      operators: SAMPLE_OPERATORS,
+      bands: [],
+    });
+    expect(rfOnlyRes.flightFrames).toHaveLength(2);
+    expect(rfOnlyRes.assets).toHaveLength(2);
+  });
 });
+
 

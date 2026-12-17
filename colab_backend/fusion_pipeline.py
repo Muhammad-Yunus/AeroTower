@@ -399,7 +399,8 @@ def _parse_epoch_ms(iso_or_ts: str) -> Optional[float]:
 
 def parse_drone_srt(srt_text: str) -> List[Dict[str, Any]]:
     """Parses DJI / Autel / generic drone telemetry .SRT subtitle blocks."""
-    blocks = re.split(r"\n\s*\n+", srt_text.replace("\r\n", "\n").strip())
+    clean_srt = srt_text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+    blocks = re.split(r"\n\s*\n+", clean_srt)
     points: List[Dict[str, Any]] = []
 
     for block in blocks:
@@ -462,7 +463,16 @@ def parse_drone_srt(srt_text: str) -> List[Dict[str, Any]]:
         pitch_m = re.search(r"\b(?:gb_pitch|gimbal_pitch|pitch)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)", body, re.I)
         focal_m = re.search(r"\bfocal_len\s*[:=]\s*([-+]?\d+(?:\.\d+)?)", body, re.I)
 
-        if lat_val is not None and lon_val is not None and math.isfinite(lat_val) and math.isfinite(lon_val):
+        valid_coord = (
+            lat_val is not None
+            and lon_val is not None
+            and math.isfinite(lat_val)
+            and math.isfinite(lon_val)
+            and abs(lat_val) <= 90.0
+            and abs(lon_val) <= 180.0
+            and not (lat_val == 0.0 and lon_val == 0.0)
+        )
+        if valid_coord and lat_val is not None and lon_val is not None:
             alt_msl = abs_alt if abs_alt is not None else (rel_alt if rel_alt is not None else 50.0)
             points.append(
                 {
@@ -503,10 +513,22 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
     """Parses airborne RF scanner CSV or JSON logs with column alias support."""
     warnings: List[str] = []
     entries: List[Dict[str, Any]] = []
+    clean_text = text.lstrip("\ufeff")
+
+    def _is_valid_rf(lat_v: float, lon_v: float, rsrp_v: float) -> bool:
+        return (
+            math.isfinite(lat_v)
+            and math.isfinite(lon_v)
+            and math.isfinite(rsrp_v)
+            and abs(lat_v) <= 90.0
+            and abs(lon_v) <= 180.0
+            and not (lat_v == 0.0 and lon_v == 0.0)
+            and -165.0 <= rsrp_v <= 0.0
+        )
 
     if filename.lower().endswith(".json"):
         try:
-            raw = json.loads(text)
+            raw = json.loads(clean_text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Malformed RF JSON: {exc}") from exc
         arr = raw if isinstance(raw, list) else [raw]
@@ -518,15 +540,16 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
                 lat = float(item.get("lat", item.get("latitude")))
                 lon = float(item.get("lon", item.get("lng", item.get("longitude"))))
                 rsrp = float(item.get("rsrp"))
-                if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(rsrp)):
-                    raise ValueError("non-finite")
+                if not _is_valid_rf(lat, lon, rsrp):
+                    raise ValueError("invalid gps/rsrp")
             except (TypeError, ValueError):
-                warnings.append(f"JSON item #{idx + 1} skipped (missing valid lat/lon/rsrp).")
+                warnings.append(f"JSON item #{idx + 1} skipped (invalid GPS lat/lon or out-of-range RSRP).")
                 continue
             rat_raw = str(item.get("rat", "LTE")).upper()
             rat = "5G NR" if ("5G" in rat_raw or "NR" in rat_raw) else "LTE"
             alt_raw = item.get("altitude", item.get("alt", item.get("alt_msl")))
             raw_mnc = str(item.get("mnc") or "").strip()
+            raw_band_hint = item.get("bandHint") or item.get("band")
             entries.append(
                 {
                     "id": f"rf-json-{idx}",
@@ -538,25 +561,25 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
                     "mnc": raw_mnc.zfill(2) if raw_mnc else "",
                     "operator_name": str(item.get("operator_name") or item.get("operator") or "Unknown"),
                     "rat": rat,
-                    "freq": str(item.get("freq") or item.get("frequency") or item.get("band") or "Unknown"),
+                    "freq": str(item.get("freq") or item.get("frequency") or raw_band_hint or "Unknown"),
                     "arfcn": _finite_int(item.get("arfcn", item.get("earfcn", item.get("nrarfcn"))), 0),
                     "pci": _finite_int(item.get("pci", item.get("cell_id")), 0),
                     "rsrp": rsrp,
                     "rsrq": _finite_float(item.get("rsrq"), -8.5),
                     "sinr": _finite_float(item.get("sinr"), 16.0),
-                    "bandHint": str(item["band"]) if item.get("band") else None,
+                    "bandHint": str(raw_band_hint) if raw_band_hint else None,
                 }
             )
         return entries, warnings
 
     # CSV parsing
-    sample = "\n".join(text.splitlines()[:5])
+    sample = "\n".join(clean_text.splitlines()[:5])
     delimiter = ";" if sample.count(";") > sample.count(",") else ","
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    reader = csv.DictReader(io.StringIO(clean_text), delimiter=delimiter)
     if not reader.fieldnames:
         return [], ["CSV header row missing."]
 
-    norm_map = {h.strip().lower().replace(" ", "_"): h for h in reader.fieldnames if h}
+    norm_map = {h.strip().lstrip("\ufeff").lower().replace(" ", "_"): h for h in reader.fieldnames if h}
 
     def get_col(row: Dict[str, Any], aliases: List[str], default: str = "") -> str:
         for a in aliases:
@@ -572,10 +595,10 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
             lat = float(get_col(row, ["lat", "latitude", "gps_lat"]))
             lon = float(get_col(row, ["lon", "lng", "longitude", "long", "gps_lon"]))
             rsrp = float(get_col(row, ["rsrp", "rsrp_dbm", "ss_rsrp"]))
-            if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(rsrp)):
-                raise ValueError("non-finite")
+            if not _is_valid_rf(lat, lon, rsrp):
+                raise ValueError("invalid gps/rsrp")
         except (TypeError, ValueError):
-            warnings.append(f"Row {idx + 2} skipped (non-numeric lat/lon/rsrp).")
+            warnings.append(f"Row {idx + 2} skipped (invalid GPS lat/lon or out-of-range RSRP).")
             continue
 
         rat_raw = get_col(row, ["rat", "tech", "technology", "radio"], "LTE").upper()
@@ -608,13 +631,102 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
     return entries, warnings
 
 
+def _analyze_video_frame(
+    frame_bgr: np.ndarray,
+    prev_gray: Optional[np.ndarray],
+    prev_pts: Optional[np.ndarray],
+    out_idx: int,
+    time_sec: float,
+) -> Tuple[Dict[str, Any], np.ndarray, Optional[np.ndarray], float]:
+    """Extracts JPEG thumbnail, Lucas-Kanade optical flow disparity, and Sobel RGB keypoints from a single frame."""
+    work_w, work_h = 320, 180
+    thumb_bgr = cv2.resize(frame_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    ok_jpg, buf = cv2.imencode(".jpg", thumb_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    preview_url = (
+        "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+        if ok_jpg
+        else None
+    )
+
+    work_rgb = cv2.cvtColor(thumb_bgr, cv2.COLOR_BGR2RGB)
+    gray = cv2.cvtColor(thumb_bgr, cv2.COLOR_BGR2GRAY)
+
+    mean_flow_px = 4.0
+    tracked_flow_map: List[Tuple[float, float, float]] = []
+    if prev_gray is not None and prev_pts is not None and len(prev_pts) > 0:
+        next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray,
+            gray,
+            prev_pts,
+            None,
+            winSize=(15, 15),
+            maxLevel=2,
+        )
+        if next_pts is not None and status is not None:
+            good_new = next_pts[status.flatten() == 1]
+            good_old = prev_pts[status.flatten() == 1]
+            if len(good_new) > 0:
+                disp = np.linalg.norm(good_new - good_old, axis=1)
+                mean_flow_px = float(np.median(disp))
+                for p, d in zip(good_new, disp):
+                    tracked_flow_map.append((float(p[0]), float(p[1]), float(d)))
+
+    roi_mask = np.zeros_like(gray)
+    roi_mask[8 : work_h - 8, int(work_w * 0.18) : int(work_w * 0.82)] = 255
+    next_prev_pts = cv2.goodFeaturesToTrack(
+        gray, maxCorners=220, qualityLevel=0.02, minDistance=5, mask=roi_mask
+    )
+
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.abs(gx) + np.abs(gy)
+
+    features: List[Dict[str, float]] = []
+    y_start, y_end = 6, work_h - 6
+    x_start, x_end = int(work_w * 0.2), int(work_w * 0.8)
+
+    for y in range(y_start, y_end, 4):
+        for x in range(x_start, x_end, 4):
+            g_val = float(grad_mag[y, x])
+            if g_val < 55.0:
+                continue
+            r, g, b = work_rgb[y, x]
+            disp_norm = min(0.35, max(0.015, mean_flow_px / work_w))
+            if tracked_flow_map:
+                for tx, ty, td in tracked_flow_map[:48]:
+                    if abs(tx - x) < 18 and abs(ty - y) < 18:
+                        disp_norm = min(0.35, max(0.015, td / work_w))
+                        break
+            features.append(
+                {
+                    "u": (x / work_w) * 2.0 - 1.0,
+                    "v": 1.0 - (y / work_h) * 2.0,
+                    "strength": min(1.0, g_val / 260.0),
+                    "parallax": disp_norm,
+                    "r": float(r) / 255.0,
+                    "g": float(g) / 255.0,
+                    "b": float(b) / 255.0,
+                }
+            )
+
+    features.sort(key=lambda f: f["strength"], reverse=True)
+    kept = features[:420]
+    record = {
+        "index": out_idx,
+        "timeSec": round(time_sec, 2),
+        "previewUrl": preview_url,
+        "features": kept,
+    }
+    return record, gray, next_prev_pts, mean_flow_px
+
+
 def extract_video_frames_and_optical_flow(
     video_path: str, srt_points: List[Dict[str, Any]], max_frames: int = 40
 ) -> List[Dict[str, Any]]:
     """
     Decodes video via OpenCV, extracts JPEG keyframe thumbnails,
     detects structural Sobel + Shi-Tomasi keypoints, and computes Lucas-Kanade optical flow
-    between consecutive frames for genuine parallax depth estimation.
+    between consecutive frames for genuine parallax depth estimation (supports seek & sequential VFR fallback).
     """
     t0 = time.perf_counter()
     cap = cv2.VideoCapture(video_path)
@@ -632,155 +744,63 @@ def extract_video_frames_and_optical_flow(
         fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 30.0
         vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        if total_frames <= 0:
-            raise RuntimeError("Uploaded video contains 0 frames.")
-
-        sample_count = min(max_frames, max(8, len(srt_points) if srt_points else 24), total_frames)
-        indices = np.linspace(0, total_frames - 1, sample_count, dtype=int)
+        target_samples = min(max_frames, max(8, len(srt_points) if srt_points else 24))
         logger.info(
-            "Video opened: %dx%d @ %.2f fps, %d total frames -> sampling %d keyframes",
+            "Video opened: %dx%d @ %.2f fps, reported_frames=%d -> target %d keyframes",
             vid_w,
             vid_h,
             fps,
             total_frames,
-            sample_count,
+            target_samples,
         )
 
         prev_gray: Optional[np.ndarray] = None
         prev_pts: Optional[np.ndarray] = None
 
-        for out_idx, frame_no in enumerate(indices):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_no))
-            ok, frame_bgr = cap.read()
-            if not ok or frame_bgr is None:
-                failed_reads += 1
-                continue
-
-            # Encode compact 320x180 JPEG preview for 4D scrubber HUD
-            thumb_bgr = cv2.resize(frame_bgr, (320, 180), interpolation=cv2.INTER_AREA)
-            ok_jpg, buf = cv2.imencode(".jpg", thumb_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-            preview_url = (
-                "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
-                if ok_jpg
-                else None
-            )
-
-            # Analysis resolution for dense feature & optical flow extraction
-            work_w, work_h = 320, 180
-            work_bgr = thumb_bgr
-            work_rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
-            gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
-
-            # Optical flow disparity relative to previous frame
-            mean_flow_px = 4.0
-            tracked_flow_map: List[Tuple[float, float, float]] = []
-            if prev_gray is not None and prev_pts is not None and len(prev_pts) > 0:
-                next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
-                    prev_gray,
-                    gray,
-                    prev_pts,
-                    None,
-                    winSize=(15, 15),
-                    maxLevel=2,
+        if total_frames > 0:
+            sample_count = min(target_samples, total_frames)
+            indices = np.linspace(0, total_frames - 1, sample_count, dtype=int)
+            for out_idx, frame_no in enumerate(indices):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_no))
+                ok, frame_bgr = cap.read()
+                if not ok or frame_bgr is None:
+                    failed_reads += 1
+                    continue
+                rec, prev_gray, prev_pts, mean_flow_px = _analyze_video_frame(
+                    frame_bgr, prev_gray, prev_pts, len(extracted), float(frame_no) / max(1.0, fps)
                 )
-                if next_pts is not None and status is not None:
-                    good_new = next_pts[status.flatten() == 1]
-                    good_old = prev_pts[status.flatten() == 1]
-                    if len(good_new) > 0:
-                        disp = np.linalg.norm(good_new - good_old, axis=1)
-                        mean_flow_px = float(np.median(disp))
-                        for p, d in zip(good_new, disp):
-                            tracked_flow_map.append((float(p[0]), float(p[1]), float(d)))
-
-            # Detect fresh corners for next frame LK flow
-            roi_mask = np.zeros_like(gray)
-            roi_mask[8 : work_h - 8, int(work_w * 0.18) : int(work_w * 0.82)] = 255
-            prev_pts = cv2.goodFeaturesToTrack(
-                gray, maxCorners=220, qualityLevel=0.02, minDistance=5, mask=roi_mask
-            )
-            prev_gray = gray
-
-            # Extract Sobel structural gradient + RGB features in ROI
-            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-            grad_mag = np.abs(gx) + np.abs(gy)
-
-            features: List[Dict[str, float]] = []
-            y_start, y_end = 6, work_h - 6
-            x_start, x_end = int(work_w * 0.2), int(work_w * 0.8)
-
-            for y in range(y_start, y_end, 4):
-                for x in range(x_start, x_end, 4):
-                    g_val = float(grad_mag[y, x])
-                    if g_val < 55.0:
-                        continue
-                    r, g, b = work_rgb[y, x]
-                    # Find nearest tracked LK disparity if available
-                    disp_norm = min(0.35, max(0.015, mean_flow_px / work_w))
-                    if tracked_flow_map:
-                        # Quick local neighborhood disparity weight
-                        for tx, ty, td in tracked_flow_map[:48]:
-                            if abs(tx - x) < 18 and abs(ty - y) < 18:
-                                disp_norm = min(0.35, max(0.015, td / work_w))
-                                break
-                    features.append(
-                        {
-                            "u": (x / work_w) * 2.0 - 1.0,
-                            "v": 1.0 - (y / work_h) * 2.0,
-                            "strength": min(1.0, g_val / 260.0),
-                            "parallax": disp_norm,
-                            "r": float(r) / 255.0,
-                            "g": float(g) / 255.0,
-                            "b": float(b) / 255.0,
-                        }
-                    )
-
-            # Keep strongest edge features per frame
-            features.sort(key=lambda f: f["strength"], reverse=True)
-            kept = features[:420]
-            total_features += len(kept)
-            flow_samples.append(mean_flow_px)
-            extracted.append(
-                {
-                    "index": out_idx,
-                    "timeSec": round(float(frame_no) / max(1.0, fps), 2),
-                    "previewUrl": preview_url,
-                    "features": kept,
-                }
-            )
+                total_features += len(rec["features"])
+                flow_samples.append(mean_flow_px)
+                extracted.append(rec)
 
         if not extracted:
             logger.warning(
-                "Random frame seek failed (%d reads failed); switching to sequential VFR decode for %s",
-                failed_reads,
+                "Using sequential VFR decode for %s (reported_frames=%d, failed_seeks=%d)",
                 video_path,
+                total_frames,
+                failed_reads,
             )
-            # Sequential fallback for VFR/stream codecs that ignore CAP_PROP_POS_FRAMES seeks
             cap.release()
             cap = cv2.VideoCapture(video_path)
-            stride = max(1, total_frames // sample_count)
+            prev_gray = None
+            prev_pts = None
+            stride = max(1, (total_frames // target_samples) if total_frames > 0 else 15)
             frame_i = 0
-            while len(extracted) < sample_count:
+            while len(extracted) < target_samples:
                 ok, frame_bgr = cap.read()
                 if not ok or frame_bgr is None:
                     break
                 if frame_i % stride == 0:
-                    thumb_bgr = cv2.resize(frame_bgr, (320, 180), interpolation=cv2.INTER_AREA)
-                    ok_jpg, buf = cv2.imencode(".jpg", thumb_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-                    preview_url = (
-                        "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
-                        if ok_jpg
-                        else None
+                    rec, prev_gray, prev_pts, mean_flow_px = _analyze_video_frame(
+                        frame_bgr, prev_gray, prev_pts, len(extracted), float(frame_i) / max(1.0, fps)
                     )
-                    extracted.append(
-                        {
-                            "index": len(extracted),
-                            "timeSec": round(float(frame_i) / max(1.0, fps), 2),
-                            "previewUrl": preview_url,
-                            "features": [],
-                        }
-                    )
+                    total_features += len(rec["features"])
+                    flow_samples.append(mean_flow_px)
+                    extracted.append(rec)
                 frame_i += 1
+
+        if not extracted:
+            raise RuntimeError("Uploaded video contains 0 readable frames.")
     finally:
         cap.release()
     avg_flow = float(np.mean(flow_samples)) if flow_samples else 0.0
@@ -1080,6 +1100,40 @@ def _camera_pose_basis(
     return origin, right, up, fwd, tan_half_fov
 
 
+def _match_srt_for_video_time(
+    srt_points: List[Dict[str, Any]],
+    vf_time_sec: float,
+    vf_index: int,
+    total_video_frames: int,
+) -> Optional[Dict[str, Any]]:
+    if not srt_points:
+        return None
+    base_sec = float(srt_points[0].get("startTimeSec", 0.0))
+    max_rel = max(float(p.get("startTimeSec", 0.0)) - base_sec for p in srt_points)
+    if max_rel > 0.5 and vf_time_sec >= 0.0:
+        return min(
+            srt_points,
+            key=lambda p: abs((float(p.get("startTimeSec", 0.0)) - base_sec) - vf_time_sec),
+        )
+    idx = min(len(srt_points) - 1, int((vf_index / max(1, total_video_frames)) * len(srt_points)))
+    return srt_points[idx]
+
+
+def _match_video_frame_for_srt(
+    video_frames: List[Dict[str, Any]],
+    srt_rel_sec: float,
+    srt_index: int,
+    total_srt: int,
+) -> Optional[Dict[str, Any]]:
+    if not video_frames:
+        return None
+    max_vf = max(float(vf.get("timeSec", 0.0)) for vf in video_frames)
+    if max_vf > 0.5 and srt_rel_sec >= 0.0:
+        return min(video_frames, key=lambda vf: abs(float(vf.get("timeSec", 0.0)) - srt_rel_sec))
+    idx = min(len(video_frames) - 1, int((srt_index / max(1, total_srt)) * len(video_frames)))
+    return video_frames[idx]
+
+
 def reconstruct_3dgs_splats(
     srt_points: List[Dict[str, Any]],
     video_frames: List[Dict[str, Any]],
@@ -1102,10 +1156,8 @@ def reconstruct_3dgs_splats(
     if video_frames:
         n_vf = len(video_frames)
         for f_idx, vf in enumerate(video_frames):
-            srt = (
-                srt_points[min(len(srt_points) - 1, int((f_idx / n_vf) * len(srt_points)))]
-                if srt_points
-                else None
+            srt = _match_srt_for_video_time(
+                srt_points, float(vf.get("timeSec", -1.0)), f_idx, n_vf
             )
             if srt:
                 _, _, radius_m, angle_deg = lat_lon_to_local_meters(
@@ -1448,12 +1500,12 @@ def run_sam31_segmentation_and_rf_fusion(
     clusters: Dict[str, Dict[str, Any]] = {}
 
     for log in effective_logs:
-        agl = max(12.0, min(height_meters - 2.0, log["altitude"] - datum_m))
-        ring_num = max(3, min(ring_count - 1, round(agl / ring_step)))
+        agl = max(3.0, min(height_meters - 1.0, log["altitude"] - datum_m))
+        ring_num = max(1, min(ring_count - 1, round(agl / ring_step)))
         snapped_h = round(ring_num * ring_step, 1)
         _, _, _, angle_deg = lat_lon_to_local_meters(log["lat"], log["lon"], tower_lat, tower_lon)
         sector_az = (round(angle_deg / 30.0) * 30) % 360
-        key = f"{ring_num}-{sector_az}-{log['pci']}"
+        key = f"{ring_num}-{sector_az}-{log['pci']}-{log['arfcn']}"
         if key not in clusters:
             clusters[key] = {
                 "ringNumber": ring_num,
@@ -1517,11 +1569,9 @@ def run_sam31_segmentation_and_rf_fusion(
 
     for det in sam_detections:
         f_idx = int(det.get("frameIndex", 0))
-        srt = (
-            srt_points[min(len(srt_points) - 1, int((f_idx / max(1, len(video_frames))) * len(srt_points)))]
-            if srt_points
-            else None
-        )
+        vf_match = next((v for v in video_frames if int(v.get("index", -1)) == f_idx), None)
+        vf_t = float(vf_match.get("timeSec", -1.0)) if vf_match else -1.0
+        srt = _match_srt_for_video_time(srt_points, vf_t, f_idx, max(1, len(video_frames)))
         if srt:
             _, _, r_m, a_deg = lat_lon_to_local_meters(srt["lat"], srt["lon"], tower_lat, tower_lon)
             c_alt = srt["relAltM"] if srt.get("relAltM") is not None else max(8.0, srt["altitudeMsl"] - datum_m)
@@ -1715,22 +1765,28 @@ def run_sam31_segmentation_and_rf_fusion(
     else:
         sam_mode = "spatial-3dgs-clustering"
 
-    # Synthesize virtual flight poses when user uploads RF CSV only or Video only (no .SRT)
+    # Synthesize chronological virtual flight poses when user uploads RF CSV only or Video only (no .SRT)
     pose_points = list(srt_points)
     if not pose_points and effective_logs:
-        for idx, log in enumerate(effective_logs[:60]):
-            ep = _parse_epoch_ms(log["scan_time"]) or (idx * 1000.0)
+        chrono_logs = sorted(
+            effective_logs,
+            key=lambda l: _parse_epoch_ms(str(l.get("scan_time", ""))) or 0.0,
+        )[:60]
+        t0_ms = _parse_epoch_ms(str(chrono_logs[0].get("scan_time", ""))) or 0.0
+        for idx, log in enumerate(chrono_logs):
+            ep = _parse_epoch_ms(str(log.get("scan_time", ""))) or (idx * 1000.0)
+            rel_sec = (ep - t0_ms) / 1000.0 if (t0_ms > 0.0 and ep >= t0_ms) else float(idx)
             pose_points.append(
                 {
                     "index": idx,
-                    "startTimeSec": float(idx),
-                    "endTimeSec": float(idx + 1),
+                    "startTimeSec": rel_sec,
+                    "endTimeSec": rel_sec + 1.0,
                     "scanTimeIso": str(log["scan_time"]),
                     "epochMs": ep,
                     "lat": log["lat"],
                     "lon": log["lon"],
                     "altitudeMsl": log["altitude"],
-                    "relAltM": max(8.0, log["altitude"] - datum_m),
+                    "relAltM": max(4.0, log["altitude"] - datum_m),
                 }
             )
     elif not pose_points and video_frames:
@@ -1761,19 +1817,23 @@ def run_sam31_segmentation_and_rf_fusion(
             )
 
     srt_base_ms = pose_points[0]["epochMs"] if pose_points else 0.0
+    srt_base_sec = float(pose_points[0].get("startTimeSec", 0.0)) if pose_points else 0.0
     rf_epochs = [e for e in (_parse_epoch_ms(l["scan_time"]) for l in effective_logs) if e is not None]
     rf_base_ms = min(rf_epochs) if rf_epochs else 0.0
+    rf_time_span_sec = ((max(rf_epochs) - rf_base_ms) / 1000.0) if len(rf_epochs) > 1 else 0.0
     use_rel_sync = bool(rf_epochs and pose_points and abs(rf_base_ms - srt_base_ms) > 900_000.0)
 
     flight_frames: List[Dict[str, Any]] = []
     for idx, srt in enumerate(pose_points):
         _, _, radius_m, angle_deg = lat_lon_to_local_meters(srt["lat"], srt["lon"], tower_lat, tower_lon)
-        alt_agl = round(max(8.0, srt["relAltM"] if srt.get("relAltM") is not None else srt["altitudeMsl"] - datum_m), 1)
+        alt_agl = round(max(4.0, srt["relAltM"] if srt.get("relAltM") is not None else srt["altitudeMsl"] - datum_m), 1)
         target_ms = srt["epochMs"] + time_drift_sec * 1000.0
-        target_rel_sec = srt["startTimeSec"] + time_drift_sec
+        target_rel_sec = (float(srt["startTimeSec"]) - srt_base_sec) + time_drift_sec
 
         matched_rf = None
         best_cost = float("inf")
+        best_dt_sec = float("inf")
+        best_dist_m = float("inf")
         for log in effective_logs:
             log_ep = _parse_epoch_ms(log["scan_time"])
             if log_ep is not None:
@@ -1782,10 +1842,19 @@ def run_sam31_segmentation_and_rf_fusion(
                 dt_sec = 999.0
             d_dist = haversine_meters(srt["lat"], srt["lon"], log["lat"], log["lon"])
             d_alt = abs((log["altitude"] - datum_m) - alt_agl)
-            cost = (dt_sec * 1.4 if dt_sec < 300.0 else 0.0) + d_dist * 0.5 + d_alt * 1.2
+            time_penalty = (min(dt_sec, 600.0) * 1.4) if rf_time_span_sec >= 2.0 else 0.0
+            cost = time_penalty + d_dist * 0.5 + d_alt * 1.2
             if cost < best_cost:
                 best_cost = cost
+                best_dt_sec = dt_sec
+                best_dist_m = d_dist
                 matched_rf = log
+
+        if matched_rf is not None and (
+            best_dist_m > 350.0
+            or (rf_time_span_sec >= 2.0 and not use_rel_sync and best_dt_sec > 600.0 and best_dist_m > 120.0)
+        ):
+            matched_rf = None
 
         # True 3D camera boresight raycast when gimbal yaw/pitch are available in .SRT
         cam_dist_w = max(2.2, min(6.5, (radius_m or 10.0) * WORLD_SCALE))
@@ -1829,10 +1898,8 @@ def run_sam31_segmentation_and_rf_fusion(
             if matched_rf
             else (op_obj, target_asset.get("band", "N/A") if (target_asset and rf_matched) else "N/A", "--")
         )
-        vf = (
-            video_frames[min(len(video_frames) - 1, int((idx / max(1, len(pose_points))) * len(video_frames)))]
-            if video_frames
-            else None
+        vf = _match_video_frame_for_srt(
+            video_frames, (float(srt["startTimeSec"]) - srt_base_sec) + time_drift_sec, idx, len(pose_points)
         )
         scan_iso = srt["scanTimeIso"]
         time_part = scan_iso.split("T")[1].replace("Z", "")[:8] if "T" in scan_iso else scan_iso[:8]

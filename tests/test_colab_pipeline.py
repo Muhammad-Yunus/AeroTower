@@ -387,7 +387,53 @@ class TestColabFusionAndStorage(unittest.TestCase):
         self.assertFalse(any("beta warning marker" in row["message"] for row in alpha_logs))
         self.assertTrue(any("beta warning marker" in row["message"] for row in beta_logs))
 
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_bom_gps_loss_filtering_and_monotonic_time_drift_matching(self):
+        assert fp is not None
+        csv_text = (
+            "\ufeffscan_time,lat,lon,altitude,mcc,mnc,operator_name,rat,band,arfcn,pci,rsrp,sinr\n"
+            "2026-12-14T09:41:12Z,0,0,50,510,10,Telkomsel,5G NR,n40,465210,101,-52.0,20.0\n"
+            "2026-12-14T09:41:15Z,-6.15830,106.90535,52,510,10,Telkomsel,5G NR,n40,465210,304,-53.0,22.0\n"
+            "2026-12-14T09:48:30Z,-6.15830,106.90535,52,510,10,Telkomsel,LTE,B3,1850,999,-51.0,21.0\n"
+        )
+        entries, warnings = fp.parse_rf_csv_or_json(csv_text, "bom.csv")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(warnings), 1)
+
+        srt_pts = fp.parse_drone_srt(
+            "\ufeff1\n00:00:00,000 --> 00:00:02,000\n2026-12-14 09:41:14\n[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0]\n"
+        )
+        cloud = fp.reconstruct_3dgs_splats(
+            srt_points=srt_pts,
+            video_frames=[],
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=60.0,
+            structure_type="SST 4-Leg",
+            datum_m=6.0,
+            source_name="bom.srt",
+        )
+        res = fp.run_sam31_segmentation_and_rf_fusion(
+            tower_id="tw-bom",
+            tower_name="BOM Tower",
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=60.0,
+            ring_count=15,
+            srt_points=srt_pts,
+            rf_logs=entries,
+            video_frames=[],
+            splat=cloud,
+            time_drift_sec=0.0,
+            datum_m=6.0,
+            operators=[],
+            bands=[],
+        )
+        self.assertEqual(len(res["flightFrames"]), 1)
+        self.assertEqual(res["flightFrames"][0]["pci"], 304)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

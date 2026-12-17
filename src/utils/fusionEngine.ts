@@ -81,6 +81,7 @@ function parseSrtTimestampSec(ts: string): number {
  */
 export function parseDroneSrt(srtText: string): SrtTelemetryPoint[] {
   const blocks = srtText
+    .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
     .trim()
     .split(/\n\s*\n+/);
@@ -143,7 +144,16 @@ export function parseDroneSrt(srtText: string): SrtTelemetryPoint[] {
     const pitchMatch = body.match(/\b(?:gb_pitch|gimbal_pitch|pitch)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
     const focalMatch = body.match(/\bfocal_len\s*[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
 
-    if (lat !== null && lon !== null && Number.isFinite(lat) && Number.isFinite(lon)) {
+    const validCoord =
+      lat !== null &&
+      lon !== null &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      Math.abs(lat) <= 90 &&
+      Math.abs(lon) <= 180 &&
+      !(lat === 0 && lon === 0);
+
+    if (validCoord && lat !== null && lon !== null) {
       const altitudeMsl = absAltM ?? (relAltM !== undefined ? relAltM : 50);
       points.push({
         index: points.length,
@@ -205,11 +215,22 @@ export function parseRfCsvOrJson(
   filename: string
 ): { entries: RawRfLogEntry[]; warnings: string[]; detectedColumns: string[] } {
   const warnings: string[] = [];
+  const cleanText = text.replace(/^\uFEFF/, '');
+
+  const isValidRfSample = (lat: number, lon: number, rsrp: number) =>
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    Number.isFinite(rsrp) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lon) <= 180 &&
+    !(lat === 0 && lon === 0) &&
+    rsrp >= -165 &&
+    rsrp <= 0;
 
   if (filename.toLowerCase().endsWith('.json')) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(cleanText);
     } catch {
       return {
         entries: [],
@@ -228,11 +249,12 @@ export function parseRfCsvOrJson(
       const lat = Number(item.lat ?? item.latitude);
       const lon = Number(item.lon ?? item.lng ?? item.longitude);
       const rsrp = Number(item.rsrp);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(rsrp)) {
-        warnings.push(`JSON item #${idx + 1} skipped (missing valid lat/lon/rsrp).`);
+      if (!isValidRfSample(lat, lon, rsrp)) {
+        warnings.push(`JSON item #${idx + 1} skipped (invalid GPS lat/lon or out-of-range RSRP).`);
         return;
       }
       const rawMnc = String(item.mnc ?? '').trim();
+      const rawBandHint = item.bandHint ?? item.band;
       entries.push({
         id: `rf-json-${Date.now()}-${idx}`,
         scan_time: String(item.scan_time || item.timestamp || new Date().toISOString()),
@@ -245,13 +267,13 @@ export function parseRfCsvOrJson(
         rat: (String(item.rat || '').toUpperCase().includes('5G') || String(item.rat || '').toUpperCase() === 'NR'
           ? '5G NR'
           : 'LTE') as RatType,
-        freq: String(item.freq || item.frequency || item.band || 'Unknown'),
+        freq: String(item.freq || item.frequency || rawBandHint || 'Unknown'),
         arfcn: finiteNum(item.arfcn ?? item.earfcn ?? item.nrarfcn, 0),
         pci: finiteNum(item.pci ?? item.cell_id, 0),
         rsrp,
         rsrq: finiteNum(item.rsrq, -8.5),
         sinr: finiteNum(item.sinr, 16.0),
-        bandHint: item.band ? String(item.band) : undefined,
+        bandHint: rawBandHint ? String(rawBandHint) : undefined,
       });
     });
     const firstObj = arr.find((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
@@ -262,7 +284,7 @@ export function parseRfCsvOrJson(
     };
   }
 
-  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const lines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) {
     return { entries: [], warnings: ['CSV must contain a header row and at least 1 data row.'], detectedColumns: [] };
   }
@@ -303,8 +325,8 @@ export function parseRfCsvOrJson(
     const lat = Number(cols[colLat]);
     const lon = Number(cols[colLon]);
     const rsrp = Number(cols[colRsrp]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(rsrp)) {
-      warnings.push(`Row ${i + 1} skipped (non-numeric lat/lon/rsrp).`);
+    if (!isValidRfSample(lat, lon, rsrp)) {
+      warnings.push(`Row ${i + 1} skipped (invalid GPS lat/lon or out-of-range RSRP).`);
       continue;
     }
 
@@ -607,6 +629,59 @@ function computeCameraBasis(
   return { origin, right, up, fwd, tanHalfFov };
 }
 
+function matchSrtForVideoTime(
+  srtPoints: SrtTelemetryPoint[],
+  vfTimeSec: number,
+  vfIndex: number,
+  totalVideoFrames: number
+): SrtTelemetryPoint | undefined {
+  if (srtPoints.length === 0) return undefined;
+  const baseSec = srtPoints[0].startTimeSec;
+  const maxRelSrt = Math.max(...srtPoints.map((p) => p.startTimeSec - baseSec));
+  if (maxRelSrt > 0.5 && vfTimeSec >= 0) {
+    let best = srtPoints[0];
+    let bestDt = Infinity;
+    for (const p of srtPoints) {
+      const dt = Math.abs(p.startTimeSec - baseSec - vfTimeSec);
+      if (dt < bestDt) {
+        bestDt = dt;
+        best = p;
+      }
+    }
+    return best;
+  }
+  const idx = Math.min(
+    srtPoints.length - 1,
+    Math.floor((vfIndex / Math.max(1, totalVideoFrames)) * srtPoints.length)
+  );
+  return srtPoints[idx];
+}
+
+function matchVideoFrameForSrt(
+  videoFrames: ExtractedVideoFrame[],
+  srtRelSec: number,
+  srtIndex: number,
+  totalSrt: number
+): ExtractedVideoFrame | undefined {
+  if (videoFrames.length === 0) return undefined;
+  const maxVfSec = Math.max(...videoFrames.map((v) => v.timeSec));
+  if (maxVfSec > 0.5 && srtRelSec >= 0) {
+    let best = videoFrames[0];
+    let bestDt = Infinity;
+    for (const vf of videoFrames) {
+      const dt = Math.abs(vf.timeSec - srtRelSec);
+      if (dt < bestDt) {
+        bestDt = dt;
+        best = vf;
+      }
+    }
+    return best;
+  }
+  return videoFrames[
+    Math.min(videoFrames.length - 1, Math.floor((srtIndex / Math.max(1, totalSrt)) * videoFrames.length))
+  ];
+}
+
 /**
  * Generates a real volumetric 3D Gaussian Splatting point cloud from:
  * - Extracted RGB + edge features from the drone video projected along .SRT camera poses (with gimbal yaw/pitch & focal_len), OR
@@ -644,11 +719,7 @@ export function generateReal3DGaussianSplat(params: {
   // 1. Project actual RGB edge features extracted from drone video frames using .SRT pose & consecutive-frame parallax triangulation
   if (videoFrames.length > 0) {
     videoFrames.forEach((vf, fIdx) => {
-      const srtIdx =
-        srtPoints.length > 0
-          ? Math.min(srtPoints.length - 1, Math.floor((fIdx / videoFrames.length) * srtPoints.length))
-          : 0;
-      const srt = srtPoints[srtIdx];
+      const srt = matchSrtForVideoTime(srtPoints, vf.timeSec, fIdx, videoFrames.length);
       const nextVf = videoFrames[Math.min(videoFrames.length - 1, fIdx + 1)];
 
       const local = srt
@@ -942,7 +1013,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
 
   // Step 1: Time-Drift & MSL->AGL Sync of .SRT flight frames against RF .CSV entries
   const fallbackDate = new Date().toISOString().slice(0, 10);
-  const sourceSrt: SrtTelemetryPoint[] =
+  let sourceSrt: SrtTelemetryPoint[] =
     srtPoints.length > 0
       ? srtPoints
       : tower.flightFrames.map((f, idx) => ({
@@ -956,6 +1027,52 @@ export function runSam31AutoSegmentationAndFusion(params: {
           altitudeMsl: f.altitudeAgl + datumM,
           relAltM: f.altitudeAgl,
         }));
+
+  // Synthesize chronological GPS poses when RF CSV-only or Video-only scan omits .SRT
+  if (sourceSrt.length === 0 && effectiveLogs.length > 0) {
+    const chronoLogs = [...effectiveLogs]
+      .sort((a, b) => (Date.parse(a.scan_time) || 0) - (Date.parse(b.scan_time) || 0))
+      .slice(0, 60);
+    const t0Ms = Date.parse(chronoLogs[0].scan_time) || 0;
+    sourceSrt = chronoLogs.map((log, idx) => {
+      const ep = Date.parse(log.scan_time) || idx * 1000;
+      const relSec = t0Ms > 0 && ep >= t0Ms ? (ep - t0Ms) / 1000 : idx;
+      return {
+        index: idx,
+        startTimeSec: relSec,
+        endTimeSec: relSec + 1,
+        scanTimeIso: log.scan_time,
+        epochMs: ep,
+        lat: log.lat,
+        lon: log.lon,
+        altitudeMsl: log.altitude,
+        relAltM: Math.max(4, log.altitude - datumM),
+      };
+    });
+  } else if (sourceSrt.length === 0 && videoFrames.length > 0) {
+    const latCos = Math.max(0.05, Math.cos((tower.lat * Math.PI) / 180));
+    sourceSrt = videoFrames.map((vf, idx) => {
+      const ang = (idx / Math.max(1, videoFrames.length)) * 2 * Math.PI;
+      const dLat = (10 * Math.cos(ang)) / 111132.92;
+      const dLon = (10 * Math.sin(ang)) / (111412.84 * latCos);
+      const altAgl = tower.heightMeters * (0.3 + 0.6 * (idx / Math.max(1, videoFrames.length)));
+      const secI = Math.max(0, Math.round(vf.timeSec));
+      const hh = String(Math.floor(secI / 3600) % 24).padStart(2, '0');
+      const mm = String(Math.floor((secI % 3600) / 60)).padStart(2, '0');
+      const ss = String(secI % 60).padStart(2, '0');
+      return {
+        index: idx,
+        startTimeSec: vf.timeSec,
+        endTimeSec: vf.timeSec + 1,
+        scanTimeIso: `${fallbackDate}T${hh}:${mm}:${ss}Z`,
+        epochMs: vf.timeSec * 1000,
+        lat: tower.lat + dLat,
+        lon: tower.lon + dLon,
+        altitudeMsl: altAgl + datumM,
+        relAltM: altAgl,
+      };
+    });
+  }
 
   // Helper to resolve carrier & band strictly from Operators + Bands dictionary
   const resolveBand = (mcc: string, mnc: string, arfcn: number, rat: RatType) => {
@@ -998,12 +1115,12 @@ export function runSam31AutoSegmentationAndFusion(params: {
   >();
 
   effectiveLogs.forEach((log) => {
-    const agl = Math.max(12, Math.min(tower.heightMeters - 2, log.altitude - datumM));
-    const ringNum = Math.max(3, Math.min(tower.ringCount - 1, Math.round(agl / ringStep)));
+    const agl = Math.max(3, Math.min(tower.heightMeters - 1, log.altitude - datumM));
+    const ringNum = Math.max(1, Math.min(tower.ringCount - 1, Math.round(agl / ringStep)));
     const snappedH = Number((ringNum * ringStep).toFixed(1));
     const local = latLonToLocalMeters(log.lat, log.lon, tower.lat, tower.lon);
     const sectorAz = (Math.round(local.angleDeg / 30) * 30) % 360;
-    const key = `${ringNum}-${sectorAz}-${log.pci}`;
+    const key = `${ringNum}-${sectorAz}-${log.pci}-${log.arfcn}`;
 
     const cur = candidateClusters.get(key) || {
       ringNumber: ringNum,
@@ -1213,10 +1330,12 @@ export function runSam31AutoSegmentationAndFusion(params: {
 
   // Compute flight baseline epochs so relative-clock .SRT files also honor Δt drift accurately
   const srtBaseMs = sourceSrt[0]?.epochMs || 0;
+  const srtBaseSec = sourceSrt[0]?.startTimeSec || 0;
   const rfEpochs = effectiveLogs
     .map((l) => Date.parse(l.scan_time))
     .filter((ms) => Number.isFinite(ms));
   const rfBaseMs = rfEpochs.length > 0 ? Math.min(...rfEpochs) : 0;
+  const rfTimeSpanSec = rfEpochs.length > 1 ? (Math.max(...rfEpochs) - rfBaseMs) / 1000 : 0;
   const useRelativeClockSync =
     rfEpochs.length > 0 && sourceSrt.length > 0 && Math.abs(rfBaseMs - srtBaseMs) > 900_000;
 
@@ -1224,14 +1343,16 @@ export function runSam31AutoSegmentationAndFusion(params: {
   const flightFrames: DroneFlightFrame[] = sourceSrt.map((srt, idx) => {
     const local = latLonToLocalMeters(srt.lat, srt.lon, tower.lat, tower.lon);
     const altAgl = Number(
-      Math.max(8, srt.relAltM ?? srt.altitudeMsl - datumM).toFixed(1)
+      Math.max(4, srt.relAltM ?? srt.altitudeMsl - datumM).toFixed(1)
     );
     const targetTimeMs = srt.epochMs + timeDriftSec * 1000;
-    const targetRelSec = srt.startTimeSec + timeDriftSec;
+    const targetRelSec = (srt.startTimeSec - srtBaseSec) + timeDriftSec;
 
-    // Match closest RF log by time (absolute or relative elapsed) + 3D spatial proximity
+    // Match closest RF log by monotonic time delta + 3D spatial proximity
     let matchedRf: RawRfLogEntry | undefined;
     let bestCost = Infinity;
+    let bestDtSec = Infinity;
+    let bestDistM = Infinity;
     for (const log of effectiveLogs) {
       const logEpoch = Date.parse(log.scan_time);
       const dtSec = Number.isFinite(logEpoch)
@@ -1241,11 +1362,22 @@ export function runSam31AutoSegmentationAndFusion(params: {
         : 999;
       const dDist = haversineMeters(srt.lat, srt.lon, log.lat, log.lon);
       const dAlt = Math.abs((log.altitude - datumM) - altAgl);
-      const cost = (dtSec < 300 ? dtSec * 1.4 : 0) + dDist * 0.5 + dAlt * 1.2;
+      const timePenalty = rfTimeSpanSec >= 2 ? Math.min(dtSec, 600) * 1.4 : 0;
+      const cost = timePenalty + dDist * 0.5 + dAlt * 1.2;
       if (cost < bestCost) {
         bestCost = cost;
+        bestDtSec = dtSec;
+        bestDistM = dDist;
         matchedRf = log;
       }
+    }
+
+    // Reject stale or spatially faraway false RF locks
+    if (
+      matchedRf &&
+      (bestDistM > 350 || (rfTimeSpanSec >= 2 && !useRelativeClockSync && bestDtSec > 600 && bestDistM > 120))
+    ) {
+      matchedRf = undefined;
     }
 
     // Closest SAM segmented asset on 3D camera boresight ray (using .SRT gimbal yaw/pitch when present)
@@ -1290,10 +1422,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
       ? resolveBand(matchedRf.mcc, matchedRf.mnc, matchedRf.arfcn, matchedRf.rat)
       : null;
 
-    const vf =
-      videoFrames.length > 0
-        ? videoFrames[Math.min(videoFrames.length - 1, Math.floor((idx / Math.max(1, sourceSrt.length)) * videoFrames.length))]
-        : undefined;
+    const vf = matchVideoFrameForSrt(videoFrames, srt.startTimeSec - srtBaseSec + timeDriftSec, idx, sourceSrt.length);
 
     const timePart = srt.scanTimeIso.includes('T')
       ? srt.scanTimeIso.split('T')[1].replace('Z', '').slice(0, 8)

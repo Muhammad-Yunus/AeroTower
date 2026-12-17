@@ -1329,8 +1329,16 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       isNewTower = true;
       const gpsSamples =
         srtPoints.length > 0
-          ? srtPoints
-          : activeRfPool.map((l) => ({ lat: l.lat, lon: l.lon, altitudeMsl: l.altitude }));
+          ? srtPoints.map((p) => ({
+              lat: p.lat,
+              lon: p.lon,
+              aglM: p.relAltM ?? p.altitudeMsl - datumM,
+            }))
+          : activeRfPool.map((l) => ({
+              lat: l.lat,
+              lon: l.lon,
+              aglM: l.altitude - datumM,
+            }));
       const avgLat =
         gpsSamples.length > 0
           ? gpsSamples.reduce((s, p) => s + p.lat, 0) / gpsSamples.length
@@ -1340,8 +1348,8 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ? gpsSamples.reduce((s, p) => s + p.lon, 0) / gpsSamples.length
           : 106.84;
 
-      const maxAltMsl = gpsSamples.reduce((m, p) => Math.max(m, p.altitudeMsl), 60);
-      const inferredH = Math.max(32, Math.min(110, Math.round(maxAltMsl - datumM)));
+      const maxAglM = gpsSamples.reduce((m, p) => Math.max(m, p.aglM), 54);
+      const inferredH = Math.max(20, Math.min(115, Math.round(maxAglM + 6)));
       const h = newTowerMeta?.heightMeters || inferredH;
       const newId = `tower-scan-${Date.now()}`;
 
@@ -1591,11 +1599,35 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           signal
         );
         if (!resp.ok) {
-          throw new Error(`Colab GPU Backend HTTP ${resp.status}: ${resp.text}`);
+          let detail = resp.text;
+          let colabLogs: ColabLogEntry[] | undefined;
+          try {
+            const parsed = JSON.parse(resp.text || '{}') as {
+              detail?: string;
+              error?: string;
+              logs?: ColabLogEntry[];
+            };
+            detail = parsed.detail || parsed.error || resp.text;
+            if (Array.isArray(parsed.logs)) colabLogs = parsed.logs;
+          } catch {
+            // keep raw text
+          }
+          const err = new Error(`Colab GPU Backend HTTP ${resp.status}: ${detail}`) as Error & {
+            colabLogs?: ColabLogEntry[];
+          };
+          if (colabLogs) err.colabLogs = colabLogs;
+          throw err;
         }
         data = JSON.parse(resp.text || '{}');
       } else {
-        throw new Error(`Colab GPU Backend HTTP ${queueResp.status}: ${queueResp.text}`);
+        let detail = queueResp.text;
+        try {
+          const parsed = JSON.parse(queueResp.text || '{}') as { detail?: string; error?: string };
+          detail = parsed.detail || parsed.error || queueResp.text;
+        } catch {
+          // keep raw text
+        }
+        throw new Error(`Colab GPU Backend HTTP ${queueResp.status}: ${detail}`);
       }
       if (!data || !data.splat) {
         throw new Error('Colab GPU backend returned an empty fusion payload.');
