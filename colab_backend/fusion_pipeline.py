@@ -331,6 +331,11 @@ def _run_sam_neural_masks(
                         detections.append(rec)
         except Exception as exc:
             stats["failedKeyframes"] += 1
+            if torch is not None and HAS_TORCH and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
             logger.warning("SAM inference failed on keyframe %d: %s", frame_idx, exc, exc_info=True)
             continue
 
@@ -763,7 +768,7 @@ def extract_video_frames_and_optical_flow(
             for out_idx, frame_no in enumerate(indices):
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_no))
                 ok, frame_bgr = cap.read()
-                if not ok or frame_bgr is None:
+                if not ok or frame_bgr is None or frame_bgr.size == 0 or frame_bgr.shape[0] == 0 or frame_bgr.shape[1] == 0:
                     failed_reads += 1
                     continue
                 rec, prev_gray, prev_pts, mean_flow_px = _analyze_video_frame(
@@ -788,8 +793,11 @@ def extract_video_frames_and_optical_flow(
             frame_i = 0
             while len(extracted) < target_samples:
                 ok, frame_bgr = cap.read()
-                if not ok or frame_bgr is None:
+                if not ok or frame_bgr is None or frame_bgr.size == 0:
                     break
+                if frame_bgr.shape[0] == 0 or frame_bgr.shape[1] == 0:
+                    frame_i += 1
+                    continue
                 if frame_i % stride == 0:
                     rec, prev_gray, prev_pts, mean_flow_px = _analyze_video_frame(
                         frame_bgr, prev_gray, prev_pts, len(extracted), float(frame_i) / max(1.0, fps)
@@ -800,6 +808,8 @@ def extract_video_frames_and_optical_flow(
                 frame_i += 1
 
         if not extracted:
+            if vid_w <= 0 or vid_h <= 0:
+                raise RuntimeError("Uploaded video contains no decodable video track (0x0 dimensions or unsupported codec).")
             raise RuntimeError("Uploaded video contains 0 readable frames.")
     finally:
         cap.release()
@@ -1012,11 +1022,17 @@ def _pytorch_refine_gaussians(
         data_loss = torch.mean((opt_pts - anchor) ** 2)
         radial_loss = 0.08 * torch.mean((cur_r - shell_r) ** 2)
         loss = data_loss + radial_loss
+        if not torch.isfinite(loss):
+            logger.warning("PyTorch 3DGS refinement hit non-finite loss at step %d; stopping early.", step_i)
+            break
         loss.backward()
         optimizer.step()
         if step_i == 0:
             init_loss_val = float(loss.detach().item())
         final_loss_val = float(loss.detach().item())
+
+    if not torch.isfinite(opt_pts).all():
+        opt_pts = anchor
 
     refined_pos = opt_pts.detach().cpu().numpy().astype(np.float32)
     refined_col = torch.clamp(cols, 0.0, 1.0).detach().cpu().numpy().astype(np.float32)
@@ -1523,15 +1539,17 @@ def run_sam31_segmentation_and_rf_fusion(
         clusters[key]["samples"].append(log)
 
     # Track structural 3DGS spatial lobes per (ring, azimuth) for visual/protrusion segmentation
+    min_alt_m = max(3.5, min(10.0, height_meters * 0.18))
+    min_ring = 1 if ring_count < 8 else 2
     spatial_lobes: Dict[Tuple[int, int], Dict[str, Any]] = {}
     pos = splat["positions"]
     for i in range(0, len(pos), 4):
         x, y, z = float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2])
         alt_m = y / WORLD_SCALE
         rad_m = math.hypot(x, z) / WORLD_SCALE
-        if alt_m < 10.0 or rad_m < 0.8 or rad_m > 8.5:
+        if alt_m < min_alt_m or rad_m < 0.8 or rad_m > 8.5:
             continue
-        ring_num = max(3, min(ring_count - 1, round(alt_m / ring_step)))
+        ring_num = max(min_ring, min(ring_count - 1, round(alt_m / ring_step)))
         az = (math.degrees(math.atan2(x, z)) + 360.0) % 360.0
         sector_az = (round(az / 30.0) * 30) % 360
 
@@ -1586,8 +1604,8 @@ def run_sam31_segmentation_and_rf_fusion(
         ray_dir = fwd + right * (det["u"] * tan_half_fov) + up * (det["v"] * tan_half_fov * 0.5625)
         ray_dir = ray_dir / max(1e-6, float(np.linalg.norm(ray_dir)))
         pt3d = origin + ray_dir * max(1.0, cam_dist_w - 0.8)
-        alt_m = max(10.0, min(height_meters - 1.5, float(pt3d[1]) / WORLD_SCALE))
-        ring_num = max(3, min(ring_count - 1, round(alt_m / ring_step)))
+        alt_m = max(min_alt_m, min(max(min_alt_m + 0.5, height_meters - 1.5), float(pt3d[1]) / WORLD_SCALE))
+        ring_num = max(min_ring, min(ring_count - 1, round(alt_m / ring_step)))
         az = (math.degrees(math.atan2(float(pt3d[0]), float(pt3d[2]))) + 360.0) % 360.0
         sector_az = (round(az / 30.0) * 30) % 360
 

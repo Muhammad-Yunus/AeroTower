@@ -76,10 +76,31 @@ except Exception:
     torch = None  # type: ignore
 
 
+def _cleanup_stale_colab_temps(max_age_sec: int = 7200) -> None:
+    tmp_dir = tempfile.gettempdir()
+    cutoff = time.time() - max_age_sec
+    try:
+        for name in os.listdir(tmp_dir):
+            if not name.startswith("aerotower_vid_"):
+                continue
+            fpath = os.path.join(tmp_dir, name)
+            try:
+                if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff:
+                    os.remove(fpath)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _cleanup_stale_colab_temps()
     init_db()
-    yield
+    try:
+        yield
+    finally:
+        JOB_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(
@@ -300,8 +321,21 @@ def _execute_fusion_pipeline(
         else:
             tower_lat, tower_lon = -6.18, 106.84
 
-    if not (math.isfinite(float(tower_lat)) and math.isfinite(float(tower_lon))):
+    if (
+        not (math.isfinite(float(tower_lat)) and math.isfinite(float(tower_lon)))
+        or abs(float(tower_lat)) > 90.0
+        or abs(float(tower_lon)) > 180.0
+    ):
         raise ValueError("Invalid tower_lat / tower_lon coordinates.")
+
+    if not math.isfinite(float(height_meters)) or float(height_meters) <= 0.0:
+        raise ValueError("Invalid height_meters: must be a positive finite number.")
+    height_meters = max(8.0, min(300.0, float(height_meters)))
+    ring_count = max(2, min(60, int(ring_count)))
+    if not math.isfinite(float(time_drift_sec)):
+        time_drift_sec = 0.0
+    if not math.isfinite(float(datum_m)):
+        datum_m = 0.0
 
     t_pipeline_start = time.perf_counter()
     stage_timings_ms: Dict[str, float] = {}
@@ -978,6 +1012,15 @@ def download_report_html(job_id: str) -> HTMLResponse:
         if url
     )
 
+    def _safe_int(val: Any, default: int = 0) -> int:
+        try:
+            if val is None:
+                return default
+            num = float(val)
+            return int(num) if math.isfinite(num) else default
+        except (TypeError, ValueError):
+            return default
+
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>Aero Tower Audit Report - {html.escape(str(rep.get('towerName', job_id)))}</title>
@@ -994,12 +1037,12 @@ table{{width:100%;border-collapse:collapse;font-size:12px}}
 th,td{{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left}} th{{background:#f1f5f9}}
 </style></head><body>
 <h1>Aero Tower Digital Twin &amp; RF Opname Audit</h1>
-<div class="meta">Job {html.escape(job_id)} &middot; Tower {html.escape(str(rep.get('towerName', '')))} &middot; SAM: {html.escape(job['samMode'])} &middot; 3DGS: {html.escape(job['gsplatMode'])}</div>
+<div class="meta">Job {html.escape(job_id)} &middot; Tower {html.escape(str(rep.get('towerName', '')))} &middot; SAM: {html.escape(str(job.get('samMode', '')))} &middot; 3DGS: {html.escape(str(job.get('gsplatMode', '')))}</div>
 <div class="kpis">
-  <div class="kpi"><span>3DGS Splats</span><strong>{int(rep.get('splatPointCount', 0)):,}</strong></div>
-  <div class="kpi"><span>Segmented Assets</span><strong>{int(rep.get('segmentedAssetCount', 0))}</strong></div>
-  <div class="kpi"><span>RF Verified</span><strong>{int(rep.get('verifiedAssetCount', 0))}</strong></div>
-  <div class="kpi"><span>Synced Frames</span><strong>{int(rep.get('syncedFrameCount', 0))}</strong></div>
+  <div class="kpi"><span>3DGS Splats</span><strong>{_safe_int(rep.get('splatPointCount'), 0):,}</strong></div>
+  <div class="kpi"><span>Segmented Assets</span><strong>{_safe_int(rep.get('segmentedAssetCount'), 0)}</strong></div>
+  <div class="kpi"><span>RF Verified</span><strong>{_safe_int(rep.get('verifiedAssetCount'), 0)}</strong></div>
+  <div class="kpi"><span>Synced Frames</span><strong>{_safe_int(rep.get('syncedFrameCount'), 0)}</strong></div>
 </div>
 <div class="imgs">{imgs}</div>
 <table><thead><tr><th>Asset ID</th><th>Type</th><th>Ring / Height</th><th>Azimuth</th><th>RAT / Band</th><th>ARFCN / PCI</th><th>Peak RSRP</th><th>Status</th></tr></thead>

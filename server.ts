@@ -860,8 +860,15 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
   const name = String(tower.name || '').trim();
   const lat = Number(tower.lat);
   const lon = Number(tower.lon);
-  if (!id || !name || !Number.isFinite(lat) || !Number.isFinite(lon)) {
-    throw new Error('Invalid tower record: id, name, finite lat, and finite lon are required');
+  if (
+    !id ||
+    !name ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    Math.abs(lat) > 90 ||
+    Math.abs(lon) > 180
+  ) {
+    throw new Error('Invalid tower record: id, name, valid lat (-90..90), and valid lon (-180..180) are required');
   }
   const framesRaw = Array.isArray(tower.flightFrames) ? tower.flightFrames : [];
   // Keep lightweight frame URLs or empty metadata inside flight_frames_json (never giant data URIs)
@@ -993,6 +1000,9 @@ function createColabProxyMiddleware() {
           }
         }
         res.flushHeaders?.();
+        proxyRes.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
         proxyRes.pipe(res);
       }
     );
@@ -1009,6 +1019,10 @@ function createColabProxyMiddleware() {
     });
 
     req.on('aborted', () => {
+      proxyReq.destroy();
+    });
+
+    req.on('error', () => {
       proxyReq.destroy();
     });
 
@@ -1330,6 +1344,10 @@ async function buildExpressApp() {
     (req: Request, res: Response, next: NextFunction) => {
       req.setTimeout?.(UPLOAD_REQUEST_TIMEOUT_MS);
       res.setTimeout?.(UPLOAD_REQUEST_TIMEOUT_MS);
+      req.on('aborted', () => {
+        // Reclaim orphaned partial uploads quickly if client disconnects mid-stream
+        cleanupStaleTempUploads(TMP_UPLOAD_DIR, 5 * 60 * 1000);
+      });
       next();
     },
     uploadMiddleware.fields([
@@ -1564,7 +1582,7 @@ async function buildExpressApp() {
 
     if (row?.rustfs_video_key) {
       const totalSize = await rustfs.headObjectSize(row.rustfs_video_key);
-      if (totalSize !== null) {
+      if (totalSize !== null && totalSize > 0) {
         const range = parseByteRange(rangeHeader, totalSize);
         if (rangeHeader && !range) {
           res.setHeader('Content-Range', `bytes */${totalSize}`);
@@ -1592,6 +1610,9 @@ async function buildExpressApp() {
     if (row?.video_path && row.video_path.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(row.video_path)) {
       const stat = fs.statSync(row.video_path);
       const totalSize = stat.size;
+      if (totalSize <= 0) {
+        return res.status(404).json({ error: 'Drone video stream file is empty' });
+      }
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', getVideoMimeType(row.video_path));
 
@@ -1865,7 +1886,7 @@ async function buildExpressApp() {
     const body = (req.body || {}) as { rawLogs?: Record<string, unknown>[] };
     const logs = Array.isArray(body.rawLogs) ? body.rawLogs : [];
     const insertStmt = db.prepare(`
-      INSERT INTO rf_logs (
+      INSERT OR REPLACE INTO rf_logs (
         id, scan_time, lat, lon, altitude, mcc, mnc, operator_name, rat, freq, arfcn, pci,
         rsrp, rsrq, sinr, band_hint, matched_tower_id, matched_tower_name, distance_meters,
         altitude_agl, decoded_band, matched_asset_id
@@ -1876,7 +1897,7 @@ async function buildExpressApp() {
       db.exec('DELETE FROM rf_logs;');
       for (const l of logs) {
         insertStmt.run(
-          String(l.id),
+          String(l.id || `rf-${crypto.randomUUID()}`),
           String(l.scan_time || ''),
           finiteOr(l.lat, 0),
           finiteOr(l.lon, 0),
@@ -1939,6 +1960,10 @@ async function buildExpressApp() {
     if (err instanceof multer.MulterError) {
       const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
       return res.status(status).json({ error: `Upload rejected (${err.code}): ${err.message}` });
+    }
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOSPC') {
+      cleanupStaleTempUploads(TMP_UPLOAD_DIR, 0);
+      return res.status(507).json({ error: 'Insufficient disk space on server for uploaded scan file.' });
     }
     if (err instanceof SyntaxError && 'body' in err) {
       return res.status(400).json({ error: 'Malformed JSON request body' });

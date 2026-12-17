@@ -59,7 +59,7 @@ def _wait_for_health(proc: subprocess.Popen[str], port: int, timeout_sec: float 
 
 def _print_env_summary() -> None:
     hf_set = bool(os.environ.get("HF_TOKEN", "").strip())
-    sam_id = os.environ.get("SAM_MODEL_ID", "facebook/sam2.1-hiera-large")
+    sam_id = os.environ.get("SAM_MODEL_ID", "facebook/sam3")
     rustfs_ep = os.environ.get("RUSTFS_ENDPOINT", "").strip()
     db_path = os.environ.get("AEROTOWER_DB_PATH", "./aerotower_data/aerotower.db")
     print("------------------------------------------------------------")
