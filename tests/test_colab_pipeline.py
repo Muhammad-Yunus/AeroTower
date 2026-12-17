@@ -202,6 +202,62 @@ class TestColabFusionAndStorage(unittest.TestCase):
                 storage_db.REPORTS_DIR = orig_reports
                 storage_db.DB_PATH = orig_db
 
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_srt_only_fusion_reports_no_rf_lock_without_fabricating_carrier(self):
+        assert fp is not None
+        srt_pts = fp.parse_drone_srt(
+            "1\n00:00:00,000 --> 00:00:02,000\n[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0]\n"
+        )
+        cloud = fp.reconstruct_3dgs_splats(
+            srt_points=srt_pts,
+            video_frames=[],
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=60.0,
+            structure_type="SST 4-Leg",
+            datum_m=6.0,
+            source_name="pose-only.srt",
+        )
+        result = fp.run_sam31_segmentation_and_rf_fusion(
+            tower_id="tw-pose-only",
+            tower_name="Pose Only Tower",
+            tower_lat=-6.15838,
+            tower_lon=106.90529,
+            height_meters=60.0,
+            ring_count=15,
+            srt_points=srt_pts,
+            rf_logs=[],
+            video_frames=[],
+            splat=cloud,
+            time_drift_sec=0.0,
+            datum_m=6.0,
+            operators=[],
+            bands=[],
+        )
+        self.assertEqual(result["assets"], [])
+        self.assertEqual(len(result["flightFrames"]), 1)
+        frame = result["flightFrames"][0]
+        self.assertFalse(frame["rfMatched"])
+        self.assertEqual(frame["operatorName"], "No RF Lock")
+        self.assertEqual(frame["mcc"], "--")
+        self.assertEqual(frame["mnc"], "--")
+        self.assertEqual(frame["band"], "N/A")
+
+    def test_colab_main_sanitize_json_replaces_non_finite_floats(self):
+        import json
+        import math
+
+        try:
+            from colab_backend import main as colab_main
+        except ImportError:
+            self.skipTest("Requires Colab FastAPI dependencies")
+
+        payload = {"ok": 1.5, "nan": float("nan"), "nested": [float("inf"), -float("inf")]}
+        cleaned = colab_main._sanitize_json(payload)
+        encoded = json.dumps(cleaned, allow_nan=False)
+        self.assertIn('"nan": null', encoded)
+        self.assertTrue(math.isfinite(cleaned["ok"]))
+
 
 if __name__ == "__main__":
     unittest.main()

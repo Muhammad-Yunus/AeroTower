@@ -77,6 +77,7 @@ export interface DroneFlightFrame {
   rsrq: number;
   sinr: number;
   targetAssetId: string;
+  rfMatched?: boolean;
   framePreviewUrl?: string;
   gimbalYawDeg?: number;
   gimbalPitchDeg?: number;
@@ -118,6 +119,7 @@ export interface TowerMediaBundle {
   samMaskUrl?: string;
   rfHeatmapUrl?: string;
   thumbnailUrl?: string;
+  hasVideoStream?: boolean;
 }
 
 export interface TowerSite {

@@ -7,6 +7,7 @@ import {
   parseDroneSrt,
   parsePointCloudFile,
   parseRfCsvOrJson,
+  runSam31AutoSegmentationAndFusion,
 } from '../src/utils/fusionEngine';
 import { computeAuditDiff } from '../src/utils/auditDiff';
 import {
@@ -319,5 +320,66 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(Number.isFinite(parsed!.positions[0])).toBe(true);
     expect(Number.isFinite(parsed!.positions[1])).toBe(true);
     expect(Number.isFinite(parsed!.positions[2])).toBe(true);
+  });
+
+  it('marks SRT-only flight frames as No RF Lock instead of fabricating hardcoded Telkomsel PCI telemetry', () => {
+    const srtPts = parseDroneSrt(`1
+00:00:00,000 --> 00:00:02,000
+[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 46.0 abs_alt: 52.0]`);
+
+    const splat = generateReal3DGaussianSplat({
+      srtPoints: srtPts,
+      videoFrames: [],
+      towerLat: -6.15838,
+      towerLon: 106.90529,
+      heightMeters: 60,
+      structureType: 'SST 4-Leg',
+      datumM: 6,
+      sourceName: 'pose-only.srt',
+    });
+
+    const tower: TowerSite = {
+      id: 'tw-pose-only',
+      code: 'POSE-01',
+      name: 'Pose Only Site',
+      region: 'Test',
+      address: 'Test',
+      lat: -6.15838,
+      lon: 106.90529,
+      structureType: 'SST 4-Leg',
+      heightMeters: 60,
+      ringCount: 15,
+      groundElevationMsl: 6,
+      lastAuditAt: 'Pending',
+      opnameProgress: 0,
+      rfVerifiedProgress: 0,
+      summary: '',
+      thumbnailUrl: '',
+      splatPreviewUrl: '',
+      samMaskUrl: '',
+      rfHeatmapUrl: '',
+      assets: [],
+      flightFrames: [],
+    };
+
+    const res = runSam31AutoSegmentationAndFusion({
+      tower,
+      srtPoints: srtPts,
+      rfLogs: [],
+      videoFrames: [],
+      splat,
+      timeDriftSec: 0,
+      datumM: 6,
+      operators: SAMPLE_OPERATORS,
+      bands: [],
+    });
+
+    expect(res.assets).toHaveLength(0);
+    expect(res.flightFrames).toHaveLength(1);
+    expect(res.flightFrames[0].rfMatched).toBe(false);
+    expect(res.flightFrames[0].operatorName).toBe('No RF Lock');
+    expect(res.flightFrames[0].mcc).toBe('--');
+    expect(res.flightFrames[0].mnc).toBe('--');
+    expect(res.flightFrames[0].band).toBe('N/A');
   });
 });

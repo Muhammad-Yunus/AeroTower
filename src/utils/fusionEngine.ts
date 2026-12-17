@@ -101,11 +101,14 @@ export function parseDroneSrt(srtText: string): SrtTelemetryPoint[] {
 
     // Extract date/time if embedded (e.g. 2026-12-14 09:41:12,340 or 2026-12-14T09:41:12Z)
     const dtMatch = body.match(/(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)/);
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const srtSec = Math.max(0, Math.floor(startTimeSec));
+    const srtH = String(Math.floor(srtSec / 3600) % 24).padStart(2, '0');
+    const srtM = String(Math.floor((srtSec % 3600) / 60)).padStart(2, '0');
+    const srtS = String(srtSec % 60).padStart(2, '0');
     const scanTimeIso = dtMatch
       ? dtMatch[1].replace(' ', 'T')
-      : `2026-12-14T00:${String(Math.floor(startTimeSec / 60)).padStart(2, '0')}:${String(
-          Math.floor(startTimeSec % 60)
-        ).padStart(2, '0')}Z`;
+      : `${todayUtc}T${srtH}:${srtM}:${srtS}Z`;
     const epochMs = Date.parse(scanTimeIso) || startTimeSec * 1000;
 
     let lat: number | null = null;
@@ -229,14 +232,15 @@ export function parseRfCsvOrJson(
         warnings.push(`JSON item #${idx + 1} skipped (missing valid lat/lon/rsrp).`);
         return;
       }
+      const rawMnc = String(item.mnc ?? '').trim();
       entries.push({
         id: `rf-json-${Date.now()}-${idx}`,
         scan_time: String(item.scan_time || item.timestamp || new Date().toISOString()),
         lat,
         lon,
         altitude: finiteNum(item.altitude ?? item.alt ?? item.alt_msl, 50),
-        mcc: String(item.mcc ?? '510'),
-        mnc: String(item.mnc ?? '10').padStart(2, '0'),
+        mcc: String(item.mcc ?? '').trim(),
+        mnc: rawMnc ? rawMnc.padStart(2, '0') : '',
         operator_name: String(item.operator_name || item.operator || 'Unknown'),
         rat: (String(item.rat || '').toUpperCase().includes('5G') || String(item.rat || '').toUpperCase() === 'NR'
           ? '5G NR'
@@ -307,8 +311,8 @@ export function parseRfCsvOrJson(
     const rawRat = colRat >= 0 ? (cols[colRat] || '').toUpperCase() : 'LTE';
     const rat: RatType = rawRat.includes('5G') || rawRat.includes('NR') ? '5G NR' : 'LTE';
     const arfcn = colArfcn >= 0 ? finiteNum(cols[colArfcn], 0) : 0;
-    const rawMnc = colMnc >= 0 ? (cols[colMnc] || '').trim() : '10';
-    const mnc = rawMnc.length === 1 ? `0${rawMnc}` : rawMnc;
+    const rawMnc = colMnc >= 0 ? (cols[colMnc] || '').trim() : '';
+    const mnc = rawMnc ? (rawMnc.length === 1 ? `0${rawMnc}` : rawMnc) : '';
 
     entries.push({
       id: `rf-csv-${Date.now()}-${i}`,
@@ -316,7 +320,7 @@ export function parseRfCsvOrJson(
       lat,
       lon,
       altitude: colAlt >= 0 ? finiteNum(cols[colAlt], 50) : 50,
-      mcc: colMcc >= 0 && cols[colMcc] ? cols[colMcc] : '510',
+      mcc: colMcc >= 0 && cols[colMcc] ? cols[colMcc].trim() : '',
       mnc,
       operator_name: colOp >= 0 && cols[colOp] ? cols[colOp] : 'Unknown',
       rat,
@@ -723,6 +727,9 @@ export function generateReal3DGaussianSplat(params: {
  * Renders a crisp orthographic 2D projection image from the real 3DGS point cloud
  */
 export function renderSplatPreviewImage(splat: SplatPointCloud, heightMeters: number): string {
+  if (typeof document === 'undefined') {
+    return '';
+  }
   const canvas = document.createElement('canvas');
   canvas.width = 640;
   canvas.height = 480;
@@ -775,6 +782,9 @@ function renderSamAndRfPreviews(params: {
   heightMeters: number;
 }): { samMaskUrl: string; rfHeatmapUrl: string } {
   const { splat, assets, frames, operators, heightMeters } = params;
+  if (typeof document === 'undefined') {
+    return { samMaskUrl: '', rfHeatmapUrl: '' };
+  }
   const maxY = Math.max(8, heightMeters * WORLD_SCALE + 1.5);
 
   // 1. SAM 3.1 Segmentation Mask Preview
@@ -893,6 +903,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
   const effectiveLogs = towerLogs;
 
   // Step 1: Time-Drift & MSL->AGL Sync of .SRT flight frames against RF .CSV entries
+  const fallbackDate = new Date().toISOString().slice(0, 10);
   const sourceSrt: SrtTelemetryPoint[] =
     srtPoints.length > 0
       ? srtPoints
@@ -900,29 +911,35 @@ export function runSam31AutoSegmentationAndFusion(params: {
           index: idx,
           startTimeSec: f.elapsedSec,
           endTimeSec: f.elapsedSec + 2.5,
-          scanTimeIso: `2026-12-14T${f.scanTime}Z`,
-          epochMs: Date.parse(`2026-12-14T${f.scanTime}Z`) || f.elapsedSec * 1000,
+          scanTimeIso: `${fallbackDate}T${f.scanTime}Z`,
+          epochMs: Date.parse(`${fallbackDate}T${f.scanTime}Z`) || f.elapsedSec * 1000,
           lat: f.lat,
           lon: f.lon,
           altitudeMsl: f.altitudeAgl + datumM,
           relAltM: f.altitudeAgl,
         }));
 
-  // Helper to resolve carrier & band from Operators + Bands dictionary
+  // Helper to resolve carrier & band strictly from Operators + Bands dictionary
   const resolveBand = (mcc: string, mnc: string, arfcn: number, rat: RatType) => {
+    const cleanMcc = mcc.trim();
+    const cleanMnc = mnc.trim();
     const op =
-      operators.find((o) => o.mcc === mcc && (o.mnc === mnc || Number(o.mnc) === Number(mnc))) ||
-      operators[0];
-    const band = bands.find(
-      (b) =>
-        (!op || b.operatorId === op.id) &&
-        arfcn >= b.arfcnMin &&
-        arfcn <= b.arfcnMax
-    ) || bands.find((b) => arfcn >= b.arfcnMin && arfcn <= b.arfcnMax);
+      cleanMcc && cleanMnc
+        ? operators.find(
+            (o) =>
+              o.mcc === cleanMcc && (o.mnc === cleanMnc || Number(o.mnc) === Number(cleanMnc))
+          )
+        : undefined;
+    const band =
+      arfcn > 0
+        ? bands.find(
+            (b) => (!op || b.operatorId === op.id) && arfcn >= b.arfcnMin && arfcn <= b.arfcnMax
+          ) || bands.find((b) => arfcn >= b.arfcnMin && arfcn <= b.arfcnMax)
+        : undefined;
     return {
       op,
-      bandName: band?.band || (rat === '5G NR' ? 'n40' : 'B3'),
-      freqLabel: band?.frequencyLabel || (rat === '5G NR' ? '2300 MHz' : '1800 MHz'),
+      bandName: band?.band || (arfcn > 0 ? (rat === '5G NR' ? 'n40' : 'B3') : 'N/A'),
+      freqLabel: band?.frequencyLabel || (arfcn > 0 ? (rat === '5G NR' ? '2300 MHz' : '1800 MHz') : '--'),
     };
   };
 
@@ -1058,7 +1075,7 @@ export function runSam31AutoSegmentationAndFusion(params: {
       azimuth: cluster.azimuth,
       mechanicalTilt: assetType === 'Sectoral Antenna' ? 2.0 : 0.5,
       electricalTilt: assetType === 'Sectoral Antenna' ? 4.0 : 0.0,
-      operatorId: resolved.op?.id || operators[0]?.id || 'op-tsel',
+      operatorId: resolved.op?.id || '',
       rat: rep.rat,
       band: rep.bandHint || resolved.bandName,
       frequencyLabel: resolved.freqLabel,
@@ -1134,10 +1151,19 @@ export function runSam31AutoSegmentationAndFusion(params: {
     }
 
     const op =
-      (matchedRf && operators.find((o) => o.mcc === matchedRf.mcc && o.mnc === matchedRf.mnc)) ||
-      operators.find((o) => o.id === targetAsset?.operatorId) ||
-      operators[0];
+      (matchedRf &&
+        matchedRf.mcc &&
+        matchedRf.mnc &&
+        operators.find(
+          (o) =>
+            o.mcc === matchedRf.mcc &&
+            (o.mnc === matchedRf.mnc || Number(o.mnc) === Number(matchedRf.mnc))
+        )) ||
+      (targetAsset?.operatorId
+        ? operators.find((o) => o.id === targetAsset.operatorId)
+        : undefined);
 
+    const rfMatched = Boolean(matchedRf || targetAsset);
     const resolvedBand = matchedRf
       ? resolveBand(matchedRf.mcc, matchedRf.mnc, matchedRf.arfcn, matchedRf.rat)
       : null;
@@ -1151,6 +1177,20 @@ export function runSam31AutoSegmentationAndFusion(params: {
       ? srt.scanTimeIso.split('T')[1].replace('Z', '').slice(0, 8)
       : srt.scanTimeIso.slice(0, 8);
 
+    const mccVal = rfMatched
+      ? op?.mcc || (matchedRf?.mcc ? matchedRf.mcc : '--')
+      : '--';
+    const mncVal = rfMatched
+      ? op?.mnc || (matchedRf?.mnc ? matchedRf.mnc : '--')
+      : '--';
+    const operatorNameVal = op
+      ? op.name
+      : matchedRf?.operator_name && matchedRf.operator_name !== 'Unknown'
+      ? matchedRf.operator_name
+      : rfMatched
+      ? 'Carrier Unassigned'
+      : 'No RF Lock';
+
     return {
       index: idx,
       scanTime: timePart,
@@ -1160,16 +1200,17 @@ export function runSam31AutoSegmentationAndFusion(params: {
       altitudeAgl: altAgl,
       orbitAngleDeg: Number(local.angleDeg.toFixed(1)),
       orbitRadiusM: Number(Math.max(4.5, Math.min(24, local.radiusM || 9.5)).toFixed(1)),
-      mcc: op?.mcc || '510',
-      mnc: op?.mnc || '10',
-      operatorName: op?.name || 'Telkomsel',
+      rfMatched,
+      mcc: mccVal,
+      mnc: mncVal,
+      operatorName: operatorNameVal,
       rat: matchedRf?.rat || targetAsset?.rat || 'LTE',
-      band: matchedRf?.bandHint || resolvedBand?.bandName || targetAsset?.band || 'B3',
-      arfcn: matchedRf?.arfcn || targetAsset?.arfcn || 1750,
-      pci: matchedRf?.pci || targetAsset?.pci || 304,
-      rsrp: matchedRf?.rsrp ?? targetAsset?.peakRsrp ?? -60.0,
-      rsrq: matchedRf?.rsrq ?? -8.2,
-      sinr: matchedRf?.sinr ?? 18.5,
+      band: matchedRf?.bandHint || resolvedBand?.bandName || targetAsset?.band || 'N/A',
+      arfcn: matchedRf?.arfcn ?? targetAsset?.arfcn ?? 0,
+      pci: matchedRf?.pci ?? targetAsset?.pci ?? 0,
+      rsrp: matchedRf?.rsrp ?? targetAsset?.peakRsrp ?? -120.0,
+      rsrq: matchedRf?.rsrq ?? -20.0,
+      sinr: matchedRf?.sinr ?? 0.0,
       targetAssetId: targetAsset?.id || '',
       framePreviewUrl: vf?.previewUrl,
       gimbalYawDeg: srt.gimbalYawDeg,
@@ -1221,6 +1262,8 @@ export function generateSampleSrtForTower(tower: TowerSite): string {
   const frames = tower.flightFrames;
   const blocks: string[] = [];
 
+  const dateIso = new Date().toISOString().slice(0, 10);
+
   frames.forEach((f, idx) => {
     const startSec = idx * 2;
     const endSec = startSec + 2;
@@ -1232,7 +1275,7 @@ export function generateSampleSrtForTower(tower: TowerSite): string {
     };
     const absAlt = (f.altitudeAgl + tower.groundElevationMsl).toFixed(1);
     const yaw = ((f.orbitAngleDeg + 180) % 360).toFixed(1);
-    const ts = `2026-12-14 ${f.scanTime}`;
+    const ts = `${dateIso} ${f.scanTime}`;
 
     blocks.push(
       `${idx + 1}\n${fmt(startSec)} --> ${fmt(endSec)}\n<font size="28">SrtCnt : ${idx + 1}, DiffTime : 2000ms\n${ts}\n[iso : 100] [shutter : 1/500.0] [fnum : 2.8] [focal_len : 24.0] [latitude: ${f.lat.toFixed(6)}] [longitude: ${f.lon.toFixed(6)}] [rel_alt: ${f.altitudeAgl.toFixed(1)} abs_alt: ${absAlt}] [gb_yaw: ${yaw} gb_pitch: -12.0]</font>`
@@ -1251,11 +1294,12 @@ export function generateSampleRfCsvForTower(
 ): string {
   const header =
     'scan_time,lat,lon,altitude,mcc,mnc,operator_name,rat,freq,band,arfcn,pci,rsrp,rsrq,sinr';
+  const dateIso = new Date().toISOString().slice(0, 10);
 
   const rows = tower.flightFrames.map((f) => {
     const absAlt = (f.altitudeAgl + tower.groundElevationMsl).toFixed(1);
-    const op = operators.find((o) => o.name === f.operatorName) || operators[0];
-    return `2026-12-14T${f.scanTime}Z,${f.lat.toFixed(6)},${f.lon.toFixed(6)},${absAlt},${op?.mcc || f.mcc},${op?.mnc || f.mnc},${op?.name || f.operatorName},${f.rat},${f.band === 'n40' || f.band === 'B40' ? '2300 MHz' : f.band === 'B1' ? '2100 MHz' : f.band === 'B8' ? '900 MHz' : '1800 MHz'},${f.band},${f.arfcn},${f.pci},${f.rsrp},${f.rsrq},${f.sinr}`;
+    const op = operators.find((o) => o.name === f.operatorName);
+    return `${dateIso}T${f.scanTime}Z,${f.lat.toFixed(6)},${f.lon.toFixed(6)},${absAlt},${op?.mcc || f.mcc},${op?.mnc || f.mnc},${op?.name || f.operatorName},${f.rat},${f.band === 'n40' || f.band === 'B40' ? '2300 MHz' : f.band === 'B1' ? '2100 MHz' : f.band === 'B8' ? '900 MHz' : f.band === 'N/A' ? '--' : '1800 MHz'},${f.band},${f.arfcn},${f.pci},${f.rsrp},${f.rsrq},${f.sinr}`;
   });
 
   return [header, ...rows].join('\n');

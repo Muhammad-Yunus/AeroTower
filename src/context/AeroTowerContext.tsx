@@ -60,7 +60,14 @@ export interface FullFusionParams {
 interface AeroTowerContextValue {
   isHydrated: boolean;
   route: AppRoute;
-  navigate: (route: AppRoute, options?: { towerId?: string; pipelineTab?: 'logs' | 'pipeline' }) => void;
+  navigate: (
+    route: AppRoute,
+    options?: { towerId?: string; assetId?: string; pipelineTab?: 'logs' | 'pipeline' }
+  ) => void;
+  pendingFocusAssetId: string | null;
+  clearPendingFocusAsset: () => void;
+  mutationError: string | null;
+  clearMutationError: () => void;
   pipelineTab: 'logs' | 'pipeline';
   setPipelineTab: (tab: 'logs' | 'pipeline') => void;
   towers: TowerSite[];
@@ -386,6 +393,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
   const [colabApiToken, setColabApiToken] = useState<string>('');
   const [auditSnapshots, setAuditSnapshots] = useState<Record<string, AuditSnapshot[]>>({});
+  const [pendingFocusAssetId, setPendingFocusAssetId] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+
+  const clearPendingFocusAsset = useCallback(() => setPendingFocusAssetId(null), []);
+  const clearMutationError = useCallback(() => setMutationError(null), []);
 
   const towersRef = useRef(towers);
   towersRef.current = towers;
@@ -719,6 +731,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             rfHeatmapUrl: meta.rfHeatmapUrl,
             thumbnailUrl: meta.thumbnailUrl,
             framePreviews: meta.framePreviews,
+            hasVideoStream: Boolean(meta.hasVideoStream),
           };
         });
         setTowerMedia(bundles);
@@ -839,10 +852,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const navigate = (
     nextRoute: AppRoute,
-    options?: { towerId?: string; pipelineTab?: 'logs' | 'pipeline' }
+    options?: { towerId?: string; assetId?: string; pipelineTab?: 'logs' | 'pipeline' }
   ) => {
     if (options?.towerId) {
       setSelectedTowerId(options.towerId);
+    }
+    if (options?.assetId) {
+      setPendingFocusAssetId(options.assetId);
     }
     if (options?.pipelineTab) {
       setPipelineTab(options.pipelineTab);
@@ -922,13 +938,17 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addOperator = (op: TelcoOperator) => {
+    setMutationError(null);
     const nextOps = [...operatorsRef.current, op];
     operatorsRef.current = nextOps;
     setOperators(nextOps);
-    void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(op) }).catch(() => undefined);
+    void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(op) }).catch((err) => {
+      setMutationError(err instanceof Error ? err.message : 'Failed to save operator to backend.');
+    });
   };
 
   const updateOperator = (id: string, patch: Partial<TelcoOperator>) => {
+    setMutationError(null);
     let updatedOp: TelcoOperator | null = null;
     const nextOps = operatorsRef.current.map((o) => {
       if (o.id !== id) return o;
@@ -939,29 +959,46 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setOperators(nextOps);
     if (updatedOp) {
       void apiJson('/api/operators', { method: 'POST', body: JSON.stringify(updatedOp) }).catch(
-        () => undefined
+        (err) => {
+          setMutationError(
+            err instanceof Error ? err.message : 'Failed to update operator in backend.'
+          );
+        }
       );
     }
   };
 
   const deleteOperator = (id: string) => {
+    setMutationError(null);
     const nextOps = operatorsRef.current.filter((o) => o.id !== id);
     const nextBands = bandsRef.current.filter((b) => b.operatorId !== id);
     operatorsRef.current = nextOps;
     bandsRef.current = nextBands;
     setOperators(nextOps);
     setBands(nextBands);
-    void apiFetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    void apiFetch(`/api/operators/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      .then((res) => {
+        if (!res.ok) throw new Error(`Delete operator failed (HTTP ${res.status})`);
+      })
+      .catch((err) => {
+        setMutationError(
+          err instanceof Error ? err.message : 'Failed to delete operator from backend.'
+        );
+      });
   };
 
   const addBand = (band: FrequencyBand) => {
+    setMutationError(null);
     const nextBands = [...bandsRef.current, band];
     bandsRef.current = nextBands;
     setBands(nextBands);
-    void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(band) }).catch(() => undefined);
+    void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(band) }).catch((err) => {
+      setMutationError(err instanceof Error ? err.message : 'Failed to save frequency band.');
+    });
   };
 
   const updateBand = (id: string, patch: Partial<FrequencyBand>) => {
+    setMutationError(null);
     let updatedBand: FrequencyBand | null = null;
     const nextBands = bandsRef.current.map((b) => {
       if (b.id !== id) return b;
@@ -972,16 +1009,27 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setBands(nextBands);
     if (updatedBand) {
       void apiJson('/api/bands', { method: 'POST', body: JSON.stringify(updatedBand) }).catch(
-        () => undefined
+        (err) => {
+          setMutationError(
+            err instanceof Error ? err.message : 'Failed to update frequency band.'
+          );
+        }
       );
     }
   };
 
   const deleteBand = (id: string) => {
+    setMutationError(null);
     const nextBands = bandsRef.current.filter((b) => b.id !== id);
     bandsRef.current = nextBands;
     setBands(nextBands);
-    void apiFetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+    void apiFetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      .then((res) => {
+        if (!res.ok) throw new Error(`Delete band failed (HTTP ${res.status})`);
+      })
+      .catch((err) => {
+        setMutationError(err instanceof Error ? err.message : 'Failed to delete frequency band.');
+      });
   };
 
   // Auto-discover operators & bands from real uploaded RF CSV telemetry so a clean SQLite DB needs zero manual pre-seeding
@@ -1586,6 +1634,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         samMaskUrl: data.samMaskUrl,
         rfHeatmapUrl: data.rfHeatmapUrl,
         thumbnailUrl: resolvedThumb,
+        hasVideoStream: Boolean(videoFile),
       };
 
       splatMetaIndex.current[updatedTower.id] = {
@@ -1598,40 +1647,69 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       setTowerMedia((prev) => ({
         ...prev,
-        [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
+        [updatedTower.id]: {
+          ...prev[updatedTower.id],
+          ...bundle,
+          hasVideoStream: Boolean(videoFile) || prev[updatedTower.id]?.hasVideoStream,
+        },
       }));
 
-      await Promise.all([
-        apiJson('/api/towers', { method: 'POST', body: JSON.stringify(updatedTower) }),
-        persistMediaToBackend(bundle, videoFile, onUploadProgress, signal),
-      ]);
+      const uploadedFrameMap = await persistMediaToBackend(
+        bundle,
+        videoFile,
+        onUploadProgress,
+        signal
+      );
+      const syncedFlightFrames = uploadedFrameMap
+        ? updatedTower.flightFrames.map((f) => ({
+            ...f,
+            framePreviewUrl: uploadedFrameMap[String(f.index)] || f.framePreviewUrl,
+          }))
+        : updatedTower.flightFrames;
+
+      const finalSavedTower: TowerSite = {
+        ...updatedTower,
+        flightFrames: syncedFlightFrames,
+      };
+
+      if (uploadedFrameMap) {
+        setTowerMedia((prev) => ({
+          ...prev,
+          [finalSavedTower.id]: {
+            ...prev[finalSavedTower.id],
+            framePreviews: uploadedFrameMap,
+          },
+        }));
+      }
+
+      await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(finalSavedTower) });
 
       // Automatically record an audit snapshot for multi-survey time-series tracking
-      void apiJson(`/api/towers/${encodeURIComponent(updatedTower.id)}/snapshots`, {
+      void apiJson(`/api/towers/${encodeURIComponent(finalSavedTower.id)}/snapshots`, {
         method: 'POST',
         body: JSON.stringify({
-          sourceLabel: updatedTower.lastAuditAt,
-          opnameProgress: updatedTower.opnameProgress,
-          rfVerifiedProgress: updatedTower.rfVerifiedProgress,
+          sourceLabel: finalSavedTower.lastAuditAt,
+          opnameProgress: finalSavedTower.opnameProgress,
+          rfVerifiedProgress: finalSavedTower.rfVerifiedProgress,
           splatPointCount: colabSplat.pointCount,
-          assets: updatedTower.assets,
-          summary: updatedTower.summary,
+          assets: finalSavedTower.assets,
+          summary: finalSavedTower.summary,
         }),
       })
         .then((res) => {
           const snapRes = res as { snapshots?: AuditSnapshot[] };
           if (snapRes.snapshots) {
-            setAuditSnapshots((prev) => ({ ...prev, [updatedTower.id]: snapRes.snapshots! }));
+            setAuditSnapshots((prev) => ({ ...prev, [finalSavedTower.id]: snapRes.snapshots! }));
           }
         })
         .catch(() => undefined);
 
       const nextList = isNewTower
-        ? [updatedTower, ...towersRef.current]
-        : towersRef.current.map((t) => (t.id === updatedTower.id ? updatedTower : t));
+        ? [finalSavedTower, ...towersRef.current]
+        : towersRef.current.map((t) => (t.id === finalSavedTower.id ? finalSavedTower : t));
       towersRef.current = nextList;
       setTowers(nextList);
-      setSelectedTowerId(updatedTower.id);
+      setSelectedTowerId(finalSavedTower.id);
 
       setPipelineConfig((prev) => ({
         ...prev,
@@ -1758,6 +1836,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       samMaskUrl: fusion.samMaskUrl,
       rfHeatmapUrl: fusion.rfHeatmapUrl,
       thumbnailUrl: resolvedThumb,
+      hasVideoStream: Boolean(videoFile),
     };
 
     splatMetaIndex.current[updatedTower.id] = {
@@ -1770,7 +1849,11 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     setTowerMedia((prev) => ({
       ...prev,
-      [updatedTower.id]: { ...prev[updatedTower.id], ...bundle },
+      [updatedTower.id]: {
+        ...prev[updatedTower.id],
+        ...bundle,
+        hasVideoStream: Boolean(videoFile) || prev[updatedTower.id]?.hasVideoStream,
+      },
     }));
 
     const uploadedFrameMap = await persistMediaToBackend(
@@ -1899,6 +1982,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isHydrated,
         route,
         navigate,
+        pendingFocusAssetId,
+        clearPendingFocusAsset,
+        mutationError,
+        clearMutationError,
         pipelineTab,
         setPipelineTab,
         towers,

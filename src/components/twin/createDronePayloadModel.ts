@@ -19,17 +19,19 @@ export interface RfScreenTelemetry {
   arfcn: number;
   rsrp: number;
   sinr: number;
+  rfMatched?: boolean;
 }
 
 function drawRfScreenCanvas(canvas: HTMLCanvasElement, data?: RfScreenTelemetry) {
   const ctx = canvas.getContext('2d')!;
-  const rat = data?.rat || '5G NR';
-  const band = data?.band || 'n40';
-  const pci = data?.pci ?? 304;
-  const arfcn = data?.arfcn ?? 465210;
-  const rsrp = data?.rsrp ?? -58.4;
-  const sinr = data?.sinr ?? 18.2;
-  const op = (data?.operatorName || 'RF SCANNER').toUpperCase().slice(0, 11);
+  const hasLock = Boolean(data && data.rfMatched !== false);
+  const rat = hasLock ? data!.rat || 'LTE' : 'POSE';
+  const band = hasLock ? data!.band || 'N/A' : 'N/A';
+  const pci = hasLock ? data!.pci : 0;
+  const arfcn = hasLock ? data!.arfcn : 0;
+  const rsrp = hasLock ? data!.rsrp : -120;
+  const sinr = hasLock ? data!.sinr : 0;
+  const op = (data?.operatorName || (hasLock ? 'RF SCANNER' : 'NO RF LOCK')).toUpperCase().slice(0, 11);
 
   ctx.fillStyle = '#07111e';
   ctx.fillRect(0, 0, 256, 320);
@@ -37,27 +39,27 @@ function drawRfScreenCanvas(canvas: HTMLCanvasElement, data?: RfScreenTelemetry)
   // Top telemetry header bar
   ctx.fillStyle = '#0f2136';
   ctx.fillRect(0, 0, 256, 36);
-  ctx.fillStyle = '#d9f99d';
+  ctx.fillStyle = hasLock ? '#d9f99d' : '#94a3b8';
   ctx.font = 'bold 13px monospace';
   ctx.fillText(`${op} · ${rat}`, 12, 23);
 
   // Carrier info readout
   ctx.fillStyle = '#38bdf8';
   ctx.font = 'bold 13px monospace';
-  ctx.fillText(`PCI ${pci}  ARFCN ${arfcn}`, 12, 60);
+  ctx.fillText(hasLock ? `PCI ${pci}  ARFCN ${arfcn}` : 'PCI --   ARFCN --', 12, 60);
   ctx.fillStyle = '#94a3b8';
   ctx.font = '12px monospace';
-  ctx.fillText(`BAND ${band} · LIVE RF SYNC`, 12, 79);
+  ctx.fillText(hasLock ? `BAND ${band} · LIVE RF SYNC` : 'NO RF CSV TELEMETRY', 12, 79);
 
   // RSRP highlight card
-  ctx.fillStyle = rsrp >= -62 ? '#0d2b1f' : '#2a1f0b';
+  ctx.fillStyle = !hasLock ? '#111827' : rsrp >= -62 ? '#0d2b1f' : '#2a1f0b';
   ctx.fillRect(12, 92, 232, 46);
-  ctx.strokeStyle = rsrp >= -62 ? '#84cc16' : '#f59e0b';
+  ctx.strokeStyle = !hasLock ? '#475569' : rsrp >= -62 ? '#84cc16' : '#f59e0b';
   ctx.lineWidth = 2;
   ctx.strokeRect(12, 92, 232, 46);
-  ctx.fillStyle = rsrp >= -62 ? '#bef264' : '#fde68a';
-  ctx.font = 'bold 21px monospace';
-  ctx.fillText(`RSRP ${rsrp.toFixed(1)} dBm`, 18, 122);
+  ctx.fillStyle = !hasLock ? '#94a3b8' : rsrp >= -62 ? '#bef264' : '#fde68a';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText(hasLock ? `RSRP ${rsrp.toFixed(1)} dBm` : 'RSRP NO LOCK', 18, 122);
 
   // Live spectrum analyzer grid + peak trace modulated by RSRP/PCI
   ctx.fillStyle = '#09192b';
@@ -77,24 +79,24 @@ function drawRfScreenCanvas(canvas: HTMLCanvasElement, data?: RfScreenTelemetry)
     ctx.stroke();
   }
 
-  const strengthScale = Math.min(1.05, Math.max(0.35, (rsrp + 105) / 55));
+  const strengthScale = hasLock ? Math.min(1.05, Math.max(0.35, (rsrp + 105) / 55)) : 0.14;
   const peakIdx = 4 + (pci % 9);
   const bw = 220 / 19;
   for (let i = 0; i < 19; i++) {
     const dist = Math.abs(i - peakIdx);
-    const lobe = Math.exp(-(dist * dist) / 6.5);
-    const secondary = 0.28 * Math.exp(-Math.pow(i - ((peakIdx + 7) % 19), 2) / 4);
-    const h = Math.round((16 + 84 * (lobe + secondary)) * strengthScale);
+    const lobe = hasLock ? Math.exp(-(dist * dist) / 6.5) : 0.1;
+    const secondary = hasLock ? 0.28 * Math.exp(-Math.pow(i - ((peakIdx + 7) % 19), 2) / 4) : 0.05;
+    const h = Math.round((hasLock ? 16 + 84 * (lobe + secondary) : 10) * strengthScale * (hasLock ? 1 : 2));
     const bx = 18 + i * bw;
     const by = 260 - h;
-    ctx.fillStyle = h > 76 ? '#84cc16' : h > 48 ? '#0078d4' : '#38bdf8';
+    ctx.fillStyle = !hasLock ? '#334155' : h > 76 ? '#84cc16' : h > 48 ? '#0078d4' : '#38bdf8';
     ctx.fillRect(bx, by, bw - 3, h);
   }
 
   // Bottom status footer
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '11px monospace';
-  ctx.fillText(`SINR ${sinr >= 0 ? '+' : ''}${sinr.toFixed(1)} dB   PPK SYNC`, 12, 296);
+  ctx.fillText(hasLock ? `SINR ${sinr >= 0 ? '+' : ''}${sinr.toFixed(1)} dB   PPK SYNC` : 'AWAITING RF SCANNER CSV', 12, 296);
 }
 
 export function updateDroneRfScreen(

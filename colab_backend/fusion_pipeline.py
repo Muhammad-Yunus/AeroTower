@@ -348,6 +348,7 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
             rat_raw = str(item.get("rat", "LTE")).upper()
             rat = "5G NR" if ("5G" in rat_raw or "NR" in rat_raw) else "LTE"
             alt_raw = item.get("altitude", item.get("alt", item.get("alt_msl")))
+            raw_mnc = str(item.get("mnc") or "").strip()
             entries.append(
                 {
                     "id": f"rf-json-{idx}",
@@ -355,8 +356,8 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
                     "lat": lat,
                     "lon": lon,
                     "altitude": _finite_float(alt_raw, 50.0),
-                    "mcc": str(item.get("mcc", "510")),
-                    "mnc": str(item.get("mnc", "10")).zfill(2),
+                    "mcc": str(item.get("mcc") or "").strip(),
+                    "mnc": raw_mnc.zfill(2) if raw_mnc else "",
                     "operator_name": str(item.get("operator_name") or item.get("operator") or "Unknown"),
                     "rat": rat,
                     "freq": str(item.get("freq") or item.get("frequency") or item.get("band") or "Unknown"),
@@ -401,7 +402,8 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
 
         rat_raw = get_col(row, ["rat", "tech", "technology", "radio"], "LTE").upper()
         rat = "5G NR" if ("5G" in rat_raw or "NR" in rat_raw) else "LTE"
-        mnc_val = get_col(row, ["mnc"], "10").zfill(2)
+        raw_mnc = get_col(row, ["mnc"], "").strip()
+        mnc_val = raw_mnc.zfill(2) if raw_mnc else ""
         band_hint = get_col(row, ["band", "lte_band", "nr_band"]) or None
 
         entries.append(
@@ -411,7 +413,7 @@ def parse_rf_csv_or_json(text: str, filename: str) -> Tuple[List[Dict[str, Any]]
                 "lat": lat,
                 "lon": lon,
                 "altitude": _finite_float(get_col(row, ["altitude", "alt", "alt_msl", "altitude_m", "height"]), 50.0),
-                "mcc": get_col(row, ["mcc"], "510"),
+                "mcc": get_col(row, ["mcc"], "").strip(),
                 "mnc": mnc_val,
                 "operator_name": get_col(row, ["operator_name", "operator", "carrier", "telco"], "Unknown"),
                 "rat": rat,
@@ -1039,8 +1041,9 @@ def _render_previews_cv2(
         wy = _finite_float(a.get("heightMeters"), height_meters * 0.5) * WORLD_SCALE
         px = int(240 + (wx * 0.85 + wz * 0.5) * 20)
         py = int(335 - (wy / max_y) * 305)
-        bw = 22 if a["type"] == "MW Dish" else 14
-        bh = 28 if a["type"] == "Sectoral Antenna" else 16
+        asset_type = a.get("type", "Sectoral Antenna")
+        bw = 22 if asset_type == "MW Dish" else 14
+        bh = 28 if asset_type == "Sectoral Antenna" else 16
         cv2.rectangle(img_sam, (px - bw // 2, py - bh // 2), (px + bw // 2, py + bh // 2), bgr, 2)
 
     cv2.putText(
@@ -1126,24 +1129,35 @@ def run_sam31_segmentation_and_rf_fusion(
             return sa.lstrip("0") == sb.lstrip("0")
 
     def resolve_band(mcc: str, mnc: str, arfcn: int, rat: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
-        op = next(
-            (o for o in operators if str(o.get("mcc", "")).strip() == str(mcc).strip() and _mnc_matches(o.get("mnc"), mnc)),
-            operators[0] if operators else None,
+        mcc_s = str(mcc or "").strip()
+        mnc_s = str(mnc or "").strip()
+        op = (
+            next(
+                (o for o in operators if str(o.get("mcc", "")).strip() == mcc_s and _mnc_matches(o.get("mnc"), mnc_s)),
+                None,
+            )
+            if mcc_s and mnc_s
+            else None
         )
-        band = next(
-            (
-                b
-                for b in bands
-                if (not op or b.get("operatorId") == op.get("id"))
-                and b.get("arfcnMin", 0) <= arfcn <= b.get("arfcnMax", 0)
-            ),
-            None,
-        ) or next((b for b in bands if b.get("arfcnMin", 0) <= arfcn <= b.get("arfcnMax", 0)), None)
+        band = (
+            next(
+                (
+                    b
+                    for b in bands
+                    if (not op or b.get("operatorId") == op.get("id"))
+                    and b.get("arfcnMin", 0) <= arfcn <= b.get("arfcnMax", 0)
+                ),
+                None,
+            )
+            or next((b for b in bands if b.get("arfcnMin", 0) <= arfcn <= b.get("arfcnMax", 0)), None)
+            if arfcn > 0
+            else None
+        )
 
         return (
             op,
-            band["band"] if band else ("n40" if rat == "5G NR" else "B3"),
-            band["frequencyLabel"] if band else ("2300 MHz" if rat == "5G NR" else "1800 MHz"),
+            band["band"] if band else ("n40" if rat == "5G NR" else "B3" if arfcn > 0 else "N/A"),
+            band["frequencyLabel"] if band else ("2300 MHz" if rat == "5G NR" else "1800 MHz" if arfcn > 0 else "--"),
         )
 
     ring_step = height_meters / max(1, ring_count + 1)
@@ -1219,7 +1233,7 @@ def run_sam31_segmentation_and_rf_fusion(
                 "azimuth": cl["azimuth"],
                 "mechanicalTilt": 2.0 if asset_type == "Sectoral Antenna" else 0.5,
                 "electricalTilt": 4.0 if asset_type == "Sectoral Antenna" else 0.0,
-                "operatorId": op["id"] if op else "op-tsel",
+                "operatorId": op["id"] if op else "",
                 "rat": rep["rat"],
                 "band": rep.get("bandHint") or band_name,
                 "frequencyLabel": freq_label,
@@ -1288,18 +1302,24 @@ def run_sam31_segmentation_and_rf_fusion(
             )
     elif not pose_points and video_frames:
         n_vf = len(video_frames)
+        today_utc = datetime.now(timezone.utc).date().isoformat()
         for idx, vf in enumerate(video_frames):
             ang = (idx / max(1, n_vf)) * 2.0 * math.pi
             d_lat = (10.0 * math.cos(ang)) / 111132.92
             d_lon = (10.0 * math.sin(ang)) / max(1e-3, 111412.84 * math.cos(math.radians(tower_lat)))
             alt_agl = height_meters * (0.3 + 0.6 * (idx / max(1, n_vf)))
+            t_sec = float(vf.get("timeSec", idx))
+            sec_i = max(0, int(round(t_sec)))
+            hh = (sec_i // 3600) % 24
+            mm = (sec_i % 3600) // 60
+            ss = sec_i % 60
             pose_points.append(
                 {
                     "index": idx,
-                    "startTimeSec": float(vf.get("timeSec", idx)),
-                    "endTimeSec": float(vf.get("timeSec", idx)) + 1.0,
-                    "scanTimeIso": f"2026-12-14T00:00:{idx % 60:02d}Z",
-                    "epochMs": float(idx * 1000.0),
+                    "startTimeSec": t_sec,
+                    "endTimeSec": t_sec + 1.0,
+                    "scanTimeIso": f"{today_utc}T{hh:02d}:{mm:02d}:{ss:02d}Z",
+                    "epochMs": t_sec * 1000.0,
                     "lat": tower_lat + d_lat,
                     "lon": tower_lon + d_lon,
                     "altitudeMsl": alt_agl + datum_m,
@@ -1367,15 +1387,14 @@ def run_sam31_segmentation_and_rf_fusion(
                 (o for o in operators if str(o.get("mcc", "")).strip() == str(matched_rf["mcc"]).strip() and _mnc_matches(o.get("mnc"), matched_rf["mnc"])),
                 None,
             )
-        if not op_obj and target_asset:
+        if not op_obj and target_asset and target_asset.get("operatorId"):
             op_obj = next((o for o in operators if o.get("id") == target_asset.get("operatorId")), None)
-        if not op_obj and operators:
-            op_obj = operators[0]
 
+        rf_matched = bool(matched_rf or target_asset)
         _, b_name, _ = (
             resolve_band(matched_rf["mcc"], matched_rf["mnc"], matched_rf["arfcn"], matched_rf["rat"])
             if matched_rf
-            else (op_obj, "B3", "1800 MHz")
+            else (op_obj, target_asset.get("band", "N/A") if target_asset else "N/A", "--")
         )
         vf = (
             video_frames[min(len(video_frames) - 1, int((idx / max(1, len(pose_points))) * len(video_frames)))]
@@ -1384,6 +1403,18 @@ def run_sam31_segmentation_and_rf_fusion(
         )
         scan_iso = srt["scanTimeIso"]
         time_part = scan_iso.split("T")[1].replace("Z", "")[:8] if "T" in scan_iso else scan_iso[:8]
+
+        mcc_val = (op_obj["mcc"] if op_obj else (matched_rf["mcc"] if matched_rf and matched_rf.get("mcc") else "--")) if rf_matched else "--"
+        mnc_val = (op_obj["mnc"] if op_obj else (matched_rf["mnc"] if matched_rf and matched_rf.get("mnc") else "--")) if rf_matched else "--"
+        op_name_val = (
+            op_obj["name"]
+            if op_obj
+            else (
+                matched_rf["operator_name"]
+                if matched_rf and matched_rf.get("operator_name") and matched_rf.get("operator_name") != "Unknown"
+                else ("Carrier Unassigned" if rf_matched else "No RF Lock")
+            )
+        )
 
         flight_frames.append(
             {
@@ -1395,16 +1426,17 @@ def run_sam31_segmentation_and_rf_fusion(
                 "altitudeAgl": alt_agl,
                 "orbitAngleDeg": round(angle_deg, 1),
                 "orbitRadiusM": round(max(4.5, min(24.0, radius_m or 9.5)), 1),
-                "mcc": op_obj["mcc"] if op_obj else "510",
-                "mnc": op_obj["mnc"] if op_obj else "10",
-                "operatorName": op_obj["name"] if op_obj else "Telkomsel",
+                "rfMatched": rf_matched,
+                "mcc": mcc_val,
+                "mnc": mnc_val,
+                "operatorName": op_name_val,
                 "rat": matched_rf["rat"] if matched_rf else (target_asset["rat"] if target_asset else "LTE"),
                 "band": (matched_rf.get("bandHint") if matched_rf else None) or b_name,
-                "arfcn": matched_rf["arfcn"] if matched_rf else (target_asset["arfcn"] if target_asset else 1750),
-                "pci": matched_rf["pci"] if matched_rf else (target_asset["pci"] if target_asset else 304),
-                "rsrp": matched_rf["rsrp"] if matched_rf else (target_asset["peakRsrp"] if target_asset else -60.0),
-                "rsrq": matched_rf["rsrq"] if matched_rf else -8.2,
-                "sinr": matched_rf["sinr"] if matched_rf else 18.5,
+                "arfcn": matched_rf["arfcn"] if matched_rf else (target_asset["arfcn"] if target_asset else 0),
+                "pci": matched_rf["pci"] if matched_rf else (target_asset["pci"] if target_asset else 0),
+                "rsrp": matched_rf["rsrp"] if matched_rf else (target_asset["peakRsrp"] if target_asset else -120.0),
+                "rsrq": matched_rf["rsrq"] if matched_rf else -20.0,
+                "sinr": matched_rf["sinr"] if matched_rf else 0.0,
                 "targetAssetId": target_asset["id"] if target_asset else "",
                 "framePreviewUrl": vf["previewUrl"] if vf else None,
                 "gimbalYawDeg": srt.get("gimbalYawDeg"),

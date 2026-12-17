@@ -359,8 +359,15 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       videoCtx.fillStyle = '#e2e8f0';
       videoCtx.font = '12px monospace';
       if (frame) {
-        videoCtx.fillText(`${frame.operatorName} · ${frame.rat} ${frame.band}`, 26, 76);
-        videoCtx.fillText(`PCI ${frame.pci} · RSRP ${frame.rsrp.toFixed(1)} dBm`, 26, 98);
+        if (frame.rfMatched === false) {
+          videoCtx.fillStyle = '#38bdf8';
+          videoCtx.fillText('NO RF LOCK · TELEMETRY POSE ONLY', 26, 76);
+          videoCtx.fillStyle = '#e2e8f0';
+          videoCtx.fillText('PCI -- · ARFCN -- · NO RF CSV MATCH', 26, 98);
+        } else {
+          videoCtx.fillText(`${frame.operatorName} · ${frame.rat} ${frame.band}`, 26, 76);
+          videoCtx.fillText(`PCI ${frame.pci} · RSRP ${frame.rsrp.toFixed(1)} dBm`, 26, 98);
+        }
         videoCtx.fillText(
           `ALT ${frame.altitudeAgl.toFixed(1)}m · ORBIT ${frame.orbitAngleDeg.toFixed(0)}°`,
           26,
@@ -842,7 +849,11 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           const r = f.orbitRadiusM * SCALE;
           const pt = new THREE.Vector3(Math.sin(rad) * r, f.altitudeAgl * SCALE, Math.cos(rad) * r);
           curvePts.push(pt);
-          rsrpToColor(f.rsrp, c);
+          if (f.rfMatched === false) {
+            c.setHex(0x38bdf8);
+          } else {
+            rsrpToColor(f.rsrp, c);
+          }
           colorsArr.push(c.r, c.g, c.b);
 
           // Interactive Waypoint Sphere every 3 frames
@@ -1223,6 +1234,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         arfcn: frame.arfcn,
         rsrp: frame.rsrp,
         sinr: frame.sinr,
+        rfMatched: frame.rfMatched,
       });
 
       const rad = THREE.MathUtils.degToRad(frame.orbitAngleDeg);
@@ -1243,10 +1255,12 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
           // Burn subtle live RF telemetry strip on bottom of 3D video plane
           videoCtx.fillStyle = 'rgba(15, 23, 42, 0.72)';
           videoCtx.fillRect(0, 152, 320, 28);
-          videoCtx.fillStyle = '#d9f99d';
+          videoCtx.fillStyle = frame.rfMatched === false ? '#38bdf8' : '#d9f99d';
           videoCtx.font = 'bold 11px monospace';
           videoCtx.fillText(
-            `${frame.operatorName} ${frame.rat} ${frame.band} | PCI ${frame.pci} | RSRP ${frame.rsrp.toFixed(1)} dBm`,
+            frame.rfMatched === false
+              ? `NO RF LOCK · POSE ONLY | ALT ${frame.altitudeAgl.toFixed(1)}m | YAW ${(frame.gimbalYawDeg ?? frame.orbitAngleDeg).toFixed(0)}°`
+              : `${frame.operatorName} ${frame.rat} ${frame.band} | PCI ${frame.pci} | RSRP ${frame.rsrp.toFixed(1)} dBm`,
             8,
             170
           );

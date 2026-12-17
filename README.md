@@ -280,19 +280,13 @@ NODE_ENV=production PORT=3000 npm start
 - Mount persistent storage at `AEROTOWER_DATA_DIR` (defaults to `./data`, holding `aerotower.db` and media) or connect **RustFS** (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`) for stateless container deployments.
 - Set `GMAPS_API_KEY` at build time (`npm run build`), plus `SESSION_SECRET`, `AEROTOWER_API_KEY` (optional), and `CORS_ALLOW_ORIGINS` at runtime.
 
-### Option B: Deploy GPU Backend on Google Colab
+### Option B: Run Full-Stack App + GPU Backend on Google Colab
 
 <a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
 1. Open `colab_backend/AeroTower_Colab_Backend.ipynb` in **Google Colab** and set **Runtime → Change runtime type → T4 GPU**.
-2. Upload the `colab_backend/` directory into `/content/colab_backend/`.
-3. *(Optional)* Configure **Colab Secrets** for `COLAB_API_TOKEN`, `HF_TOKEN` (for gated `facebook/sam2.1-hiera-large`), and `RUSTFS_*` object storage credentials.
-4. Run the notebook cells (or in terminal):
+2. Run the notebook cells to **clone the repository**, install **Node.js 22 + `npm install`**, install **Python GPU dependencies** (`colab_backend/requirements.txt` + `pyngrok`), configure `.env` / **Colab Secrets** (`GMAPS_API_KEY`, `NGROK_AUTHTOKEN`, optional `HF_TOKEN` & `RUSTFS_*`), and build (`npm run build`).
+3. Execute the final launch cell to start both the **FastAPI GPU worker (`127.0.0.1:8000`)** and the **Express full-stack server (`0.0.0.0:3000`, with `/colab-gpu` pre-wired)** exposed behind a single **ngrok HTTPS URL**.
 
-```bash
-cd /content/colab_backend
-pip install -q -r requirements.txt
-python colab_launch.py
-```
+*(If you prefer hosting the Node.js server separately and running only the Python GPU worker in Colab, run `python colab_launch.py` inside `colab_backend/`. See [`colab_backend/README.md`](colab_backend/README.md) for details.)*
 
-5. Copy the generated `https://xxxx.trycloudflare.com` URL (and `COLAB_API_TOKEN` if enabled) into **Settings → Colab GPU Backend** inside Aero Tower. See [`colab_backend/README.md`](colab_backend/README.md) for the complete endpoint reference.

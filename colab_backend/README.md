@@ -14,13 +14,13 @@ Backend Python (**FastAPI + OpenCV + PyTorch + SciPy + SQLite + RustFS S3**) sia
 - `storage_db.py` — Lapisan persistensi SQLite (`towers`, `fusion_jobs`) dan klien S3 `boto3` untuk RustFS.
 - `colab_launch.py` — Launcher satu perintah yang menjalankan `uvicorn` di port `8000` dan membuka tunnel HTTPS publik otomatis via `cloudflared` (tanpa perlu daftar/token) atau `pyngrok` (jika `NGROK_AUTHTOKEN` diset).
 - `.env.example` — Contoh variabel lingkungan (`HF_TOKEN`, `SAM_MODEL_ID`, `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`, `AEROTOWER_DB_PATH`).
-- `AeroTower_Colab_Backend.ipynb` — Notebook Colab siap jalan (membaca **Colab Secrets** secara opsional).
+- `AeroTower_Colab_Backend.ipynb` — Notebook Colab lengkap (*Full-Stack + GPU Runtime*): `git clone`, instalasi Node.js 22 + `npm install`, instalasi dependensi Python GPU, konfigurasi `.env` / Colab Secrets, `npm run build`, menjalankan FastAPI GPU (port `8000`) + Express Full-Stack (`port 3000` dengan proxy `/colab-gpu`), dan mengekspos satu tunnel publik `ngrok`.
 
 ## Cara Deploy Cepat di Google Colab
 1. Buka `AeroTower_Colab_Backend.ipynb` di [Google Colab](https://colab.research.google.com/) dan pilih **Runtime → Change runtime type → T4 GPU**.
-2. *(Opsional)* Tambahkan **Colab Secrets** (ikon kunci di panel kiri Colab) untuk fitur penuh:
-   - `HF_TOKEN` — Token Hugging Face untuk model SAM yang memerlukan akses *gated* (`facebook/sam2.1-hiera-large`).
-   - `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET` — Kredensial bucket RustFS S3-compatible untuk penyimpanan artefak permanen.
-3. Upload file di `colab_backend/` ke `/content/colab_backend/` (atau `git clone` repo ini).
-4. Jalankan sel instalasi & peluncuran pada notebook.
-5. Salin URL publik `https://xxxx.trycloudflare.com` yang tercetak, lalu tempel ke menu **Settings → Colab GPU Backend URL** pada aplikasi Aero Tower.
+2. Jalankan sel **Clone Repo**, **Install Node.js 22 & npm dependencies**, dan **Install Python GPU dependencies**.
+3. Buat `.env` di root repo (isi `GMAPS_API_KEY`, dan opsional `HF_TOKEN`, `COLAB_API_TOKEN`, `RUSTFS_*`) atau simpan di **Colab Secrets** (termasuk `NGROK_AUTHTOKEN`).
+4. Jalankan `npm run build` lalu jalankan sel peluncuran terakhir untuk menyalakan FastAPI GPU (`8000`) + Full-Stack Node (`3000`) + tunnel `ngrok`.
+
+*(Opsional: Jika Anda hanya ingin menjalankan GPU backend Python saja tanpa UI/Node.js di Colab, jalankan `python colab_launch.py` dari folder `colab_backend/`.)*
+

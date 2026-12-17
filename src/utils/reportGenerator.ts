@@ -113,7 +113,7 @@ export function downloadTowerAuditCsv(
       String(asset.azimuth),
       asset.mechanicalTilt.toFixed(1),
       asset.electricalTilt.toFixed(1),
-      op?.name || asset.operatorId,
+      op?.name || asset.operatorId || 'Unassigned',
       op ? `${op.mcc}-${op.mnc}` : '-',
       asset.rat,
       asset.band,
@@ -147,6 +147,7 @@ export function downloadTowerAuditCsv(
     ]);
 
     tower.flightFrames.forEach((f) => {
+      const noRf = f.rfMatched === false;
       rows.push([
         String(f.index + 1),
         f.scanTime,
@@ -155,13 +156,13 @@ export function downloadTowerAuditCsv(
         f.altitudeAgl.toFixed(1),
         f.orbitAngleDeg.toFixed(1),
         f.operatorName,
-        f.rat,
-        f.band,
-        String(f.arfcn),
-        String(f.pci),
-        f.rsrp.toFixed(1),
-        f.rsrq.toFixed(1),
-        f.sinr.toFixed(1),
+        noRf ? '--' : f.rat,
+        noRf ? 'N/A' : f.band,
+        noRf ? '--' : String(f.arfcn),
+        noRf ? '--' : String(f.pci),
+        noRf ? '--' : f.rsrp.toFixed(1),
+        noRf ? '--' : f.rsrq.toFixed(1),
+        noRf ? '--' : f.sinr.toFixed(1),
         f.targetAssetId,
       ]);
     });
@@ -197,7 +198,7 @@ export function buildTowerAuditHtml(
         <td>${escapeHtml(a.type)}</td>
         <td class="mono">R${a.ringNumber} · ${a.heightMeters.toFixed(1)}m</td>
         <td class="mono">${a.azimuth}&deg; (${a.mechanicalTilt.toFixed(1)}&deg;/${a.electricalTilt.toFixed(1)}&deg;)</td>
-        <td>${escapeHtml(op?.name || a.operatorId)}</td>
+        <td>${escapeHtml(op?.name || a.operatorId || 'Unassigned')}</td>
         <td class="mono">${escapeHtml(a.rat)} ${escapeHtml(a.band)}</td>
         <td class="mono">${a.arfcn} / ${a.pci}</td>
         <td class="mono">${a.peakRsrp.toFixed(1)} dBm</td>
@@ -216,8 +217,8 @@ export function buildTowerAuditHtml(
         <td class="mono">${f.lat.toFixed(5)}, ${f.lon.toFixed(5)}</td>
         <td class="mono">${f.altitudeAgl.toFixed(1)}m</td>
         <td>${escapeHtml(f.operatorName)}</td>
-        <td class="mono">${escapeHtml(f.rat)} ${escapeHtml(f.band)}</td>
-        <td class="mono">${f.rsrp.toFixed(1)} dBm / ${f.sinr.toFixed(1)} dB</td>
+        <td class="mono">${f.rfMatched === false ? 'No RF Lock' : `${escapeHtml(f.rat)} ${escapeHtml(f.band)}`}</td>
+        <td class="mono">${f.rfMatched === false ? '--' : `${f.rsrp.toFixed(1)} dBm / ${f.sinr.toFixed(1)} dB`}</td>
         <td class="mono">${escapeHtml(f.targetAssetId)}</td>
       </tr>`
     )
@@ -383,7 +384,7 @@ export function downloadTowerSplatFile(
         index: f.index,
         startTimeSec: f.elapsedSec,
         endTimeSec: f.elapsedSec + 2,
-        scanTimeIso: `2026-12-14T${f.scanTime}Z`,
+        scanTimeIso: `${new Date().toISOString().slice(0, 10)}T${f.scanTime}Z`,
         epochMs: f.elapsedSec * 1000,
         lat: f.lat,
         lon: f.lon,

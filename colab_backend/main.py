@@ -551,7 +551,7 @@ def get_async_job_status(job_id: str) -> Dict[str, Any]:
         entry = ASYNC_JOBS.get(job_id)
         if entry is None:
             raise HTTPException(status_code=404, detail="Async fusion job not found.")
-        return dict(entry)
+        return _sanitize_json(dict(entry))
 
 
 @app.get("/api/fusion/jobs/{job_id}/events", dependencies=[Depends(verify_colab_token)])
@@ -634,28 +634,30 @@ async def process_fusion(
 
     job_id = uuid.uuid4().hex[:12]
     try:
-        return _execute_fusion_pipeline(
-            job_id=job_id,
-            raw_video_bytes=raw_video_bytes,
-            video_filename=video_name,
-            srt_points=srt_points,
-            srt_filename=srt_name,
-            rf_entries=rf_entries,
-            rf_warnings=rf_warnings,
-            tower_id=tower_id,
-            tower_name=tower_name,
-            tower_code=tower_code,
-            tower_region=tower_region,
-            tower_address=tower_address,
-            tower_lat=tower_lat,
-            tower_lon=tower_lon,
-            height_meters=height_meters,
-            ring_count=ring_count,
-            structure_type=structure_type,
-            time_drift_sec=time_drift_sec,
-            datum_m=datum_m,
-            operators=operators,
-            bands=bands,
+        return _sanitize_json(
+            _execute_fusion_pipeline(
+                job_id=job_id,
+                raw_video_bytes=raw_video_bytes,
+                video_filename=video_name,
+                srt_points=srt_points,
+                srt_filename=srt_name,
+                rf_entries=rf_entries,
+                rf_warnings=rf_warnings,
+                tower_id=tower_id,
+                tower_name=tower_name,
+                tower_code=tower_code,
+                tower_region=tower_region,
+                tower_address=tower_address,
+                tower_lat=tower_lat,
+                tower_lon=tower_lon,
+                height_meters=height_meters,
+                ring_count=ring_count,
+                structure_type=structure_type,
+                time_drift_sec=time_drift_sec,
+                datum_m=datum_m,
+                operators=operators,
+                bands=bands,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -663,14 +665,14 @@ async def process_fusion(
 
 @app.get("/api/towers", dependencies=[Depends(verify_colab_token)])
 def get_towers_endpoint() -> Dict[str, Any]:
-    return {"towers": list_towers_with_latest_jobs()}
+    return _sanitize_json({"towers": list_towers_with_latest_jobs()})
 
 
 @app.post("/api/towers", dependencies=[Depends(verify_colab_token)])
 def upsert_tower_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:
         saved = upsert_tower_record(payload)
-        return {"ok": True, **saved}
+        return _sanitize_json({"ok": True, **saved})
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -683,7 +685,7 @@ def delete_tower_endpoint(tower_id: str) -> Dict[str, Any]:
 
 @app.get("/api/jobs", dependencies=[Depends(verify_colab_token)])
 def get_jobs_endpoint(limit: int = 25) -> Dict[str, Any]:
-    return {"jobs": list_fusion_jobs(limit=max(1, min(100, limit)))}
+    return _sanitize_json({"jobs": list_fusion_jobs(limit=max(1, min(100, limit)))})
 
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(verify_colab_token)])
@@ -691,7 +693,7 @@ def get_job_endpoint(job_id: str) -> Dict[str, Any]:
     job = get_fusion_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Fusion job not found.")
-    return job
+    return _sanitize_json(job)
 
 
 @app.get("/api/jobs/{job_id}/cloud.splat", dependencies=[Depends(verify_colab_token)])

@@ -130,7 +130,7 @@ export const GlobalSearchModal: React.FC = () => {
                     key={asset.id}
                     type="button"
                     onClick={() => {
-                      navigate('tower-twin', { towerId: tower.id });
+                      navigate('tower-twin', { towerId: tower.id, assetId: asset.id });
                       setSearchOpen(false);
                     }}
                     className="w-full flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-100 text-left transition-colors cursor-pointer"

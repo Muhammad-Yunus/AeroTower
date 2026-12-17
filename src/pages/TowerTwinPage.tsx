@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   FileText,
+  Film,
   Focus,
   GitCompare,
   Layers,
@@ -43,6 +44,8 @@ export const TowerTwinPage: React.FC = () => {
     towerMedia,
     saveTowerSplat,
     navigate,
+    pendingFocusAssetId,
+    clearPendingFocusAsset,
     auditSnapshots,
     loadSnapshotsForTower,
     createAuditSnapshot,
@@ -69,6 +72,8 @@ export const TowerTwinPage: React.FC = () => {
   const [compareSnapId, setCompareSnapId] = useState<string>('LIVE');
   const [savingSnap, setSavingSnap] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [videoModalOpen, setVideoModalOpen] = useState(false);
+  const [videoStreamError, setVideoStreamError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastLoadedTowerIdRef = useRef<string>('');
@@ -97,6 +102,8 @@ export const TowerTwinPage: React.FC = () => {
       setFrameIndex(Math.min(14, Math.max(0, selectedTower.flightFrames.length - 1)));
       setIsPlaying(false);
       setActionError(null);
+      setVideoModalOpen(false);
+      setVideoStreamError(null);
       void loadSnapshotsForTower(nextId);
       return;
     }
@@ -112,6 +119,17 @@ export const TowerTwinPage: React.FC = () => {
         : Math.min(prev, selectedTower.flightFrames.length - 1)
     );
   }, [selectedTower, loadSnapshotsForTower]);
+
+  // Honor asset deep-link selection from Global Search modal
+  useEffect(() => {
+    if (!selectedTower || !pendingFocusAssetId) return;
+    if (!selectedTower.assets.some((a) => a.id === pendingFocusAssetId)) return;
+    setSelectedAssetId(pendingFocusAssetId);
+    const idx = selectedTower.flightFrames.findIndex((f) => f.targetAssetId === pendingFocusAssetId);
+    if (idx !== -1) setFrameIndex(idx);
+    setPresetSeq((p) => ({ mode: 'focus', seq: p.seq + 1 }));
+    clearPendingFocusAsset();
+  }, [selectedTower, pendingFocusAssetId, clearPendingFocusAsset]);
 
   // Keep baseline/compare snapshot selectors valid when snapshot list updates
   useEffect(() => {
@@ -174,7 +192,7 @@ export const TowerTwinPage: React.FC = () => {
   );
 
   const activeOperator = useMemo(
-    () => operators.find((o) => o.id === activeAsset?.operatorId) || operators[0],
+    () => operators.find((o) => o.id === activeAsset?.operatorId),
     [operators, activeAsset]
   );
 
@@ -402,6 +420,25 @@ export const TowerTwinPage: React.FC = () => {
                 Video FOV
               </button>
 
+              {(activeMedia?.hasVideoStream || selectedTower.videoSourceName) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVideoStreamError(null);
+                    setVideoModalOpen(true);
+                  }}
+                  title={
+                    selectedTower.videoSourceName
+                      ? `Stream uploaded inspection video (${selectedTower.videoSourceName})`
+                      : 'Stream uploaded drone inspection video'
+                  }
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-700 hover:bg-slate-100 flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  Watch Video
+                </button>
+              )}
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -490,29 +527,39 @@ export const TowerTwinPage: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="text-slate-600">
-                        {currentFrame.mcc}-{currentFrame.mnc} {currentFrame.operatorName}
-                      </span>
-                      <span className="text-slate-400">·</span>
-                      <span className="text-slate-900 font-medium">
-                        {currentFrame.rat} {currentFrame.band}
-                      </span>
-                      <span className="text-slate-400">·</span>
-                      <span className="text-slate-600">ARFCN {currentFrame.arfcn}</span>
-                      <span className="text-slate-400">·</span>
-                      <span className="text-slate-600">PCI {currentFrame.pci}</span>
-                      <span className="text-slate-400">·</span>
-                      <span
-                        className={`font-semibold ${
-                          currentFrame.rsrp >= -60
-                            ? 'text-emerald-700'
-                            : currentFrame.rsrp >= -75
-                            ? 'text-[#0078D4]'
-                            : 'text-amber-600'
-                        }`}
-                      >
-                        RSRP {currentFrame.rsrp} dBm
-                      </span>
+                      {currentFrame.rfMatched === false ? (
+                        <span className="inline-flex items-center gap-2 text-sky-700 font-semibold">
+                          <span>No RF Lock · Pose Only</span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-500 font-normal">PCI -- · ARFCN --</span>
+                        </span>
+                      ) : (
+                        <>
+                          <span className="text-slate-600">
+                            {currentFrame.mcc}-{currentFrame.mnc} {currentFrame.operatorName}
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-900 font-medium">
+                            {currentFrame.rat} {currentFrame.band}
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-600">ARFCN {currentFrame.arfcn}</span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-600">PCI {currentFrame.pci}</span>
+                          <span className="text-slate-400">·</span>
+                          <span
+                            className={`font-semibold ${
+                              currentFrame.rsrp >= -60
+                                ? 'text-emerald-700'
+                                : currentFrame.rsrp >= -75
+                                ? 'text-[#0078D4]'
+                                : 'text-amber-600'
+                            }`}
+                          >
+                            RSRP {currentFrame.rsrp} dBm
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -594,9 +641,11 @@ export const TowerTwinPage: React.FC = () => {
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
                     <span
                       className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: activeOperator?.color || '#0078D4' }}
+                      style={{ backgroundColor: activeOperator?.color || '#64748B' }}
                     />
-                    {activeOperator?.name} ({activeOperator?.mcc}-{activeOperator?.mnc})
+                    {activeOperator
+                      ? `${activeOperator.name} (${activeOperator.mcc}-${activeOperator.mnc})`
+                      : 'Unassigned Carrier'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-xs">
@@ -639,36 +688,49 @@ export const TowerTwinPage: React.FC = () => {
                   Active LTE / 5G NR Frequency Bands
                 </p>
                 <div className="grid grid-cols-2 gap-2">
-                  {activeOpBands.slice(0, 4).map((b) => {
-                    const isPrimary = b.band === activeAsset.band;
-                    return (
+                  {activeOpBands.length === 0 ? (
+                    <div className="col-span-2 p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-[11px] text-slate-500 flex items-center justify-between gap-2">
+                      <span>No bands linked to this carrier yet.</span>
                       <button
-                        key={b.id}
                         type="button"
-                        onClick={() =>
-                          updateTowerAsset(selectedTower.id, activeAsset.id, {
-                            band: b.band,
-                            rat: b.rat,
-                            frequencyLabel: b.frequencyLabel,
-                            arfcn: Math.round((b.arfcnMin + b.arfcnMax) / 2),
-                          })
-                        }
-                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                          isPrimary
-                            ? 'bg-[#D9F99D]/55 border-[#84CC16] text-slate-900'
-                            : 'bg-white border-black/[0.07] hover:border-slate-300 text-slate-700'
-                        }`}
+                        onClick={() => navigate('operators')}
+                        className="text-[#0078D4] font-semibold hover:underline shrink-0 cursor-pointer"
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold">{b.band}</span>
-                          <span className="text-[10px] font-mono text-slate-500">{b.rat}</span>
-                        </div>
-                        <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                          {b.frequencyLabel}
-                        </p>
+                        Registry →
                       </button>
-                    );
-                  })}
+                    </div>
+                  ) : (
+                    activeOpBands.slice(0, 4).map((b) => {
+                      const isPrimary = b.band === activeAsset.band;
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() =>
+                            updateTowerAsset(selectedTower.id, activeAsset.id, {
+                              band: b.band,
+                              rat: b.rat,
+                              frequencyLabel: b.frequencyLabel,
+                              arfcn: Math.round((b.arfcnMin + b.arfcnMax) / 2),
+                            })
+                          }
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            isPrimary
+                              ? 'bg-[#D9F99D]/55 border-[#84CC16] text-slate-900'
+                              : 'bg-white border-black/[0.07] hover:border-slate-300 text-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-semibold">{b.band}</span>
+                            <span className="text-[10px] font-mono text-slate-500">{b.rat}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                            {b.frequencyLabel}
+                          </p>
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
@@ -677,12 +739,14 @@ export const TowerTwinPage: React.FC = () => {
                 <div>
                   <p className="text-[11px] text-slate-300">Peak Airborne RSRP</p>
                   <p className="text-lg font-mono font-semibold tabular-nums">
-                    {activeAsset.peakRsrp} dBm
+                    {activeAsset.band === 'Pending RF' && activeAsset.pci === 0 && activeAsset.peakRsrp <= -115
+                      ? 'No RF Lock'
+                      : `${activeAsset.peakRsrp} dBm`}
                   </p>
                 </div>
                 <div className="text-right font-mono text-[11px] text-slate-300 tabular-nums">
-                  <p>PCI {activeAsset.pci}</p>
-                  <p>ARFCN {activeAsset.arfcn}</p>
+                  <p>PCI {activeAsset.band === 'Pending RF' && activeAsset.pci === 0 ? '--' : activeAsset.pci}</p>
+                  <p>ARFCN {activeAsset.band === 'Pending RF' && activeAsset.arfcn === 0 ? '--' : activeAsset.arfcn}</p>
                 </div>
               </div>
             </div>
@@ -1072,13 +1136,21 @@ export const TowerTwinPage: React.FC = () => {
                     type="button"
                     onClick={async () => {
                       setSavingSnap(true);
-                      await createAuditSnapshot(selectedTower.id, 'Baseline Survey');
-                      setSavingSnap(false);
+                      setActionError(null);
+                      try {
+                        await createAuditSnapshot(selectedTower.id, 'Baseline Survey');
+                      } catch (err) {
+                        setActionError(
+                          err instanceof Error ? err.message : 'Failed to save baseline snapshot.'
+                        );
+                      } finally {
+                        setSavingSnap(false);
+                      }
                     }}
                     disabled={savingSnap}
-                    className="px-4 py-2 rounded-xl bg-[#0078D4] hover:bg-[#006abc] text-white text-xs font-semibold cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-[#0078D4] hover:bg-[#006abc] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    Save Baseline Snapshot Now
+                    {savingSnap ? 'Saving...' : 'Save Baseline Snapshot Now'}
                   </button>
                 </div>
               ) : (
@@ -1239,6 +1311,59 @@ export const TowerTwinPage: React.FC = () => {
                     </>
                   )}
                 </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DRONE VIDEO STREAM MODAL (HTTP 206 BYTE-RANGE PLAYBACK) */}
+      {videoModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setVideoModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl rounded-2xl bg-white border border-black/[0.1] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-black/[0.07] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 truncate">
+                  Drone Inspection Video · {selectedTower.code}
+                </h2>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {selectedTower.videoSourceName || 'Uploaded flight recording'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVideoModalOpen(false)}
+                aria-label="Close video player"
+                className="w-8 h-8 rounded-xl border border-black/[0.08] hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-950 aspect-video w-full flex items-center justify-center relative">
+              {videoStreamError ? (
+                <div className="p-6 text-center space-y-2 max-w-md">
+                  <p className="text-xs font-semibold text-white">Video Stream Unavailable</p>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">{videoStreamError}</p>
+                </div>
+              ) : (
+                <video
+                  controls
+                  autoPlay
+                  playsInline
+                  className="w-full h-full object-contain"
+                  src={`/api/towers/${encodeURIComponent(selectedTower.id)}/video`}
+                  onError={() =>
+                    setVideoStreamError(
+                      'No persisted video binary was found on the server for this site. Re-upload the .MP4/.MOV file in the Fusion Pipeline to enable HTTP Byte-Range playback.'
+                    )
+                  }
+                />
               )}
             </div>
           </div>

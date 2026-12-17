@@ -1,5 +1,8 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
@@ -167,6 +170,12 @@ ensureColumn('tower_media', 'rustfs_video_key', "TEXT DEFAULT ''");
 ensureColumn('tower_media', 'video_path', "TEXT DEFAULT ''");
 ensureColumn('tower_media', 'frame_keys_json', "TEXT NOT NULL DEFAULT '{}'");
 
+const ENV_COLAB_BACKEND_URL = process.env.COLAB_BACKEND_URL?.trim() || '';
+
+function getColabLocalTargetUrl(): string {
+  return (process.env.COLAB_LOCAL_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+}
+
 const DEFAULT_PIPELINE_CONFIG = {
   timeDriftOffsetSec: -1.5,
   groundElevationDatumM: 6,
@@ -174,8 +183,8 @@ const DEFAULT_PIPELINE_CONFIG = {
   lastFusionRunAt: null,
   lastMatchedCount: 0,
   lastSplatCount: 0,
-  colabBackendUrl: '',
-  useColabBackend: false,
+  colabBackendUrl: ENV_COLAB_BACKEND_URL,
+  useColabBackend: Boolean(ENV_COLAB_BACKEND_URL),
 };
 
 const DEFAULT_PROFILE = {
@@ -615,9 +624,22 @@ function getSettingsRow() {
   }
   const parsedCfg = safeJsonParse<Record<string, unknown>>(row.pipeline_config_json, {});
   const parsedProfile = safeJsonParse<Record<string, unknown>>(row.profile_json, {});
+  const hasStoredColabUrl =
+    typeof parsedCfg.colabBackendUrl === 'string' && parsedCfg.colabBackendUrl.trim().length > 0;
   return {
     selectedTowerId: row.selected_tower_id || '',
-    pipelineConfig: { ...DEFAULT_PIPELINE_CONFIG, ...parsedCfg },
+    pipelineConfig: {
+      ...DEFAULT_PIPELINE_CONFIG,
+      ...parsedCfg,
+      colabBackendUrl: hasStoredColabUrl
+        ? parsedCfg.colabBackendUrl
+        : DEFAULT_PIPELINE_CONFIG.colabBackendUrl,
+      useColabBackend:
+        typeof parsedCfg.useColabBackend === 'boolean' &&
+        !(ENV_COLAB_BACKEND_URL && !hasStoredColabUrl)
+          ? parsedCfg.useColabBackend
+          : DEFAULT_PIPELINE_CONFIG.useColabBackend,
+    },
     profile: { ...DEFAULT_PROFILE, ...parsedProfile },
   };
 }
@@ -865,9 +887,74 @@ function cleanupTempFiles(files: Express.Multer.File[]) {
   }
 }
 
+function createColabProxyMiddleware() {
+  return (req: Request, res: Response) => {
+    const rawTarget = getColabLocalTargetUrl();
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(rawTarget);
+    } catch {
+      return res.status(500).json({ error: 'Invalid server COLAB_LOCAL_URL configuration' });
+    }
+
+    const basePath = targetUrl.pathname.replace(/\/+$/, '');
+    const upstreamPath = `${basePath}${req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`}`;
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    delete headers.connection;
+    headers.host = targetUrl.host;
+    headers['x-forwarded-host'] = req.headers.host || '';
+    headers['x-forwarded-proto'] = req.protocol;
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const proxyReq = transport.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+        method: req.method,
+        path: upstreamPath,
+        headers,
+      },
+      (proxyRes) => {
+        res.status(proxyRes.statusCode || 502);
+        for (const [key, value] of Object.entries(proxyRes.headers)) {
+          if (value !== undefined && key.toLowerCase() !== 'transfer-encoding') {
+            res.setHeader(key, value);
+          }
+        }
+        res.flushHeaders?.();
+        proxyRes.pipe(res);
+      }
+    );
+
+    proxyReq.setTimeout(0);
+    proxyReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: `Local Colab GPU service unreachable at ${rawTarget}: ${err.message}`,
+        });
+      } else {
+        res.end();
+      }
+    });
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        proxyReq.destroy();
+      }
+    });
+
+    req.pipe(proxyReq);
+  };
+}
+
 async function buildExpressApp() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Mount raw streaming reverse-proxy to local Colab GPU FastAPI before JSON body parsing
+  app.use('/colab-gpu', createColabProxyMiddleware());
+
   app.use(express.json({ limit: '16mb' }));
 
   // Health & Storage Checks
@@ -988,15 +1075,18 @@ async function buildExpressApp() {
     let nextPipelineConfig = current.pipelineConfig;
     if (body.pipelineConfig && typeof body.pipelineConfig === 'object') {
       const rawCfg = body.pipelineConfig as Record<string, unknown>;
-      // Validate colabBackendUrl protocol if provided
+      // Validate colabBackendUrl protocol if provided (or allow built-in '/colab-gpu' proxy path)
       if (typeof rawCfg.colabBackendUrl === 'string' && rawCfg.colabBackendUrl.trim()) {
-        try {
-          const parsed = new URL(rawCfg.colabBackendUrl.trim());
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-            return res.status(400).json({ error: 'Colab backend URL must use http:// or https://' });
+        const trimmedUrl = rawCfg.colabBackendUrl.trim();
+        if (trimmedUrl !== '/colab-gpu') {
+          try {
+            const parsed = new URL(trimmedUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              return res.status(400).json({ error: 'Colab backend URL must use http:// or https://' });
+            }
+          } catch {
+            return res.status(400).json({ error: 'Invalid Colab backend URL format' });
           }
-        } catch {
-          return res.status(400).json({ error: 'Invalid Colab backend URL format' });
         }
       }
       nextPipelineConfig = { ...current.pipelineConfig, ...rawCfg };

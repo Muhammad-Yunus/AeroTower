@@ -380,7 +380,11 @@ export const GisDashboardPage: React.FC = () => {
             <span className="text-2xl font-semibold text-slate-900 tabular-nums">
               {metrics.activeOperators} Telcos
             </span>
-            <span className="text-[11px] text-[#0078D4] font-medium">MCC 510</span>
+            <span className="text-[11px] text-[#0078D4] font-medium truncate max-w-[92px]">
+              {operators.length > 0
+                ? `MCC ${Array.from(new Set(operators.map((o) => o.mcc).filter(Boolean))).join(', ') || '--'}`
+                : 'No MCC'}
+            </span>
           </div>
         </div>
 

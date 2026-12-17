@@ -14,6 +14,8 @@ export const OperatorsRegistryPage: React.FC = () => {
     addBand,
     updateBand,
     deleteBand,
+    mutationError,
+    clearMutationError,
   } = useAeroTower();
 
   const [selectedOpFilter, setSelectedOpFilter] = useState<string>('all');
@@ -22,6 +24,7 @@ export const OperatorsRegistryPage: React.FC = () => {
 
   const [bandModal, setBandModal] = useState<FrequencyBand | null>(null);
   const [isNewBand, setIsNewBand] = useState(false);
+  const [bandFormError, setBandFormError] = useState<string | null>(null);
 
   const operatorStats = useMemo(() => {
     const map = new Map<string, { sites: number; antennas: number }>();
@@ -77,10 +80,12 @@ export const OperatorsRegistryPage: React.FC = () => {
   };
 
   const openCreateBand = () => {
+    if (operators.length === 0) return;
+    setBandFormError(null);
     setIsNewBand(true);
     setBandModal({
       id: `band-${Date.now()}`,
-      operatorId: operators[0]?.id || '',
+      operatorId: operators[0].id,
       rat: 'LTE',
       band: 'B3',
       frequencyLabel: '1800 MHz',
@@ -93,6 +98,7 @@ export const OperatorsRegistryPage: React.FC = () => {
   };
 
   const openEditBand = (b: FrequencyBand) => {
+    setBandFormError(null);
     setIsNewBand(false);
     setBandModal({ ...b });
   };
@@ -107,7 +113,12 @@ export const OperatorsRegistryPage: React.FC = () => {
 
   const saveBand = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bandModal || !bandModal.band.trim()) return;
+    if (!bandModal || !bandModal.band.trim() || !bandModal.operatorId) return;
+    if (bandModal.arfcnMin > bandModal.arfcnMax) {
+      setBandFormError('ARFCN Min must be less than or equal to ARFCN Max.');
+      return;
+    }
+    setBandFormError(null);
     const layout = computeSpectrumLayout(bandModal.frequencyLabel, bandModal.bandwidthMhz);
     const updatedBand: FrequencyBand = { ...bandModal, ...layout };
     if (isNewBand) addBand(updatedBand);
@@ -125,6 +136,20 @@ export const OperatorsRegistryPage: React.FC = () => {
           MCC-MNC tenant master and EARFCN / NR-ARFCN spectrum dictionary used to decode airborne RF scanner logs
         </p>
       </div>
+
+      {mutationError && (
+        <div className="mb-4 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-3">
+          <span>{mutationError}</span>
+          <button
+            type="button"
+            onClick={clearMutationError}
+            aria-label="Dismiss error"
+            className="p-0.5 rounded hover:bg-red-100 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* TWO-COLUMN FLUENT MANAGEMENT LAYOUT */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -161,6 +186,13 @@ export const OperatorsRegistryPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                {operators.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-8 px-4 text-center text-xs text-slate-500">
+                      No operators registered yet. Add one manually or upload an RF scanner .CSV/.JSON to auto-discover MCC-MNC carriers.
+                    </td>
+                  </tr>
+                )}
                 {operators.map((op) => {
                   const stats = operatorStats.get(op.id) || { sites: 0, antennas: 0 };
                   const isFiltered = selectedOpFilter === op.id;
@@ -256,7 +288,13 @@ export const OperatorsRegistryPage: React.FC = () => {
               <button
                 type="button"
                 onClick={openCreateBand}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#0078D4] text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                disabled={operators.length === 0}
+                title={
+                  operators.length === 0
+                    ? 'Register at least one Telco Operator before adding bands'
+                    : 'Add frequency band'
+                }
+                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#0078D4] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Add Band
@@ -278,6 +316,15 @@ export const OperatorsRegistryPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                {filteredBands.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-8 px-4 text-center text-xs text-slate-500">
+                      {operators.length === 0
+                        ? 'Register a cellular carrier on the left first, then map its EARFCN / NR-ARFCN bands here.'
+                        : 'No frequency bands registered for this filter yet.'}
+                    </td>
+                  </tr>
+                )}
                 {filteredBands.map((b) => {
                   const op = operators.find((o) => o.id === b.operatorId);
                   return (
@@ -370,15 +417,27 @@ export const OperatorsRegistryPage: React.FC = () => {
             </div>
 
             <div className="space-y-3">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Operator Name</label>
-                <input
-                  required
-                  value={opModal.name}
-                  onChange={(e) => setOpModal({ ...opModal, name: e.target.value })}
-                  placeholder="e.g. Hutchison 3"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                />
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Operator Name</label>
+                  <input
+                    required
+                    value={opModal.name}
+                    onChange={(e) => setOpModal({ ...opModal, name: e.target.value })}
+                    placeholder="e.g. Hutchison 3"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Short Code</label>
+                  <input
+                    value={opModal.shortCode}
+                    onChange={(e) => setOpModal({ ...opModal, shortCode: e.target.value })}
+                    placeholder="TRI"
+                    maxLength={8}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono uppercase"
+                  />
+                </div>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
@@ -553,6 +612,10 @@ export const OperatorsRegistryPage: React.FC = () => {
                   />
                 </div>
               </div>
+
+              {bandFormError && (
+                <p className="text-[11px] font-medium text-red-600">{bandFormError}</p>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-1">

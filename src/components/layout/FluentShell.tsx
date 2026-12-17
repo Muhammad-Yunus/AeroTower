@@ -158,13 +158,17 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     if (!base) {
       setHealthResult({
         status: 'error',
-        detail: 'Enter a Colab HTTPS URL first (e.g. https://xxxx.trycloudflare.com).',
+        detail: 'Enter a Colab URL first (e.g. /colab-gpu or https://xxxx.trycloudflare.com).',
       });
       return;
     }
     setHealthResult({ status: 'checking', detail: `Checking ${base}/health...` });
     try {
-      const res = await fetch(`${base}/health`, { method: 'GET' });
+      const headers: Record<string, string> = {};
+      if (colabApiToken.trim()) {
+        headers.Authorization = `Bearer ${colabApiToken.trim()}`;
+      }
+      const res = await fetch(`${base}/health`, { method: 'GET', headers });
       if (!res.ok) {
         setHealthResult({ status: 'error', detail: `HTTP ${res.status} ${res.statusText}` });
         return;
@@ -343,7 +347,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
 
                   <div className="flex gap-1.5">
                     <input
-                      type="url"
+                      type="text"
                       value={pipelineConfig.colabBackendUrl || ''}
                       onChange={(e) => {
                         setHealthResult({ status: 'idle', detail: '' });
@@ -352,7 +356,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                           colabBackendUrl: e.target.value,
                         }));
                       }}
-                      placeholder="https://xxxx.trycloudflare.com"
+                      placeholder="/colab-gpu or https://xxxx.trycloudflare.com"
                       aria-label="Colab Backend URL"
                       className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
                     />

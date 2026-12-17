@@ -311,4 +311,61 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     });
     expect(clearOk.status).toBe(200);
   });
+
+  it('proxies /colab-gpu/* to COLAB_LOCAL_URL and accepts /colab-gpu in /api/config while rejecting non-http schemes', async () => {
+    const authHeaders = { Authorization: `Bearer ${authToken}` };
+
+    const mockColab = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', device: 'cuda:0', authEcho: req.headers.authorization || '' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: 'not found' }));
+    });
+
+    await new Promise<void>((resolve) => mockColab.listen(0, '127.0.0.1', resolve));
+    const addr = mockColab.address();
+    const prevColabLocal = process.env.COLAB_LOCAL_URL;
+    if (addr && typeof addr === 'object') {
+      process.env.COLAB_LOCAL_URL = `http://127.0.0.1:${addr.port}`;
+    }
+
+    try {
+      const proxyRes = await fetch(`${baseUrl}/colab-gpu/health`, {
+        headers: { Authorization: 'Bearer colab-secret-token' },
+      });
+      expect(proxyRes.status).toBe(200);
+      const proxyJson = (await proxyRes.json()) as { status: string; device: string; authEcho: string };
+      expect(proxyJson.status).toBe('ok');
+      expect(proxyJson.device).toBe('cuda:0');
+      expect(proxyJson.authEcho).toBe('Bearer colab-secret-token');
+
+      const cfgValid = await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pipelineConfig: { useColabBackend: true, colabBackendUrl: '/colab-gpu' },
+        }),
+      });
+      expect(cfgValid.status).toBe(200);
+
+      const cfgInvalid = await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pipelineConfig: { useColabBackend: true, colabBackendUrl: 'ftp://bad.example.com' },
+        }),
+      });
+      expect(cfgInvalid.status).toBe(400);
+    } finally {
+      if (prevColabLocal === undefined) {
+        delete process.env.COLAB_LOCAL_URL;
+      } else {
+        process.env.COLAB_LOCAL_URL = prevColabLocal;
+      }
+      await new Promise<void>((resolve) => mockColab.close(() => resolve()));
+    }
+  });
 });
