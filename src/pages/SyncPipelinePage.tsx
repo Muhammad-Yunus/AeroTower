@@ -34,10 +34,12 @@ import {
 } from '../types/aerotower';
 import {
   RF_CSV_SCHEMA,
+  formatVideoSizeLabel,
   generateSampleRfCsvForTower,
   generateSampleSrtForTower,
   parseDroneSrt,
   parseRfCsvOrJson,
+  validateVideoUploadFile,
 } from '../utils/fusionEngine';
 import {
   downloadTowerAuditCsv,
@@ -156,6 +158,7 @@ export const SyncPipelinePage: React.FC = () => {
     executeFullFusionPipeline,
     cancelColabFusionJob,
     colabApiToken,
+    maxVideoUploadMb,
     navigate,
   } = useAeroTower();
 
@@ -321,9 +324,17 @@ export const SyncPipelinePage: React.FC = () => {
   const handleUploadVideoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const err = validateVideoUploadFile(file, maxVideoUploadMb);
+    if (err) {
+      setFusionError(err);
+      setTagNotice(err);
+      e.target.value = '';
+      return;
+    }
+    setFusionError(null);
     setVideoFile(file);
     setTagNotice(
-      `Loaded drone inspection video "${file.name}" (${(file.size / (1024 * 1024)).toFixed(1)} MB) for 3DGS frame extraction.`
+      `Loaded drone inspection video "${file.name}" (${formatVideoSizeLabel(file.size)}) for 3DGS frame extraction.`
     );
     e.target.value = '';
   };
@@ -1314,7 +1325,9 @@ export const SyncPipelinePage: React.FC = () => {
                         {videoFile ? videoFile.name : 'Drone Video (.MP4 / .MOV / .WEBM)'}
                       </span>
                       <span className="text-[10px] font-mono text-slate-500 shrink-0 ml-2">
-                        {videoFile ? `${(videoFile.size / (1024 * 1024)).toFixed(1)} MB` : 'Select'}
+                        {videoFile
+                          ? formatVideoSizeLabel(videoFile.size)
+                          : `Max ${formatVideoSizeLabel(maxVideoUploadMb * 1024 * 1024)}`}
                       </span>
                     </button>
                     {videoFile && (

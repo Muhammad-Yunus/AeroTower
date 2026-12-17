@@ -22,7 +22,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_DIR not in sys.path:
@@ -118,10 +118,84 @@ JOB_CACHE: "OrderedDict[str, Dict[str, bytes]]" = OrderedDict()
 CACHE_LOCK = threading.Lock()
 MAX_CACHED_JOBS = 12
 
+# Large Drone Video Upload Guards (chunked disk spooling, never buffered whole in RAM)
+MAX_VIDEO_UPLOAD_MB = max(256, int(os.environ.get("MAX_VIDEO_UPLOAD_MB", "1536")))
+MAX_VIDEO_UPLOAD_BYTES = MAX_VIDEO_UPLOAD_MB * 1024 * 1024
+VIDEO_SPOOL_CHUNK_BYTES = 4 * 1024 * 1024
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"}
+
 # Async Job Queue State
 ASYNC_JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 ASYNC_LOCK = threading.Lock()
 JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aerotower-3dgs")
+
+
+def _sanitize_video_extension(filename: Optional[str]) -> str:
+    ext = os.path.splitext(filename or "")[1].lower()
+    return ext if ext in ALLOWED_VIDEO_EXTENSIONS else ".mp4"
+
+
+def _cleanup_temp_path(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+async def _spool_upload_to_tempfile(
+    upload: Optional[UploadFile],
+    *,
+    max_bytes: int = MAX_VIDEO_UPLOAD_BYTES,
+) -> Tuple[Optional[str], Optional[str], int]:
+    """Streams UploadFile in 4 MB chunks directly to disk to prevent OOM on 0.5 GB–1 GB+ drone videos."""
+    if upload is None:
+        return None, None, 0
+
+    raw_name = os.path.basename(upload.filename or "drone.mp4") or "drone.mp4"
+    ext = _sanitize_video_extension(raw_name)
+    tmp = tempfile.NamedTemporaryFile(delete=False, prefix="aerotower_vid_", suffix=ext)
+    tmp_path = tmp.name
+    total_bytes = 0
+
+    try:
+        while True:
+            chunk = await upload.read(VIDEO_SPOOL_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                tmp.close()
+                _cleanup_temp_path(tmp_path)
+                max_mb = max(1, max_bytes // (1024 * 1024))
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded drone video exceeds the {max_mb} MB limit.",
+                )
+            tmp.write(chunk)
+        tmp.close()
+    except HTTPException:
+        raise
+    except Exception:
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        _cleanup_temp_path(tmp_path)
+        raise
+    finally:
+        try:
+            await upload.close()
+        except Exception:
+            pass
+
+    if total_bytes == 0:
+        _cleanup_temp_path(tmp_path)
+        return None, None, 0
+
+    return tmp_path, raw_name, total_bytes
 
 
 def _store_job_cloud(job_id: str, splat_bytes: bytes, ply_bytes: bytes) -> None:
@@ -178,7 +252,8 @@ def _update_async_job(
 def _execute_fusion_pipeline(
     *,
     job_id: str,
-    raw_video_bytes: Optional[bytes],
+    raw_video_bytes: Optional[bytes] = None,
+    video_path: Optional[str] = None,
     video_filename: Optional[str],
     srt_points: List[Dict[str, Any]],
     srt_filename: Optional[str],
@@ -200,7 +275,8 @@ def _execute_fusion_pipeline(
     bands: List[Dict[str, Any]],
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    if not srt_points and not rf_entries and not raw_video_bytes:
+    has_video_input = bool((video_path and os.path.exists(video_path)) or raw_video_bytes)
+    if not srt_points and not rf_entries and not has_video_input:
         raise ValueError("Upload at least one scan file (video, .srt, or rf_csv).")
 
     gps_pool = srt_points if srt_points else rf_entries
@@ -215,18 +291,21 @@ def _execute_fusion_pipeline(
         raise ValueError("Invalid tower_lat / tower_lon coordinates.")
 
     video_frames: List[Dict[str, Any]] = []
-    if raw_video_bytes:
+    if video_path and os.path.exists(video_path):
         if progress_cb:
             progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
-        suffix = os.path.splitext(video_filename or "drone.mp4")[1] or ".mp4"
+        video_frames = extract_video_frames_and_optical_flow(video_path, srt_points)
+    elif raw_video_bytes:
+        if progress_cb:
+            progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
+        suffix = _sanitize_video_extension(video_filename)
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(raw_video_bytes)
             tmp_path = tmp.name
         try:
             video_frames = extract_video_frames_and_optical_flow(tmp_path, srt_points)
         finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            _cleanup_temp_path(tmp_path)
     elif progress_cb:
         progress_cb(1, 24, "Aligning .SRT telemetry poses & airborne RF logs...")
 
@@ -311,6 +390,7 @@ def _execute_fusion_pipeline(
             "rfHeatmapUrl": fusion.get("rfHeatmapUrl"),
         },
         video_bytes=raw_video_bytes,
+        video_path=video_path,
         video_filename=video_filename,
     )
 
@@ -359,6 +439,7 @@ def health() -> Dict[str, Any]:
         "rustfs": RUSTFS.check_health(),
         "authRequired": bool(os.environ.get("COLAB_API_TOKEN", "").strip()),
         "cachedJobs": cached_count,
+        "maxVideoUploadMb": MAX_VIDEO_UPLOAD_MB,
     }
 
 
@@ -409,6 +490,14 @@ async def enqueue_fusion_job(
     operators_json: str = Form(default="[]"),
     bands_json: str = Form(default="[]"),
 ) -> Dict[str, Any]:
+    try:
+        operators = json.loads(operators_json) if operators_json else []
+        bands = json.loads(bands_json) if bands_json else []
+        if not isinstance(operators, list) or not isinstance(bands, list):
+            raise ValueError("operators_json and bands_json must be JSON arrays")
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+
     srt_points: List[Dict[str, Any]] = []
     srt_name = srt.filename if srt is not None else None
     if srt is not None:
@@ -424,26 +513,14 @@ async def enqueue_fusion_job(
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid RF log file: {exc}") from exc
 
-    raw_video_bytes: Optional[bytes] = None
-    video_name: Optional[str] = None
-    if video is not None:
-        raw_video_bytes = await video.read()
-        if raw_video_bytes:
-            video_name = video.filename or "drone.mp4"
+    video_temp_path, video_name, _video_bytes_len = await _spool_upload_to_tempfile(video)
 
-    if not srt_points and not rf_entries and not raw_video_bytes:
+    if not srt_points and not rf_entries and not video_temp_path:
+        _cleanup_temp_path(video_temp_path)
         raise HTTPException(
             status_code=400,
             detail="Upload at least one scan file (video, .srt, or rf_csv).",
         )
-
-    try:
-        operators = json.loads(operators_json) if operators_json else []
-        bands = json.loads(bands_json) if bands_json else []
-        if not isinstance(operators, list) or not isinstance(bands, list):
-            raise ValueError("operators_json and bands_json must be JSON arrays")
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
 
     job_id = uuid.uuid4().hex[:12]
     with ASYNC_LOCK:
@@ -465,64 +542,71 @@ async def enqueue_fusion_job(
             return bool(ASYNC_JOBS.get(job_id, {}).get("cancelled"))
 
     def _worker() -> None:
-        if _is_cancelled():
-            _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
-            return
-        _update_async_job(job_id, status="running", stage_index=0, progress_pct=10, detail="Starting scan pipeline...")
         try:
-            def _progress(stg: int, pct: int, msg: str) -> None:
+            if _is_cancelled():
+                _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+                return
+            _update_async_job(job_id, status="running", stage_index=0, progress_pct=10, detail="Starting scan pipeline...")
+            try:
+                def _progress(stg: int, pct: int, msg: str) -> None:
+                    if _is_cancelled():
+                        raise RuntimeError("Cancelled by user.")
+                    _update_async_job(job_id, status="running", stage_index=stg, progress_pct=pct, detail=msg)
+
+                res = _execute_fusion_pipeline(
+                    job_id=job_id,
+                    video_path=video_temp_path,
+                    video_filename=video_name,
+                    srt_points=srt_points,
+                    srt_filename=srt_name,
+                    rf_entries=rf_entries,
+                    rf_warnings=rf_warnings,
+                    tower_id=tower_id,
+                    tower_name=tower_name,
+                    tower_code=tower_code,
+                    tower_region=tower_region,
+                    tower_address=tower_address,
+                    tower_lat=tower_lat,
+                    tower_lon=tower_lon,
+                    height_meters=height_meters,
+                    ring_count=ring_count,
+                    structure_type=structure_type,
+                    time_drift_sec=time_drift_sec,
+                    datum_m=datum_m,
+                    operators=operators,
+                    bands=bands,
+                    progress_cb=_progress,
+                )
                 if _is_cancelled():
-                    raise RuntimeError("Cancelled by user.")
-                _update_async_job(job_id, status="running", stage_index=stg, progress_pct=pct, detail=msg)
+                    _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+                    return
+                _update_async_job(
+                    job_id,
+                    status="completed",
+                    stage_index=6,
+                    progress_pct=100,
+                    detail="3DGS + SAM Digital Twin ready.",
+                    result=res,
+                )
+            except Exception as exc:
+                if _is_cancelled():
+                    _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
+                    return
+                _update_async_job(
+                    job_id,
+                    status="failed",
+                    progress_pct=100,
+                    detail=f"Pipeline failed: {exc}",
+                    error=str(exc),
+                )
+        finally:
+            _cleanup_temp_path(video_temp_path)
 
-            res = _execute_fusion_pipeline(
-                job_id=job_id,
-                raw_video_bytes=raw_video_bytes,
-                video_filename=video_name,
-                srt_points=srt_points,
-                srt_filename=srt_name,
-                rf_entries=rf_entries,
-                rf_warnings=rf_warnings,
-                tower_id=tower_id,
-                tower_name=tower_name,
-                tower_code=tower_code,
-                tower_region=tower_region,
-                tower_address=tower_address,
-                tower_lat=tower_lat,
-                tower_lon=tower_lon,
-                height_meters=height_meters,
-                ring_count=ring_count,
-                structure_type=structure_type,
-                time_drift_sec=time_drift_sec,
-                datum_m=datum_m,
-                operators=operators,
-                bands=bands,
-                progress_cb=_progress,
-            )
-            if _is_cancelled():
-                _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
-                return
-            _update_async_job(
-                job_id,
-                status="completed",
-                stage_index=6,
-                progress_pct=100,
-                detail="3DGS + SAM Digital Twin ready.",
-                result=res,
-            )
-        except Exception as exc:
-            if _is_cancelled():
-                _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")
-                return
-            _update_async_job(
-                job_id,
-                status="failed",
-                progress_pct=100,
-                detail=f"Pipeline failed: {exc}",
-                error=str(exc),
-            )
-
-    JOB_EXECUTOR.submit(_worker)
+    try:
+        JOB_EXECUTOR.submit(_worker)
+    except Exception:
+        _cleanup_temp_path(video_temp_path)
+        raise
     return {
         "jobId": job_id,
         "status": "queued",
@@ -602,6 +686,14 @@ async def process_fusion(
     operators_json: str = Form(default="[]"),
     bands_json: str = Form(default="[]"),
 ) -> Dict[str, Any]:
+    try:
+        operators = json.loads(operators_json) if operators_json else []
+        bands = json.loads(bands_json) if bands_json else []
+        if not isinstance(operators, list) or not isinstance(bands, list):
+            raise ValueError("operators_json and bands_json must be JSON arrays")
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+
     srt_points: List[Dict[str, Any]] = []
     srt_name = srt.filename if srt is not None else None
     if srt is not None:
@@ -617,27 +709,14 @@ async def process_fusion(
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid RF log file: {exc}") from exc
 
-    raw_video_bytes: Optional[bytes] = None
-    video_name: Optional[str] = None
-    if video is not None:
-        raw_video_bytes = await video.read()
-        if raw_video_bytes:
-            video_name = video.filename or "drone.mp4"
-
-    try:
-        operators = json.loads(operators_json) if operators_json else []
-        bands = json.loads(bands_json) if bands_json else []
-        if not isinstance(operators, list) or not isinstance(bands, list):
-            raise ValueError("operators_json and bands_json must be JSON arrays")
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid operators_json / bands_json: {exc}") from exc
+    video_temp_path, video_name, _video_bytes_len = await _spool_upload_to_tempfile(video)
 
     job_id = uuid.uuid4().hex[:12]
     try:
         return _sanitize_json(
             _execute_fusion_pipeline(
                 job_id=job_id,
-                raw_video_bytes=raw_video_bytes,
+                video_path=video_temp_path,
                 video_filename=video_name,
                 srt_points=srt_points,
                 srt_filename=srt_name,
@@ -661,6 +740,8 @@ async def process_fusion(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        _cleanup_temp_path(video_temp_path)
 
 
 @app.get("/api/towers", dependencies=[Depends(verify_colab_token)])

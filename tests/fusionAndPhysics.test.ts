@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   encodePlyText,
   encodeSplatBinary,
+  formatVideoSizeLabel,
   generateReal3DGaussianSplat,
   haversineMeters,
   parseDroneSrt,
   parsePointCloudFile,
   parseRfCsvOrJson,
   runSam31AutoSegmentationAndFusion,
+  validateVideoUploadFile,
 } from '../src/utils/fusionEngine';
 import { computeAuditDiff } from '../src/utils/auditDiff';
 import {
@@ -381,5 +383,22 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     expect(res.flightFrames[0].mcc).toBe('--');
     expect(res.flightFrames[0].mnc).toBe('--');
     expect(res.flightFrames[0].band).toBe('N/A');
+  });
+
+  it('validates 0.5GB–1GB drone video uploads cleanly and rejects empty, unsupported, or oversized files', () => {
+    expect(formatVideoSizeLabel(750 * 1024 * 1024)).toBe('750.0 MB');
+    expect(formatVideoSizeLabel(1024 * 1024 * 1024)).toBe('1.00 GB');
+
+    const ok800Mb = { name: 'flight_orbit.mp4', size: 800 * 1024 * 1024, type: 'video/mp4' } as File;
+    const ok1GbMov = { name: 'drone_4k.MOV', size: 1024 * 1024 * 1024, type: '' } as File;
+    const emptyFile = { name: 'empty.mp4', size: 0, type: 'video/mp4' } as File;
+    const badExt = { name: 'payload.exe', size: 50 * 1024 * 1024, type: 'application/octet-stream' } as File;
+    const tooBig = { name: 'prores_flight.mov', size: 1800 * 1024 * 1024, type: 'video/quicktime' } as File;
+
+    expect(validateVideoUploadFile(ok800Mb)).toBeNull();
+    expect(validateVideoUploadFile(ok1GbMov)).toBeNull();
+    expect(validateVideoUploadFile(emptyFile)).toContain('empty');
+    expect(validateVideoUploadFile(badExt)).toContain('Unsupported');
+    expect(validateVideoUploadFile(tooBig)).toContain('exceeds');
   });
 });

@@ -337,6 +337,36 @@ export function parseRfCsvOrJson(
   return { entries, warnings, detectedColumns: headers };
 }
 
+export const DEFAULT_MAX_VIDEO_UPLOAD_MB = 1536; // 1.5 GB default ceiling matching server MAX_VIDEO_UPLOAD_MB
+const ALLOWED_VIDEO_UPLOAD_EXT_RE = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
+
+export function formatVideoSizeLabel(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+  return `${mb.toFixed(1)} MB`;
+}
+
+export function validateVideoUploadFile(
+  file: File,
+  maxUploadMb = DEFAULT_MAX_VIDEO_UPLOAD_MB
+): string | null {
+  if (!file || !Number.isFinite(file.size) || file.size <= 0) {
+    return 'Selected drone video file is empty (0 bytes).';
+  }
+  const maxBytes = Math.max(1, maxUploadMb) * 1024 * 1024;
+  if (file.size > maxBytes) {
+    return `Drone video "${file.name}" is ${formatVideoSizeLabel(file.size)}, which exceeds the ${formatVideoSizeLabel(maxBytes)} (${maxUploadMb} MB) upload limit.`;
+  }
+  const hasVideoMime = typeof file.type === 'string' && file.type.startsWith('video/');
+  const hasVideoExt = ALLOWED_VIDEO_UPLOAD_EXT_RE.test(file.name || '');
+  if (!hasVideoMime && !hasVideoExt) {
+    return `Unsupported video file "${file.name}". Use .MP4, .MOV, .WEBM, .MKV, .M4V, or .AVI.`;
+  }
+  return null;
+}
+
 /**
  * Extracts real RGB keyframes & Sobel edge-gradient features from an uploaded Drone MP4/WebM/MOV file.
  */
@@ -354,7 +384,7 @@ export async function extractVideoFramesForSrt(
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
-  video.preload = 'auto';
+  video.preload = 'metadata';
   video.src = objectUrl;
 
   try {
@@ -382,8 +412,8 @@ export async function extractVideoFramesForSrt(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(new Error('Timed out loading video metadata.'));
-      }, 12000);
+        reject(new Error('Timed out loading video metadata. Ensure the file is a valid MP4/MOV with readable headers.'));
+      }, 45000);
       const cleanup = () => {
         window.clearTimeout(timer);
         video.removeEventListener('loadedmetadata', onLoaded);
@@ -430,6 +460,12 @@ export async function extractVideoFramesForSrt(
             cleanup();
             resolve();
           };
+          const onErr = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('Browser video decoder failed while seeking frames.'));
+          };
           const onAbort = () => {
             if (settled) return;
             settled = true;
@@ -439,10 +475,12 @@ export async function extractVideoFramesForSrt(
           const cleanup = () => {
             window.clearTimeout(timer);
             video.removeEventListener('seeked', finish);
+            video.removeEventListener('error', onErr);
             signal?.removeEventListener('abort', onAbort);
           };
-          const timer = window.setTimeout(finish, 2500);
+          const timer = window.setTimeout(finish, 8000);
           video.addEventListener('seeked', finish);
+          video.addEventListener('error', onErr);
           signal?.addEventListener('abort', onAbort, { once: true });
           video.currentTime = targetTime;
         });

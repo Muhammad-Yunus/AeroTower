@@ -201,6 +201,27 @@ class RustFSClient:
             self._last_error = str(exc)
             return None
 
+    def put_file(self, key: str, file_path: str, content_type: str = "application/octet-stream") -> Optional[str]:
+        if not self.configured or not file_path or not os.path.exists(file_path):
+            return None
+        try:
+            client = self._get_client()
+            assert client is not None
+            try:
+                client.head_bucket(Bucket=self.bucket)
+            except Exception:
+                client.create_bucket(Bucket=self.bucket)
+            client.upload_file(
+                file_path,
+                self.bucket,
+                key,
+                ExtraArgs={"ContentType": content_type},
+            )
+            return key
+        except Exception as exc:
+            self._last_error = str(exc)
+            return None
+
     def get_bytes(self, key: str) -> Optional[bytes]:
         if not self.configured or not key:
             return None
@@ -231,6 +252,21 @@ class RustFSClient:
 RUSTFS = RustFSClient()
 
 
+def _guess_video_content_type(filename: Optional[str]) -> str:
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext == ".mov":
+        return "video/quicktime"
+    if ext == ".webm":
+        return "video/webm"
+    if ext == ".mkv":
+        return "video/x-matroska"
+    if ext == ".m4v":
+        return "video/x-m4v"
+    if ext == ".avi":
+        return "video/x-msvideo"
+    return "video/mp4"
+
+
 def persist_fusion_job(
     *,
     job_id: str,
@@ -244,6 +280,7 @@ def persist_fusion_job(
     flight_frames: List[Dict[str, Any]],
     previews: Dict[str, Optional[str]],
     video_bytes: Optional[bytes] = None,
+    video_path: Optional[str] = None,
     video_filename: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Saves cloud binaries to disk + RustFS (if configured) and commits job metadata to SQLite DB."""
@@ -261,11 +298,19 @@ def persist_fusion_job(
     rustfs_report_key: Optional[str] = None
 
     if RUSTFS.configured:
-        if video_bytes and video_filename:
+        safe_video_name = os.path.basename(video_filename or "drone.mp4") or "drone.mp4"
+        video_content_type = _guess_video_content_type(safe_video_name)
+        if video_path and os.path.exists(video_path):
+            rustfs_video_key = RUSTFS.put_file(
+                f"raw/{job_id}/{safe_video_name}",
+                video_path,
+                video_content_type,
+            )
+        elif video_bytes and video_filename:
             rustfs_video_key = RUSTFS.put_bytes(
-                f"raw/{job_id}/{os.path.basename(video_filename)}",
+                f"raw/{job_id}/{safe_video_name}",
                 video_bytes,
-                "video/mp4",
+                video_content_type,
             )
         rustfs_splat_key = RUSTFS.put_bytes(f"clouds/{job_id}/cloud.splat", splat_bytes, "application/octet-stream")
         rustfs_ply_key = RUSTFS.put_bytes(f"clouds/{job_id}/cloud.ply", ply_bytes, "text/plain")

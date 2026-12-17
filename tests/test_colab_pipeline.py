@@ -258,6 +258,45 @@ class TestColabFusionAndStorage(unittest.TestCase):
         self.assertIn('"nan": null', encoded)
         self.assertTrue(math.isfinite(cleaned["ok"]))
 
+    def test_colab_video_chunked_spool_and_413_cleanup(self):
+        import asyncio
+        import io
+
+        try:
+            from fastapi import HTTPException
+            from starlette.datastructures import UploadFile
+            from colab_backend import main as colab_main
+        except ImportError:
+            self.skipTest("Requires Colab FastAPI dependencies")
+
+        self.assertEqual(colab_main._sanitize_video_extension("../../hack.exe"), ".mp4")
+        self.assertEqual(colab_main._sanitize_video_extension("DJI_0012.MOV"), ".mov")
+        self.assertGreaterEqual(colab_main.MAX_VIDEO_UPLOAD_MB, 1536)
+
+        # Valid video spools to temp file without error
+        good_upload = UploadFile(file=io.BytesIO(b"A" * 2048), filename="flight.mov")
+        tmp_path, name, total = asyncio.run(
+            colab_main._spool_upload_to_tempfile(good_upload, max_bytes=4096)
+        )
+        try:
+            self.assertIsNotNone(tmp_path)
+            self.assertEqual(name, "flight.mov")
+            self.assertEqual(total, 2048)
+            assert tmp_path is not None
+            self.assertTrue(os.path.exists(tmp_path))
+        finally:
+            colab_main._cleanup_temp_path(tmp_path)
+
+        # Oversized upload must raise HTTP 413 and delete any partial temp file
+        before_files = set(os.listdir(tempfile.gettempdir()))
+        big_upload = UploadFile(file=io.BytesIO(b"B" * 5000), filename="huge.mp4")
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(colab_main._spool_upload_to_tempfile(big_upload, max_bytes=4096))
+        self.assertEqual(ctx.exception.status_code, 413)
+        after_files = set(os.listdir(tempfile.gettempdir()))
+        new_aerotower_tmps = [f for f in (after_files - before_files) if f.startswith("aerotower_vid_")]
+        self.assertEqual(new_aerotower_tmps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

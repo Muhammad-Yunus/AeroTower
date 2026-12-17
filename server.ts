@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CreateBucketCommand,
@@ -34,6 +35,10 @@ fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true });
 // Server-side Session Signing Key (never hardcoded; ephemeral fallback in memory if env unset)
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const ENV_API_KEY = process.env.AEROTOWER_API_KEY?.trim() || '';
+const MAX_VIDEO_UPLOAD_MB = Math.max(256, Math.round(Number(process.env.MAX_VIDEO_UPLOAD_MB) || 1536));
+const MAX_VIDEO_UPLOAD_BYTES = MAX_VIDEO_UPLOAD_MB * 1024 * 1024;
+const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi']);
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
@@ -211,6 +216,18 @@ function finiteOr(val: unknown, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function sanitizeVideoExtension(filename: string): string {
+  const ext = path.extname(filename || '').toLowerCase();
+  return ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+}
+
+function sanitizeRustfsKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.startsWith('/')) return '';
+  return /^(?:raw|videos)\/[a-zA-Z0-9._/-]{1,180}$/.test(trimmed) ? trimmed : '';
+}
+
 function getVideoMimeType(nameOrPath: string): string {
   const ext = path.extname(nameOrPath).toLowerCase();
   switch (ext) {
@@ -235,6 +252,34 @@ function resolveConfinedPath(baseDir: string, ...parts: string[]): string {
     throw new Error('Blocked out-of-bounds file path');
   }
   return resolved;
+}
+
+async function persistFileToLocalMediaDir(srcTempPath: string, destPath: string): Promise<void> {
+  try {
+    fs.renameSync(srcTempPath, destPath);
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code && code !== 'EXDEV') {
+      throw err;
+    }
+  }
+  await pipeline(fs.createReadStream(srcTempPath), fs.createWriteStream(destPath));
+}
+
+function cleanupStaleTempUploads(dir: string, maxAgeMs = 2 * 60 * 60 * 1000): void {
+  try {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of fs.readdirSync(dir)) {
+      const fullPath = resolveConfinedPath(dir, entry);
+      const st = fs.statSync(fullPath);
+      if (st.isFile() && st.mtimeMs < cutoff) {
+        fs.unlinkSync(fullPath);
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
 }
 
 // ---------- Server-Side Passcode Hashing & HMAC Bearer Session Auth ----------
@@ -469,6 +514,29 @@ class RustFSAdapter {
       })
     );
     return true;
+  }
+
+  async putFileStream(key: string, filePath: string, contentType: string): Promise<boolean> {
+    const status = await this.ensureBucket();
+    if (!status.connected) return false;
+    const client = this.getClient();
+    if (!client) return false;
+    const stat = fs.statSync(filePath);
+    const stream = fs.createReadStream(filePath);
+    try {
+      await client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: stream,
+          ContentLength: stat.size,
+          ContentType: contentType,
+        })
+      );
+      return true;
+    } finally {
+      stream.destroy();
+    }
   }
 
   async getObjectBuffer(key: string): Promise<Buffer | null> {
@@ -872,7 +940,7 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
 const uploadMiddleware = multer({
   dest: TMP_UPLOAD_DIR,
   limits: {
-    fileSize: 250 * 1024 * 1024, // 250MB max per uploaded drone video / point cloud
+    fileSize: MAX_VIDEO_UPLOAD_BYTES, // Configurable max per uploaded drone video / point cloud (default 1.5 GB)
     files: 80,
   },
 });
@@ -889,6 +957,8 @@ function cleanupTempFiles(files: Express.Multer.File[]) {
 
 function createColabProxyMiddleware() {
   return (req: Request, res: Response) => {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
     const rawTarget = getColabLocalTargetUrl();
     let targetUrl: URL;
     try {
@@ -938,6 +1008,10 @@ function createColabProxyMiddleware() {
       }
     });
 
+    req.on('aborted', () => {
+      proxyReq.destroy();
+    });
+
     res.on('close', () => {
       if (!res.writableEnded) {
         proxyReq.destroy();
@@ -949,6 +1023,7 @@ function createColabProxyMiddleware() {
 }
 
 async function buildExpressApp() {
+  cleanupStaleTempUploads(TMP_UPLOAD_DIR);
   const app = express();
   app.set('trust proxy', 1);
 
@@ -966,6 +1041,8 @@ async function buildExpressApp() {
       dbPath: DB_PATH,
       towersCount: listTowersFromDb().length,
       authRequired: auth.authRequired,
+      maxVideoUploadMb: MAX_VIDEO_UPLOAD_MB,
+      rustfsConfigured: rustfs.configured,
     });
   });
 
@@ -1250,6 +1327,11 @@ async function buildExpressApp() {
   app.post(
     '/api/towers/:id/media-upload',
     requireMutationAuth,
+    (req: Request, res: Response, next: NextFunction) => {
+      req.setTimeout?.(UPLOAD_REQUEST_TIMEOUT_MS);
+      res.setTimeout?.(UPLOAD_REQUEST_TIMEOUT_MS);
+      next();
+    },
     uploadMiddleware.fields([
       { name: 'video', maxCount: 1 },
       { name: 'splat', maxCount: 1 },
@@ -1287,10 +1369,13 @@ async function buildExpressApp() {
 
         const videoUpload = filesMap.video?.[0];
         if (videoUpload) {
-          const ext = path.extname(videoUpload.originalname || '.mp4').replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
-          const videoBuf = fs.readFileSync(videoUpload.path);
+          const ext = sanitizeVideoExtension(videoUpload.originalname || '.mp4');
           const s3Key = `videos/${safeId}/scan${ext}`;
-          const uploadedS3 = await rustfs.putObject(s3Key, videoBuf, videoUpload.mimetype || 'video/mp4');
+          const uploadedS3 = await rustfs.putFileStream(
+            s3Key,
+            videoUpload.path,
+            videoUpload.mimetype || getVideoMimeType(ext)
+          );
           if (uploadedS3) {
             rustfsVideoKey = s3Key;
             if (localVideoPath && localVideoPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(localVideoPath)) {
@@ -1303,7 +1388,19 @@ async function buildExpressApp() {
             localVideoPath = '';
           } else {
             const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}_video${ext}`);
-            fs.writeFileSync(diskPath, videoBuf);
+            if (
+              localVideoPath &&
+              localVideoPath !== diskPath &&
+              localVideoPath.startsWith(MEDIA_DIR + path.sep) &&
+              fs.existsSync(localVideoPath)
+            ) {
+              try {
+                fs.unlinkSync(localVideoPath);
+              } catch {
+                // ignore stale extension cleanup failure
+              }
+            }
+            await persistFileToLocalMediaDir(videoUpload.path, diskPath);
             localVideoPath = diskPath;
             rustfsVideoKey = '';
           }
@@ -1311,10 +1408,10 @@ async function buildExpressApp() {
 
         const splatUpload = filesMap.splat?.[0];
         if (splatUpload) {
-          const splatBuf = fs.readFileSync(splatUpload.path);
-          splatPointCount = Math.floor(splatBuf.byteLength / 32);
+          const splatSize = fs.statSync(splatUpload.path).size;
+          splatPointCount = Math.floor(splatSize / 32);
           const s3Key = `clouds/${safeId}/model.splat`;
-          const uploadedS3 = await rustfs.putObject(s3Key, splatBuf, 'application/octet-stream');
+          const uploadedS3 = await rustfs.putFileStream(s3Key, splatUpload.path, 'application/octet-stream');
           if (uploadedS3) {
             rustfsSplatKey = s3Key;
             if (localSplatPath && localSplatPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(localSplatPath)) {
@@ -1327,7 +1424,7 @@ async function buildExpressApp() {
             localSplatPath = '';
           } else {
             const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}.splat`);
-            fs.writeFileSync(diskPath, splatBuf);
+            await persistFileToLocalMediaDir(splatUpload.path, diskPath);
             localSplatPath = diskPath;
             rustfsSplatKey = '';
           }
@@ -1347,14 +1444,13 @@ async function buildExpressApp() {
         for (let i = 0; i < frameFiles.length; i++) {
           const ff = frameFiles[i];
           const frameIdx = Number.isFinite(frameIndices[i]) ? Number(frameIndices[i]) : i;
-          const buf = fs.readFileSync(ff.path);
           const s3Key = `frames/${safeId}/frame_${frameIdx}.jpg`;
-          const uploadedS3 = await rustfs.putObject(s3Key, buf, 'image/jpeg');
+          const uploadedS3 = await rustfs.putFileStream(s3Key, ff.path, 'image/jpeg');
           if (uploadedS3) {
             frameKeys[String(frameIdx)] = `s3:${s3Key}`;
           } else {
             const diskPath = resolveConfinedPath(MEDIA_DIR, `${safeId}_frame_${frameIdx}.jpg`);
-            fs.writeFileSync(diskPath, buf);
+            await persistFileToLocalMediaDir(ff.path, diskPath);
             frameKeys[String(frameIdx)] = `disk:${diskPath}`;
           }
           framePreviews[String(frameIdx)] = `/api/towers/${encodeURIComponent(id)}/frames/${frameIdx}`;
@@ -1432,7 +1528,12 @@ async function buildExpressApp() {
       if (diskPath.startsWith(MEDIA_DIR + path.sep) && fs.existsSync(diskPath)) {
         res.setHeader('Content-Type', 'image/jpeg');
         res.setHeader('Cache-Control', 'public, max-age=86400');
-        return res.send(fs.readFileSync(diskPath));
+        const stream = fs.createReadStream(diskPath);
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.end();
+        });
+        return stream.pipe(res);
       }
     }
     return res.status(404).end();
@@ -1532,6 +1633,10 @@ async function buildExpressApp() {
         : null;
     const mergedFrames = incomingFrames ? { ...existingFrames, ...incomingFrames } : existingFrames;
 
+    const incomingRustfsVideoKey =
+      rustfs.configured ? sanitizeRustfsKey(body.rustfsVideoKey) : '';
+    const resolvedRustfsVideoKey = incomingRustfsVideoKey || String(existing?.rustfs_video_key || '');
+
     db.prepare(`
       INSERT INTO tower_media (
         tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
@@ -1548,6 +1653,7 @@ async function buildExpressApp() {
         rf_heatmap_url=excluded.rf_heatmap_url,
         thumbnail_url=excluded.thumbnail_url,
         frame_previews_json=excluded.frame_previews_json,
+        rustfs_video_key=excluded.rustfs_video_key,
         updated_at=excluded.updated_at
     `).run(
       id,
@@ -1565,7 +1671,7 @@ async function buildExpressApp() {
       body.thumbnailUrl !== undefined ? String(body.thumbnailUrl || '') : String(existing?.thumbnail_url || ''),
       JSON.stringify(mergedFrames),
       String(existing?.rustfs_splat_key || ''),
-      String(existing?.rustfs_video_key || ''),
+      resolvedRustfsVideoKey,
       String(existing?.video_path || ''),
       String(existing?.frame_keys_json || '{}'),
       nowIso
@@ -1850,9 +1956,12 @@ export async function createAeroTowerApp() {
 
 async function startServer() {
   const app = await buildExpressApp();
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Aero Tower full-stack server running at http://localhost:${PORT}`);
   });
+  server.requestTimeout = UPLOAD_REQUEST_TIMEOUT_MS;
+  server.headersTimeout = 60 * 1000;
+  server.keepAliveTimeout = 65 * 1000;
 }
 
 if (process.env.AEROTOWER_NO_LISTEN !== '1') {

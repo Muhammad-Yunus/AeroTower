@@ -18,6 +18,7 @@ import {
   WorkspaceProfile,
 } from '../types/aerotower';
 import {
+  DEFAULT_MAX_VIDEO_UPLOAD_MB,
   ExtractedVideoFrame,
   encodeSplatBinary,
   extractVideoFramesForSrt,
@@ -26,6 +27,7 @@ import {
   parsePointCloudFile,
   renderSplatPreviewImage,
   runSam31AutoSegmentationAndFusion,
+  validateVideoUploadFile,
 } from '../utils/fusionEngine';
 import {
   renderDataDrivenOrbitSvg,
@@ -111,6 +113,7 @@ interface AeroTowerContextValue {
   logoutWorkspaceSession: () => Promise<void>;
   storageStatus: StorageStatus | null;
   refreshStorageStatus: () => Promise<void>;
+  maxVideoUploadMb: number;
   colabApiToken: string;
   setColabApiToken: (token: string) => void;
   auditSnapshots: Record<string, AuditSnapshot[]>;
@@ -225,6 +228,7 @@ function uploadFormDataWithProgress(
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
+    xhr.timeout = 0;
     Object.entries(headers).forEach(([k, v]) => {
       if (v) xhr.setRequestHeader(k, v);
     });
@@ -272,7 +276,8 @@ async function persistMediaToBackend(
   bundle: TowerMediaBundle,
   videoFile?: File | null,
   onUploadProgress?: (pct: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  rustfsVideoKey?: string
 ): Promise<Record<string, string> | undefined> {
   const { towerId, splat, framePreviews, splatPreviewUrl, samMaskUrl, rfHeatmapUrl, thumbnailUrl } =
     bundle;
@@ -283,7 +288,7 @@ async function persistMediaToBackend(
   const fd = new FormData();
   let hasMultipart = false;
 
-  if (videoFile) {
+  if (videoFile && !rustfsVideoKey) {
     fd.append('video', videoFile, videoFile.name);
     hasMultipart = true;
   }
@@ -368,6 +373,7 @@ async function persistMediaToBackend(
       samMaskUrl,
       rfHeatmapUrl,
       thumbnailUrl,
+      ...(rustfsVideoKey ? { rustfsVideoKey } : {}),
       framePreviews: Object.keys(finalFramePreviews).length > 0 ? finalFramePreviews : undefined,
     }),
   });
@@ -391,6 +397,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [authStatus, setAuthStatus] = useState<AuthStatus>(DEFAULT_AUTH_STATUS);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [maxVideoUploadMb, setMaxVideoUploadMb] = useState<number>(DEFAULT_MAX_VIDEO_UPLOAD_MB);
   const [colabApiToken, setColabApiToken] = useState<string>('');
   const [auditSnapshots, setAuditSnapshots] = useState<Record<string, AuditSnapshot[]>>({});
   const [pendingFocusAssetId, setPendingFocusAssetId] = useState<string | null>(null);
@@ -431,8 +438,14 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const refreshStorageStatus = useCallback(async () => {
     try {
-      const st = await apiJson<StorageStatus>('/api/storage/status');
+      const [st, health] = await Promise.all([
+        apiJson<StorageStatus>('/api/storage/status'),
+        apiJson<{ maxVideoUploadMb?: number }>('/api/health').catch(() => ({} as { maxVideoUploadMb?: number })),
+      ]);
       setStorageStatus(st);
+      if (typeof health.maxVideoUploadMb === 'number' && health.maxVideoUploadMb >= 256) {
+        setMaxVideoUploadMb(health.maxVideoUploadMb);
+      }
     } catch {
       // ignore
     }
@@ -1297,6 +1310,13 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
     assertNotAborted();
 
+    if (videoFile) {
+      const videoValidationErr = validateVideoUploadFile(videoFile, maxVideoUploadMb);
+      if (videoValidationErr) {
+        throw new Error(videoValidationErr);
+      }
+    }
+
     const pause = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
     const activeRfPool = rfLogsOverride && rfLogsOverride.length > 0 ? rfLogsOverride : rawLogs;
     const { nextOps, nextBands } = ensureOperatorsAndBandsFromLogs(activeRfPool);
@@ -1654,11 +1674,18 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         },
       }));
 
+      const colabRustfsVideoKey =
+        data.rustfs?.videoKey && storageStatus?.configured ? String(data.rustfs.videoKey) : undefined;
+      if (videoFile && !colabRustfsVideoKey) {
+        onStageProgress?.(6, 'Streaming flight video & 3DGS assets to backend media store...');
+      }
+
       const uploadedFrameMap = await persistMediaToBackend(
         bundle,
         videoFile,
         onUploadProgress,
-        signal
+        signal,
+        colabRustfsVideoKey
       );
       const syncedFlightFrames = uploadedFrameMap
         ? updatedTower.flightFrames.map((f) => ({
@@ -2028,6 +2055,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         logoutWorkspaceSession,
         storageStatus,
         refreshStorageStatus,
+        maxVideoUploadMb,
         colabApiToken,
         setColabApiToken,
         auditSnapshots,

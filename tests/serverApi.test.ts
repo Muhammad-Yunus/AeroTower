@@ -47,9 +47,10 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     ]);
 
     expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { status: string; towersCount: number };
+    const health = (await healthRes.json()) as { status: string; towersCount: number; maxVideoUploadMb: number };
     expect(health.status).toBe('ok');
     expect(health.towersCount).toBe(0);
+    expect(health.maxVideoUploadMb).toBeGreaterThanOrEqual(1536);
 
     expect(authRes.status).toBe(200);
     const auth = (await authRes.json()) as { authRequired: boolean; claimed: boolean };
@@ -257,6 +258,26 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     const webmGetRes = await fetch(`${baseUrl}/api/towers/${towerId}/video`);
     expect(webmGetRes.status).toBe(200);
     expect(webmGetRes.headers.get('content-type')).toContain('video/webm');
+
+    // Stale .mp4 video file should be replaced when .webm is uploaded, and tmp_uploads must remain clean
+    const mediaDirFiles = fs.readdirSync(path.join(tmpDir, 'media'));
+    expect(mediaDirFiles).toContain(`${towerId}_video.webm`);
+    expect(mediaDirFiles).not.toContain(`${towerId}_video.mp4`);
+    expect(fs.readdirSync(path.join(tmpDir, 'tmp_uploads'))).toEqual([]);
+
+    // Path traversal / non-video filename extension must be sanitized safely to .mp4
+    const evilFd = new FormData();
+    evilFd.append('video', new Blob([fakeVideoBytes], { type: 'video/mp4' }), '../../evil.exe');
+    const evilUpRes = await fetch(`${baseUrl}/api/towers/${towerId}/media-upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: evilFd,
+    });
+    expect(evilUpRes.status).toBe(200);
+    const afterEvilMediaFiles = fs.readdirSync(path.join(tmpDir, 'media'));
+    expect(afterEvilMediaFiles).toContain(`${towerId}_video.mp4`);
+    expect(afterEvilMediaFiles).not.toContain(`${towerId}_video.webm`);
+    expect(fs.readdirSync(path.join(tmpDir, 'tmp_uploads'))).toEqual([]);
 
     const bandRes = await fetch(`${baseUrl}/api/bands`, {
       method: 'POST',
