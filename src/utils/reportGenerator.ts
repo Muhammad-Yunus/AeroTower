@@ -44,6 +44,11 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+function safeNum(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function downloadTowerAuditCsv(
   tower: TowerSite,
   operators: TelcoOperator[],
@@ -55,19 +60,19 @@ export function downloadTowerAuditCsv(
     ['Tower Code', tower.code, 'Tower Name', tower.name, 'Region', tower.region],
     [
       'Coordinates',
-      `${tower.lat.toFixed(6)}, ${tower.lon.toFixed(6)}`,
+      `${safeNum(tower.lat).toFixed(6)}, ${safeNum(tower.lon).toFixed(6)}`,
       'Structure',
-      tower.structureType,
+      tower.structureType || 'Unknown',
       'Height (m)',
-      String(tower.heightMeters),
+      String(safeNum(tower.heightMeters)),
     ],
     [
       'Ground Elevation (m MSL)',
-      String(tower.groundElevationMsl),
+      String(safeNum(tower.groundElevationMsl)),
       'Opname Progress (%)',
-      String(tower.opnameProgress),
+      String(safeNum(tower.opnameProgress)),
       'RF Verified (%)',
-      String(tower.rfVerifiedProgress),
+      String(safeNum(tower.rfVerifiedProgress)),
     ],
   ];
 
@@ -108,21 +113,21 @@ export function downloadTowerAuditCsv(
     rows.push([
       asset.id,
       asset.type,
-      String(asset.ringNumber),
-      asset.heightMeters.toFixed(1),
-      String(asset.azimuth),
-      asset.mechanicalTilt.toFixed(1),
-      asset.electricalTilt.toFixed(1),
+      String(safeNum(asset.ringNumber, 1)),
+      safeNum(asset.heightMeters).toFixed(1),
+      String(safeNum(asset.azimuth)),
+      safeNum(asset.mechanicalTilt).toFixed(1),
+      safeNum(asset.electricalTilt).toFixed(1),
       op?.name || asset.operatorId || 'Unassigned',
       op ? `${op.mcc}-${op.mnc}` : '-',
-      asset.rat,
-      asset.band,
-      asset.frequencyLabel,
-      String(asset.arfcn),
-      String(asset.pci),
-      asset.peakRsrp.toFixed(1),
-      `${Math.round(asset.confidence * 100)}%`,
-      asset.auditStatus,
+      asset.rat || 'LTE',
+      asset.band || 'N/A',
+      asset.frequencyLabel || '--',
+      String(safeNum(asset.arfcn)),
+      String(safeNum(asset.pci)),
+      safeNum(asset.peakRsrp, -120).toFixed(1),
+      `${Math.round(safeNum(asset.confidence) * 100)}%`,
+      asset.auditStatus || 'Pending RF',
     ]);
   });
 
@@ -149,21 +154,21 @@ export function downloadTowerAuditCsv(
     tower.flightFrames.forEach((f) => {
       const noRf = f.rfMatched === false;
       rows.push([
-        String(f.index + 1),
-        f.scanTime,
-        f.lat.toFixed(6),
-        f.lon.toFixed(6),
-        f.altitudeAgl.toFixed(1),
-        f.orbitAngleDeg.toFixed(1),
-        f.operatorName,
-        noRf ? '--' : f.rat,
-        noRf ? 'N/A' : f.band,
-        noRf ? '--' : String(f.arfcn),
-        noRf ? '--' : String(f.pci),
-        noRf ? '--' : f.rsrp.toFixed(1),
-        noRf ? '--' : f.rsrq.toFixed(1),
-        noRf ? '--' : f.sinr.toFixed(1),
-        f.targetAssetId,
+        String(safeNum(f.index) + 1),
+        f.scanTime || '--:--:--',
+        safeNum(f.lat).toFixed(6),
+        safeNum(f.lon).toFixed(6),
+        safeNum(f.altitudeAgl).toFixed(1),
+        safeNum(f.orbitAngleDeg).toFixed(1),
+        f.operatorName || 'No RF Lock',
+        noRf ? '--' : f.rat || '--',
+        noRf ? 'N/A' : f.band || 'N/A',
+        noRf ? '--' : String(safeNum(f.arfcn)),
+        noRf ? '--' : String(safeNum(f.pci)),
+        noRf ? '--' : safeNum(f.rsrp, -120).toFixed(1),
+        noRf ? '--' : safeNum(f.rsrq, -20).toFixed(1),
+        noRf ? '--' : safeNum(f.sinr, 0).toFixed(1),
+        f.targetAssetId || '',
       ]);
     });
   }
@@ -196,14 +201,14 @@ export function buildTowerAuditHtml(
       return `<tr>
         <td class="mono">${escapeHtml(a.id)}</td>
         <td>${escapeHtml(a.type)}</td>
-        <td class="mono">R${a.ringNumber} · ${a.heightMeters.toFixed(1)}m</td>
-        <td class="mono">${a.azimuth}&deg; (${a.mechanicalTilt.toFixed(1)}&deg;/${a.electricalTilt.toFixed(1)}&deg;)</td>
+        <td class="mono">R${safeNum(a.ringNumber, 1)} · ${safeNum(a.heightMeters).toFixed(1)}m</td>
+        <td class="mono">${safeNum(a.azimuth)}&deg; (${safeNum(a.mechanicalTilt).toFixed(1)}&deg;/${safeNum(a.electricalTilt).toFixed(1)}&deg;)</td>
         <td>${escapeHtml(op?.name || a.operatorId || 'Unassigned')}</td>
-        <td class="mono">${escapeHtml(a.rat)} ${escapeHtml(a.band)}</td>
-        <td class="mono">${a.arfcn} / ${a.pci}</td>
-        <td class="mono">${a.peakRsrp.toFixed(1)} dBm</td>
-        <td class="mono">${Math.round(a.confidence * 100)}%</td>
-        <td><span class="badge ${statusCls}">${escapeHtml(a.auditStatus)}</span></td>
+        <td class="mono">${escapeHtml(a.rat || 'LTE')} ${escapeHtml(a.band || 'N/A')}</td>
+        <td class="mono">${safeNum(a.arfcn)} / ${safeNum(a.pci)}</td>
+        <td class="mono">${safeNum(a.peakRsrp, -120).toFixed(1)} dBm</td>
+        <td class="mono">${Math.round(safeNum(a.confidence) * 100)}%</td>
+        <td><span class="badge ${statusCls}">${escapeHtml(a.auditStatus || 'Pending RF')}</span></td>
       </tr>`;
     })
     .join('\n');
@@ -212,14 +217,14 @@ export function buildTowerAuditHtml(
     .slice(0, 40)
     .map(
       (f) => `<tr>
-        <td class="mono">${f.index + 1}</td>
-        <td class="mono">${escapeHtml(f.scanTime)}</td>
-        <td class="mono">${f.lat.toFixed(5)}, ${f.lon.toFixed(5)}</td>
-        <td class="mono">${f.altitudeAgl.toFixed(1)}m</td>
-        <td>${escapeHtml(f.operatorName)}</td>
-        <td class="mono">${f.rfMatched === false ? 'No RF Lock' : `${escapeHtml(f.rat)} ${escapeHtml(f.band)}`}</td>
-        <td class="mono">${f.rfMatched === false ? '--' : `${f.rsrp.toFixed(1)} dBm / ${f.sinr.toFixed(1)} dB`}</td>
-        <td class="mono">${escapeHtml(f.targetAssetId)}</td>
+        <td class="mono">${safeNum(f.index) + 1}</td>
+        <td class="mono">${escapeHtml(f.scanTime || '--:--:--')}</td>
+        <td class="mono">${safeNum(f.lat).toFixed(5)}, ${safeNum(f.lon).toFixed(5)}</td>
+        <td class="mono">${safeNum(f.altitudeAgl).toFixed(1)}m</td>
+        <td>${escapeHtml(f.operatorName || 'No RF Lock')}</td>
+        <td class="mono">${f.rfMatched === false ? 'No RF Lock' : `${escapeHtml(f.rat || '--')} ${escapeHtml(f.band || 'N/A')}`}</td>
+        <td class="mono">${f.rfMatched === false ? '--' : `${safeNum(f.rsrp, -120).toFixed(1)} dBm / ${safeNum(f.sinr, 0).toFixed(1)} dB`}</td>
+        <td class="mono">${escapeHtml(f.targetAssetId || '')}</td>
       </tr>`
     )
     .join('\n');
@@ -275,11 +280,11 @@ export function buildTowerAuditHtml(
   <div class="hdr">
     <div>
       <h1>Aero Tower — 3D Digital Twin &amp; RF Opname Audit Report</h1>
-      <div class="sub">${escapeHtml(tower.code)} · ${escapeHtml(tower.name)} · ${escapeHtml(tower.structureType)} (${tower.heightMeters}m / ${tower.ringCount} Rings)</div>
+      <div class="sub">${escapeHtml(tower.code)} · ${escapeHtml(tower.name)} · ${escapeHtml(tower.structureType)} (${safeNum(tower.heightMeters)}m / ${safeNum(tower.ringCount, 1)} Rings)</div>
     </div>
     <div class="meta-r">
       <div>Generated: ${escapeHtml(new Date().toLocaleString())}</div>
-      <div>GPS: ${tower.lat.toFixed(5)}, ${tower.lon.toFixed(5)} · Datum ${tower.groundElevationMsl}m MSL</div>
+      <div>GPS: ${safeNum(tower.lat).toFixed(5)}, ${safeNum(tower.lon).toFixed(5)} · Datum ${safeNum(tower.groundElevationMsl)}m MSL</div>
       ${report?.jobId ? `<div>Colab Job: ${escapeHtml(report.jobId)} · ${escapeHtml(report.samMode || '')} · ${escapeHtml(report.gsplatMode || '')}</div>` : ''}
     </div>
   </div>
@@ -287,8 +292,8 @@ export function buildTowerAuditHtml(
   <div class="kpis">
     <div class="kpi"><span>3DGS Splat Count</span><strong>${splatCount > 0 ? splatCount.toLocaleString() : 'Telemetry Twin'}</strong></div>
     <div class="kpi"><span>SAM Segmented Assets</span><strong>${tower.assets.length}</strong></div>
-    <div class="kpi"><span>RF Verified Rate</span><strong>${tower.rfVerifiedProgress}%</strong></div>
-    <div class="kpi"><span>Opname Completion</span><strong>${tower.opnameProgress}%</strong></div>
+    <div class="kpi"><span>RF Verified Rate</span><strong>${safeNum(tower.rfVerifiedProgress)}%</strong></div>
+    <div class="kpi"><span>Opname Completion</span><strong>${safeNum(tower.opnameProgress)}%</strong></div>
     <div class="kpi"><span>Synced Flight Frames</span><strong>${tower.flightFrames.length}</strong></div>
   </div>
 
@@ -378,8 +383,9 @@ export function downloadTowerSplatFile(
   format: 'splat' | 'ply'
 ): void {
   const splat: SplatPointCloud =
-    existingSplat ||
-    generateReal3DGaussianSplat({
+    existingSplat && existingSplat.pointCount > 0
+      ? existingSplat
+      : generateReal3DGaussianSplat({
       srtPoints: tower.flightFrames.map((f) => ({
         index: f.index,
         startTimeSec: f.elapsedSec,

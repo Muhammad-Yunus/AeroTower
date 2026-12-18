@@ -1883,8 +1883,12 @@ async function buildExpressApp() {
   });
 
   app.put('/api/rf-logs', requireMutationAuth, (req: Request, res: Response) => {
-    const body = (req.body || {}) as { rawLogs?: Record<string, unknown>[] };
-    const logs = Array.isArray(body.rawLogs) ? body.rawLogs : [];
+    const body = (req.body || {}) as { rawLogs?: Record<string, unknown>[] } | Record<string, unknown>[];
+    const logs = Array.isArray(body)
+      ? body
+      : Array.isArray(body.rawLogs)
+      ? body.rawLogs
+      : [];
     const insertStmt = db.prepare(`
       INSERT OR REPLACE INTO rf_logs (
         id, scan_time, lat, lon, altitude, mcc, mnc, operator_name, rat, freq, arfcn, pci,
@@ -1892,10 +1896,12 @@ async function buildExpressApp() {
         altitude_agl, decoded_band, matched_asset_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    let savedCount = 0;
     db.exec('BEGIN;');
     try {
       db.exec('DELETE FROM rf_logs;');
       for (const l of logs) {
+        if (!l || typeof l !== 'object') continue;
         insertStmt.run(
           String(l.id || `rf-${crypto.randomUUID()}`),
           String(l.scan_time || ''),
@@ -1920,13 +1926,14 @@ async function buildExpressApp() {
           String(l.decodedBand || ''),
           String(l.matchedAssetId || '')
         );
+        savedCount++;
       }
       db.exec('COMMIT;');
     } catch (err) {
       db.exec('ROLLBACK;');
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save RF logs' });
     }
-    res.json({ ok: true, count: logs.length });
+    res.json({ ok: true, count: savedCount });
   });
 
   // Dev Vite middleware or Production Static Build

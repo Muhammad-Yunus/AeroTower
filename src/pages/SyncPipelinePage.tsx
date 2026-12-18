@@ -442,8 +442,10 @@ export const SyncPipelinePage: React.FC = () => {
     const a = document.createElement('a');
     a.href = url;
     a.download = `${recordedTelemetryTower.code.toLowerCase()}_rf_scanner.csv`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportRecordedSrt = () => {
@@ -454,8 +456,10 @@ export const SyncPipelinePage: React.FC = () => {
     const a = document.createElement('a');
     a.href = url;
     a.download = `${recordedTelemetryTower.code.toLowerCase()}_drone_telemetry.srt`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleRunFusion = async () => {
@@ -468,11 +472,12 @@ export const SyncPipelinePage: React.FC = () => {
     const existingTarget = towers.find((t) => t.id === targetTowerId);
     if (
       targetTowerId === 'NEW_FROM_SCAN' &&
+      !videoFile &&
       srtPoints.length === 0 &&
       (!uploadedRfEntries || uploadedRfEntries.length === 0)
     ) {
       setFusionError(
-        'Upload a Drone .SRT telemetry file and/or Airborne RF .CSV file first so the tower GPS coordinates and 3DGS trajectory can be computed from real scan inputs.'
+        'Upload a Drone Video (.MP4/.MOV), .SRT telemetry file, or Airborne RF .CSV file first before running reconstruction.'
       );
       return;
     }
@@ -732,7 +737,7 @@ export const SyncPipelinePage: React.FC = () => {
       <input
         ref={videoFileRef}
         type="file"
-        accept="video/*,.mp4,.mov,.webm,.mkv"
+        accept="video/*,.mp4,.mov,.webm,.mkv,.m4v,.avi"
         onChange={handleUploadVideoFile}
         className="hidden"
       />

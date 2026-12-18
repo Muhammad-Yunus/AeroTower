@@ -12,6 +12,7 @@ import {
   validateVideoUploadFile,
 } from '../src/utils/fusionEngine';
 import { computeAuditDiff } from '../src/utils/auditDiff';
+import { buildTowerAuditHtml } from '../src/utils/reportGenerator';
 import {
   renderDataDrivenOrbitSvg,
   renderDataDrivenRfHeatmapSvg,
@@ -582,6 +583,165 @@ GPS(106.905410, -6.158420, 52.0) 2026-12-14T09:41:14Z`;
     });
     expect(rfOnlyRes.flightFrames).toHaveLength(2);
     expect(rfOnlyRes.assets).toHaveLength(2);
+  });
+
+  it('parses binary_little_endian 3DGS .ply with f_dc, opacity, scale, and rot properties cleanly', () => {
+    const header = [
+      'ply',
+      'format binary_little_endian 1.0',
+      'element vertex 2',
+      'property float x',
+      'property float y',
+      'property float z',
+      'property float f_dc_0',
+      'property float f_dc_1',
+      'property float f_dc_2',
+      'property float opacity',
+      'property float scale_0',
+      'property float scale_1',
+      'property float scale_2',
+      'property float rot_0',
+      'property float rot_1',
+      'property float rot_2',
+      'property float rot_3',
+      'end_header\n',
+    ].join('\n');
+    const headerBytes = new TextEncoder().encode(header);
+    const floatsPerVertex = 14;
+    const buf = new ArrayBuffer(headerBytes.byteLength + 2 * floatsPerVertex * 4);
+    new Uint8Array(buf, 0, headerBytes.byteLength).set(headerBytes);
+    const view = new DataView(buf, headerBytes.byteLength);
+
+    const verts = [
+      [0.0, 2.0, 0.0, 1.0, -1.0, 0.5, 2.0, -2.5, -2.5, -2.5, 1.0, 0.0, 0.0, 0.0],
+      [1.0, 8.0, 1.0, -0.5, 1.2, -1.0, 0.0, -3.0, -3.0, -3.0, 0.9239, 0.0, 0.3827, 0.0],
+    ];
+    verts.forEach((row, vIdx) => {
+      row.forEach((val, fIdx) => {
+        view.setFloat32((vIdx * floatsPerVertex + fIdx) * 4, val, true);
+      });
+    });
+
+    const parsed = parsePointCloudFile(buf, 'gaussian_3dgs.ply', 24);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.positions.length).toBe(6);
+    expect(parsed!.scales?.length).toBe(6);
+    expect(parsed!.quats?.length).toBe(8);
+    expect(parsed!.opacities?.length).toBe(2);
+    expect(parsed!.opacities![0]).toBeGreaterThan(0.8);
+    expect(parsed!.opacities![1]).toBeCloseTo(0.5, 1);
+  });
+
+  it('guards NaN and nullish numeric fields in buildTowerAuditHtml and clusters lobes on short 24m towers', () => {
+    const dirtyTower = {
+      id: 'tw-nan',
+      code: 'NAN-01',
+      name: 'Malformed Report Site',
+      region: 'Test',
+      address: 'Test',
+      lat: Number.NaN,
+      lon: undefined as unknown as number,
+      structureType: 'Monopole' as const,
+      heightMeters: 24,
+      ringCount: 6,
+      groundElevationMsl: Number.NaN,
+      lastAuditAt: 'Test',
+      opnameProgress: Number.NaN,
+      rfVerifiedProgress: undefined as unknown as number,
+      summary: '',
+      thumbnailUrl: '',
+      splatPreviewUrl: '',
+      samMaskUrl: '',
+      rfHeatmapUrl: '',
+      assets: [
+        {
+          id: 'a-nan',
+          towerId: 'tw-nan',
+          type: 'RRU' as const,
+          ringNumber: 2,
+          heightMeters: Number.NaN,
+          azimuth: Number.NaN,
+          mechanicalTilt: undefined as unknown as number,
+          electricalTilt: Number.NaN,
+          operatorId: '',
+          rat: 'LTE' as const,
+          band: 'B3',
+          frequencyLabel: '1800 MHz',
+          arfcn: Number.NaN,
+          pci: 0,
+          peakRsrp: Number.NaN,
+          confidence: Number.NaN,
+          auditStatus: 'Pending RF' as const,
+          mountAngleDeg: 0,
+          radialOffset: 1.5,
+        },
+      ],
+      flightFrames: [
+        {
+          index: 0,
+          scanTime: '09:00:00',
+          elapsedSec: 0,
+          lat: Number.NaN,
+          lon: Number.NaN,
+          altitudeAgl: Number.NaN,
+          orbitAngleDeg: Number.NaN,
+          orbitRadiusM: 10,
+          mcc: '--',
+          mnc: '--',
+          operatorName: 'No RF Lock',
+          rat: 'LTE' as const,
+          band: 'N/A',
+          arfcn: 0,
+          pci: 0,
+          rsrp: Number.NaN,
+          rsrq: Number.NaN,
+          sinr: Number.NaN,
+          targetAssetId: '',
+          rfMatched: false,
+        },
+      ],
+    };
+
+    const html = buildTowerAuditHtml(dirtyTower, SAMPLE_OPERATORS);
+    expect(html).toContain('NAN-01');
+    expect(html).not.toContain('NaN');
+
+    // Short 24m tower with outer lobe at 6m AGL (world Y = 1.5) must be detected when videoFrames are present
+    const pointCount = 60;
+    const pos = new Float32Array(pointCount * 3);
+    const col = new Float32Array(pointCount * 3).fill(0.8);
+    for (let i = 0; i < pointCount; i++) {
+      pos[i * 3] = (1.6 + (i % 5) * 0.1) * 0.25; // radM ~ 1.6..2.0m >= 1.15m
+      pos[i * 3 + 1] = 6.0 * 0.25; // altM = 6.0m (< 10m, above 24 * 0.18 = 4.32m)
+      pos[i * 3 + 2] = 0.0;
+    }
+    const res = runSam31AutoSegmentationAndFusion({
+      tower: { ...dirtyTower, assets: [], flightFrames: [] },
+      srtPoints: parseDroneSrt('1\n00:00:00,000 --> 00:00:02,000\n[latitude: -6.15830] [longitude: 106.90535] [rel_alt: 8.0]'),
+      rfLogs: [],
+      videoFrames: [
+        {
+          index: 0,
+          timeSec: 0,
+          previewUrl: 'data:image/jpeg;base64,test',
+          features: [{ u: 0, v: 0, strength: 0.9, r: 0.8, g: 0.8, b: 0.8 }],
+        },
+      ],
+      splat: {
+        positions: pos,
+        colors: col,
+        pointCount,
+        source: 'video-3dgs',
+        sourceName: 'short.mp4',
+        generatedAt: new Date().toISOString(),
+      },
+      timeDriftSec: 0,
+      datumM: 0,
+      operators: SAMPLE_OPERATORS,
+      bands: [],
+    });
+    expect(res.assets.length).toBeGreaterThan(0);
+    expect(res.assets[0].ringNumber).toBeLessThanOrEqual(2);
   });
 });
 

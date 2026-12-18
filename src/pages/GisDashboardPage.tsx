@@ -175,7 +175,9 @@ export const GisDashboardPage: React.FC = () => {
                 {selectedTower.name}
               </h1>
               <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
-                {selectedTower.code} · {selectedTower.lat.toFixed(4)}, {selectedTower.lon.toFixed(4)} ·{' '}
+                {selectedTower.code} ·{' '}
+                {(Number.isFinite(selectedTower.lat) ? selectedTower.lat : 0).toFixed(4)},{' '}
+                {(Number.isFinite(selectedTower.lon) ? selectedTower.lon : 0).toFixed(4)} ·{' '}
                 {selectedTower.structureType} · {selectedTower.heightMeters}m /{' '}
                 {selectedTower.ringCount} Rings
               </p>

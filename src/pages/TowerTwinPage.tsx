@@ -244,6 +244,13 @@ export const TowerTwinPage: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     setActionError(null);
+    if (file.size > 256 * 1024 * 1024) {
+      setActionError(
+        `Point cloud "${file.name}" (${Math.round(file.size / 1048576)} MB) exceeds the 256 MB browser memory limit.`
+      );
+      e.target.value = '';
+      return;
+    }
     try {
       const buffer = await file.arrayBuffer();
       const parsed = parsePointCloudFile(buffer, file.name, selectedTower.heightMeters);
@@ -520,10 +527,13 @@ export const TowerTwinPage: React.FC = () => {
                       </span>
                       <span className="text-slate-400">·</span>
                       <span>
-                        {currentFrame.lat.toFixed(5)}, {currentFrame.lon.toFixed(5)}
+                        {(Number.isFinite(currentFrame.lat) ? currentFrame.lat : 0).toFixed(5)},{' '}
+                        {(Number.isFinite(currentFrame.lon) ? currentFrame.lon : 0).toFixed(5)}
                       </span>
                       <span className="text-slate-400">·</span>
-                      <span>Alt {currentFrame.altitudeAgl.toFixed(1)}m AGL</span>
+                      <span>
+                        Alt {(Number.isFinite(currentFrame.altitudeAgl) ? currentFrame.altitudeAgl : 0).toFixed(1)}m AGL
+                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -630,7 +640,7 @@ export const TowerTwinPage: React.FC = () => {
                   </h2>
                 </div>
                 <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                  Conf {(activeAsset.confidence * 100).toFixed(0)}%
+                  Conf {((Number.isFinite(activeAsset.confidence) ? activeAsset.confidence : 0) * 100).toFixed(0)}%
                 </span>
               </div>
 
@@ -655,7 +665,7 @@ export const TowerTwinPage: React.FC = () => {
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-500">Elevation</span>
                   <span className="font-mono text-slate-900 tabular-nums">
-                    Ring {activeAsset.ringNumber} · {activeAsset.heightMeters.toFixed(1)}m
+                    Ring {activeAsset.ringNumber} · {(Number.isFinite(activeAsset.heightMeters) ? activeAsset.heightMeters : 0).toFixed(1)}m
                   </span>
                 </div>
               </div>
@@ -671,13 +681,13 @@ export const TowerTwinPage: React.FC = () => {
                 <div className="p-2.5 rounded-xl bg-white border border-black/[0.07]">
                   <p className="text-[10px] text-slate-500">Mech Tilt</p>
                   <p className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
-                    {activeAsset.mechanicalTilt.toFixed(1)}°
+                    {(Number.isFinite(activeAsset.mechanicalTilt) ? activeAsset.mechanicalTilt : 0).toFixed(1)}°
                   </p>
                 </div>
                 <div className="p-2.5 rounded-xl bg-white border border-black/[0.07]">
                   <p className="text-[10px] text-slate-500">Elec Tilt</p>
                   <p className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
-                    {activeAsset.electricalTilt.toFixed(1)}°
+                    {(Number.isFinite(activeAsset.electricalTilt) ? activeAsset.electricalTilt : 0).toFixed(1)}°
                   </p>
                 </div>
               </div>
@@ -739,14 +749,28 @@ export const TowerTwinPage: React.FC = () => {
                 <div>
                   <p className="text-[11px] text-slate-300">Peak Airborne RSRP</p>
                   <p className="text-lg font-mono font-semibold tabular-nums">
-                    {activeAsset.band === 'Pending RF' && activeAsset.pci === 0 && activeAsset.peakRsrp <= -115
+                    {(activeAsset.auditStatus === 'Pending RF' || activeAsset.band === 'N/A' || activeAsset.band === 'Pending RF') &&
+                    activeAsset.pci === 0 &&
+                    activeAsset.peakRsrp <= -115
                       ? 'No RF Lock'
                       : `${activeAsset.peakRsrp} dBm`}
                   </p>
                 </div>
                 <div className="text-right font-mono text-[11px] text-slate-300 tabular-nums">
-                  <p>PCI {activeAsset.band === 'Pending RF' && activeAsset.pci === 0 ? '--' : activeAsset.pci}</p>
-                  <p>ARFCN {activeAsset.band === 'Pending RF' && activeAsset.arfcn === 0 ? '--' : activeAsset.arfcn}</p>
+                  <p>
+                    PCI{' '}
+                    {(activeAsset.auditStatus === 'Pending RF' || activeAsset.band === 'N/A' || activeAsset.band === 'Pending RF') &&
+                    activeAsset.pci === 0
+                      ? '--'
+                      : activeAsset.pci}
+                  </p>
+                  <p>
+                    ARFCN{' '}
+                    {(activeAsset.auditStatus === 'Pending RF' || activeAsset.band === 'N/A' || activeAsset.band === 'Pending RF') &&
+                    activeAsset.arfcn === 0
+                      ? '--'
+                      : activeAsset.arfcn}
+                  </p>
                 </div>
               </div>
             </div>
@@ -955,7 +979,7 @@ export const TowerTwinPage: React.FC = () => {
                         {asset.type}
                       </td>
                       <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
-                        R{asset.ringNumber} · {asset.heightMeters.toFixed(1)}m
+                        R{asset.ringNumber} · {(Number.isFinite(asset.heightMeters) ? asset.heightMeters : 0).toFixed(1)}m
                       </td>
                       <td className="py-2 px-3" onClick={(e) => e.stopPropagation()}>
                         <input

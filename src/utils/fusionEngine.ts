@@ -447,6 +447,12 @@ export async function extractVideoFramesForSrt(
       signal?.addEventListener('abort', onAbort, { once: true });
     });
 
+    if (video.videoWidth <= 0 || video.videoHeight <= 0) {
+      throw new Error(
+        'Video contains no decodable image track (videoWidth/Height is 0). Check codec compatibility (e.g. H.265/HEVC in browser); convert to H.264 MP4/WebM or enable Colab GPU OpenCV backend.'
+      );
+    }
+
     const duration = Math.max(0.5, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10);
     const sampleCount = Math.min(36, Math.max(8, srtPoints.length > 0 ? Math.min(36, srtPoints.length) : 18));
 
@@ -1151,15 +1157,18 @@ export function runSam31AutoSegmentationAndFusion(params: {
     }
   >();
 
+  const minAltM = Math.max(3.5, Math.min(10, tower.heightMeters * 0.18));
+  const minRing = tower.ringCount < 8 ? 1 : 2;
+
   for (let i = 0; i < splat.pointCount; i += 4) {
     const x = splat.positions[i * 3];
     const y = splat.positions[i * 3 + 1];
     const z = splat.positions[i * 3 + 2];
     const altM = y / WORLD_SCALE;
     const radM = Math.hypot(x, z) / WORLD_SCALE;
-    if (altM < 10 || radM < 0.8 || radM > 8.5) continue;
+    if (altM < minAltM || radM < 0.8 || radM > 8.5) continue;
 
-    const ringNum = Math.max(3, Math.min(tower.ringCount - 1, Math.round(altM / ringStep)));
+    const ringNum = Math.max(minRing, Math.min(tower.ringCount - 1, Math.round(altM / ringStep)));
     const az = ((Math.atan2(x, z) * 180) / Math.PI + 360) % 360;
     const sectorAz = (Math.round(az / 30) * 30) % 360;
 
@@ -1645,43 +1654,306 @@ export function parsePointCloudFile(
       opacities = opacities.slice(0, validCount);
     }
   } else if (lower.endsWith('.ply')) {
-    const text = new TextDecoder().decode(buffer.slice(0, Math.min(buffer.byteLength, 12_000_000)));
-    const lines = text.split(/\r?\n/);
-    const headerEnd = lines.findIndex((l) => l.trim() === 'end_header');
-    if (headerEnd === -1) return null;
-    const dataLines = lines.slice(headerEnd + 1).filter((l) => l.trim().length > 0);
-    if (dataLines.length === 0) return null;
-    const maxBudget = 48000;
-    const stride = dataLines.length > maxBudget ? dataLines.length / maxBudget : 1;
-    const maxPts = dataLines.length > maxBudget ? maxBudget : dataLines.length;
+    const bytes = new Uint8Array(buffer);
+    const headerScanLen = Math.min(bytes.length, 65536);
+    const headerProbe = new TextDecoder().decode(bytes.subarray(0, headerScanLen));
+    const endMatch = /end_header(?:\r?\n|\r)/.exec(headerProbe);
+    if (!endMatch) return null;
 
-    positions = new Float32Array(maxPts * 3);
-    colors = new Float32Array(maxPts * 3);
-    let validCount = 0;
-    for (let i = 0; i < maxPts; i++) {
-      const srcIdx = Math.min(dataLines.length - 1, Math.floor(i * stride));
-      const parts = dataLines[srcIdx].trim().split(/\s+/).map(Number);
-      if (!Number.isFinite(parts[0]) || !Number.isFinite(parts[1]) || !Number.isFinite(parts[2])) {
-        continue;
+    const headerEndCharIdx = endMatch.index + endMatch[0].length;
+    const headerText = headerProbe.slice(0, endMatch.index);
+    const headerByteOffset = new TextEncoder().encode(headerProbe.slice(0, headerEndCharIdx)).byteLength;
+
+    let plyFormat: 'ascii' | 'binary_little_endian' | 'binary_big_endian' = 'ascii';
+    let vertexCount = 0;
+    let inVertexElement = false;
+    const vertexProps: Array<{ name: string; type: string; size: number; offset: number }> = [];
+    let vertexStride = 0;
+
+    const plyTypeSize = (t: string): number => {
+      switch (t) {
+        case 'char':
+        case 'int8':
+        case 'uchar':
+        case 'uint8':
+          return 1;
+        case 'short':
+        case 'int16':
+        case 'ushort':
+        case 'uint16':
+          return 2;
+        case 'int':
+        case 'int32':
+        case 'uint':
+        case 'uint32':
+        case 'float':
+        case 'float32':
+          return 4;
+        case 'double':
+        case 'float64':
+          return 8;
+        default:
+          return 0;
       }
-      positions[validCount * 3] = parts[0];
-      positions[validCount * 3 + 1] = parts[1];
-      positions[validCount * 3 + 2] = parts[2];
-      if (parts.length >= 6 && Number.isFinite(parts[3]) && Number.isFinite(parts[4]) && Number.isFinite(parts[5])) {
-        const scale = parts[3] > 1 || parts[4] > 1 || parts[5] > 1 ? 1 / 255 : 1;
-        colors[validCount * 3] = Math.min(1, Math.max(0, parts[3] * scale));
-        colors[validCount * 3 + 1] = Math.min(1, Math.max(0, parts[4] * scale));
-        colors[validCount * 3 + 2] = Math.min(1, Math.max(0, parts[5] * scale));
-      } else {
-        colors[validCount * 3] = 0.55;
-        colors[validCount * 3 + 1] = 0.72;
-        colors[validCount * 3 + 2] = 0.85;
+    };
+
+    const readPlyNumber = (view: DataView, byteOff: number, type: string, littleEndian: boolean): number => {
+      switch (type) {
+        case 'char':
+        case 'int8':
+          return view.getInt8(byteOff);
+        case 'uchar':
+        case 'uint8':
+          return view.getUint8(byteOff);
+        case 'short':
+        case 'int16':
+          return view.getInt16(byteOff, littleEndian);
+        case 'ushort':
+        case 'uint16':
+          return view.getUint16(byteOff, littleEndian);
+        case 'int':
+        case 'int32':
+          return view.getInt32(byteOff, littleEndian);
+        case 'uint':
+        case 'uint32':
+          return view.getUint32(byteOff, littleEndian);
+        case 'float':
+        case 'float32':
+          return view.getFloat32(byteOff, littleEndian);
+        case 'double':
+        case 'float64':
+          return view.getFloat64(byteOff, littleEndian);
+        default:
+          return NaN;
       }
-      validCount++;
+    };
+
+    for (const rawLine of headerText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('comment') || line.startsWith('obj_info')) continue;
+      const tokens = line.split(/\s+/);
+      if (tokens[0] === 'format') {
+        if (tokens[1] === 'binary_little_endian') plyFormat = 'binary_little_endian';
+        else if (tokens[1] === 'binary_big_endian') plyFormat = 'binary_big_endian';
+        else plyFormat = 'ascii';
+      } else if (tokens[0] === 'element') {
+        inVertexElement = tokens[1] === 'vertex';
+        if (inVertexElement) {
+          vertexCount = Math.max(0, parseInt(tokens[2] || '0', 10) || 0);
+        }
+      } else if (tokens[0] === 'property' && inVertexElement) {
+        if (tokens[1] === 'list') {
+          inVertexElement = false;
+          continue;
+        }
+        const propType = tokens[1];
+        const propName = tokens[2];
+        const sz = plyTypeSize(propType);
+        if (sz === 0 || !propName) continue;
+        vertexProps.push({ name: propName, type: propType, size: sz, offset: vertexStride });
+        vertexStride += sz;
+      }
     }
-    if (validCount === 0) return null;
-    positions = positions.slice(0, validCount * 3);
-    colors = colors.slice(0, validCount * 3);
+
+    const SH_C0 = 0.28209479177387814;
+
+    if (plyFormat === 'ascii') {
+      const bodyText = new TextDecoder().decode(bytes.subarray(headerByteOffset, Math.min(bytes.length, 24_000_000)));
+      const dataLines = bodyText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (dataLines.length === 0) return null;
+      const maxBudget = 48000;
+      const effectiveRows = vertexCount > 0 ? Math.min(vertexCount, dataLines.length) : dataLines.length;
+      const stride = effectiveRows > maxBudget ? effectiveRows / maxBudget : 1;
+      const maxPts = effectiveRows > maxBudget ? maxBudget : effectiveRows;
+
+      const idxOf = (name: string) => vertexProps.findIndex((p) => p.name === name);
+      const ix = idxOf('x') >= 0 ? idxOf('x') : 0;
+      const iy = idxOf('y') >= 0 ? idxOf('y') : 1;
+      const iz = idxOf('z') >= 0 ? idxOf('z') : 2;
+      const ir = idxOf('red') >= 0 ? idxOf('red') : idxOf('r');
+      const ig = idxOf('green') >= 0 ? idxOf('green') : idxOf('g');
+      const ib = idxOf('blue') >= 0 ? idxOf('blue') : idxOf('b');
+      const idc0 = idxOf('f_dc_0');
+      const idc1 = idxOf('f_dc_1');
+      const idc2 = idxOf('f_dc_2');
+
+      positions = new Float32Array(maxPts * 3);
+      colors = new Float32Array(maxPts * 3);
+      let validCount = 0;
+      for (let i = 0; i < maxPts; i++) {
+        const srcIdx = Math.min(effectiveRows - 1, Math.floor(i * stride));
+        const parts = dataLines[srcIdx].trim().split(/\s+/).map(Number);
+        const px = parts[ix];
+        const py = parts[iy];
+        const pz = parts[iz];
+        if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) continue;
+        positions[validCount * 3] = px;
+        positions[validCount * 3 + 1] = py;
+        positions[validCount * 3 + 2] = pz;
+
+        if (idc0 >= 0 && idc1 >= 0 && idc2 >= 0 && Number.isFinite(parts[idc0])) {
+          colors[validCount * 3] = Math.min(1, Math.max(0, 0.5 + SH_C0 * parts[idc0]));
+          colors[validCount * 3 + 1] = Math.min(1, Math.max(0, 0.5 + SH_C0 * parts[idc1]));
+          colors[validCount * 3 + 2] = Math.min(1, Math.max(0, 0.5 + SH_C0 * parts[idc2]));
+        } else {
+          const rIdx = ir >= 0 ? ir : 3;
+          const gIdx = ig >= 0 ? ig : 4;
+          const bIdx = ib >= 0 ? ib : 5;
+          if (parts.length > bIdx && Number.isFinite(parts[rIdx]) && Number.isFinite(parts[gIdx]) && Number.isFinite(parts[bIdx])) {
+            const cScale = parts[rIdx] > 1 || parts[gIdx] > 1 || parts[bIdx] > 1 ? 1 / 255 : 1;
+            colors[validCount * 3] = Math.min(1, Math.max(0, parts[rIdx] * cScale));
+            colors[validCount * 3 + 1] = Math.min(1, Math.max(0, parts[gIdx] * cScale));
+            colors[validCount * 3 + 2] = Math.min(1, Math.max(0, parts[bIdx] * cScale));
+          } else {
+            colors[validCount * 3] = 0.55;
+            colors[validCount * 3 + 1] = 0.72;
+            colors[validCount * 3 + 2] = 0.85;
+          }
+        }
+        validCount++;
+      }
+      if (validCount === 0) return null;
+      positions = positions.slice(0, validCount * 3);
+      colors = colors.slice(0, validCount * 3);
+    } else {
+      const littleEndian = plyFormat === 'binary_little_endian';
+      if (vertexStride <= 0 || vertexCount <= 0) return null;
+      const availableRows = Math.floor((buffer.byteLength - headerByteOffset) / vertexStride);
+      const rawCount = Math.min(vertexCount, availableRows);
+      if (rawCount <= 0) return null;
+
+      const findProp = (names: string[]) => vertexProps.find((p) => names.includes(p.name));
+      const pxProp = findProp(['x']);
+      const pyProp = findProp(['y']);
+      const pzProp = findProp(['z']);
+      if (!pxProp || !pyProp || !pzProp) return null;
+
+      const rProp = findProp(['red', 'r', 'diffuse_red']);
+      const gProp = findProp(['green', 'g', 'diffuse_green']);
+      const bProp = findProp(['blue', 'b', 'diffuse_blue']);
+      const dc0Prop = findProp(['f_dc_0']);
+      const dc1Prop = findProp(['f_dc_1']);
+      const dc2Prop = findProp(['f_dc_2']);
+      const opProp = findProp(['opacity', 'alpha']);
+      const s0Prop = findProp(['scale_0']);
+      const s1Prop = findProp(['scale_1']);
+      const s2Prop = findProp(['scale_2']);
+      const r0Prop = findProp(['rot_0']);
+      const r1Prop = findProp(['rot_1']);
+      const r2Prop = findProp(['rot_2']);
+      const r3Prop = findProp(['rot_3']);
+
+      const maxBudget = 48000;
+      const stride = rawCount > maxBudget ? rawCount / maxBudget : 1;
+      const count = rawCount > maxBudget ? maxBudget : rawCount;
+      const view = new DataView(buffer);
+
+      positions = new Float32Array(count * 3);
+      colors = new Float32Array(count * 3);
+      const hasScales = Boolean(s0Prop && s1Prop && s2Prop);
+      const hasQuats = Boolean(r0Prop && r1Prop && r2Prop && r3Prop);
+      const hasOpacities = Boolean(opProp);
+      if (hasScales) scales = new Float32Array(count * 3);
+      if (hasQuats) quats = new Float32Array(count * 4);
+      if (hasOpacities) opacities = new Float32Array(count);
+
+      let validCount = 0;
+      for (let i = 0; i < count; i++) {
+        const srcIdx = Math.min(rawCount - 1, Math.floor(i * stride));
+        const rowOff = headerByteOffset + srcIdx * vertexStride;
+        const px = readPlyNumber(view, rowOff + pxProp.offset, pxProp.type, littleEndian);
+        const py = readPlyNumber(view, rowOff + pyProp.offset, pyProp.type, littleEndian);
+        const pz = readPlyNumber(view, rowOff + pzProp.offset, pzProp.type, littleEndian);
+        if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) continue;
+
+        positions[validCount * 3] = px;
+        positions[validCount * 3 + 1] = py;
+        positions[validCount * 3 + 2] = pz;
+
+        if (dc0Prop && dc1Prop && dc2Prop) {
+          const dc0 = readPlyNumber(view, rowOff + dc0Prop.offset, dc0Prop.type, littleEndian);
+          const dc1 = readPlyNumber(view, rowOff + dc1Prop.offset, dc1Prop.type, littleEndian);
+          const dc2 = readPlyNumber(view, rowOff + dc2Prop.offset, dc2Prop.type, littleEndian);
+          colors[validCount * 3] = Number.isFinite(dc0) ? Math.min(1, Math.max(0, 0.5 + SH_C0 * dc0)) : 0.7;
+          colors[validCount * 3 + 1] = Number.isFinite(dc1) ? Math.min(1, Math.max(0, 0.5 + SH_C0 * dc1)) : 0.7;
+          colors[validCount * 3 + 2] = Number.isFinite(dc2) ? Math.min(1, Math.max(0, 0.5 + SH_C0 * dc2)) : 0.7;
+        } else if (rProp && gProp && bProp) {
+          const cr = readPlyNumber(view, rowOff + rProp.offset, rProp.type, littleEndian);
+          const cg = readPlyNumber(view, rowOff + gProp.offset, gProp.type, littleEndian);
+          const cb = readPlyNumber(view, rowOff + bProp.offset, bProp.type, littleEndian);
+          const cScale = rProp.type === 'uchar' || rProp.type === 'uint8' || cr > 1 || cg > 1 || cb > 1 ? 1 / 255 : 1;
+          colors[validCount * 3] = Number.isFinite(cr) ? Math.min(1, Math.max(0, cr * cScale)) : 0.55;
+          colors[validCount * 3 + 1] = Number.isFinite(cg) ? Math.min(1, Math.max(0, cg * cScale)) : 0.72;
+          colors[validCount * 3 + 2] = Number.isFinite(cb) ? Math.min(1, Math.max(0, cb * cScale)) : 0.85;
+        } else {
+          colors[validCount * 3] = 0.55;
+          colors[validCount * 3 + 1] = 0.72;
+          colors[validCount * 3 + 2] = 0.85;
+        }
+
+        if (opacities && opProp) {
+          const rawOp = readPlyNumber(view, rowOff + opProp.offset, opProp.type, littleEndian);
+          const is3dgsPly = Boolean(dc0Prop || s0Prop);
+          // 3DGS PLY stores logit opacity (including 0.0 -> 0.5); uint8 stores 0..255; normalized stores 0..1
+          let alpha = 0.9;
+          if (Number.isFinite(rawOp)) {
+            if (opProp.type === 'uchar' || opProp.type === 'uint8') {
+              alpha = rawOp / 255;
+            } else if (is3dgsPly || rawOp < 0 || rawOp > 1) {
+              alpha = 1 / (1 + Math.exp(-Math.max(-10, Math.min(10, rawOp))));
+            } else {
+              alpha = rawOp;
+            }
+          }
+          opacities[validCount] = Math.min(1, Math.max(0.05, alpha));
+        }
+
+        if (scales && s0Prop && s1Prop && s2Prop) {
+          const s0 = readPlyNumber(view, rowOff + s0Prop.offset, s0Prop.type, littleEndian);
+          const s1 = readPlyNumber(view, rowOff + s1Prop.offset, s1Prop.type, littleEndian);
+          const s2 = readPlyNumber(view, rowOff + s2Prop.offset, s2Prop.type, littleEndian);
+          const toScale = (v: number) =>
+            Number.isFinite(v) ? (v <= 0 || v > 1 ? Math.exp(Math.max(-8, Math.min(1, v))) : v) : 0.085;
+          scales[validCount * 3] = toScale(s0);
+          scales[validCount * 3 + 1] = toScale(s1);
+          scales[validCount * 3 + 2] = toScale(s2);
+        }
+
+        if (quats && r0Prop && r1Prop && r2Prop && r3Prop) {
+          let qw = readPlyNumber(view, rowOff + r0Prop.offset, r0Prop.type, littleEndian);
+          let qx = readPlyNumber(view, rowOff + r1Prop.offset, r1Prop.type, littleEndian);
+          let qy = readPlyNumber(view, rowOff + r2Prop.offset, r2Prop.type, littleEndian);
+          let qz = readPlyNumber(view, rowOff + r3Prop.offset, r3Prop.type, littleEndian);
+          const qNorm = Number.isFinite(qw + qx + qy + qz) ? Math.hypot(qw, qx, qy, qz) : 0;
+          if (qNorm > 1e-4) {
+            qw /= qNorm;
+            qx /= qNorm;
+            qy /= qNorm;
+            qz /= qNorm;
+          } else {
+            qw = 1;
+            qx = 0;
+            qy = 0;
+            qz = 0;
+          }
+          quats[validCount * 4] = qw;
+          quats[validCount * 4 + 1] = qx;
+          quats[validCount * 4 + 2] = qy;
+          quats[validCount * 4 + 3] = qz;
+        }
+
+        validCount++;
+      }
+
+      if (validCount === 0) return null;
+      if (validCount < count) {
+        positions = positions.slice(0, validCount * 3);
+        colors = colors.slice(0, validCount * 3);
+        if (scales) scales = scales.slice(0, validCount * 3);
+        if (quats) quats = quats.slice(0, validCount * 4);
+        if (opacities) opacities = opacities.slice(0, validCount);
+      }
+    }
   }
 
   if (!positions || !colors) return null;

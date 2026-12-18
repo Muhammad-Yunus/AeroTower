@@ -309,6 +309,46 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     });
     expect(snapNanRes.status).toBe(200);
 
+    // 5b. Out-of-range coordinates rejected cleanly with 400, idempotent PUT /api/rf-logs, and 0-byte video -> 404
+    const badCoordRes = await fetch(`${baseUrl}/api/towers`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'tw-bad-coord',
+        code: 'BAD-COORD',
+        name: 'Out of bounds tower',
+        lat: 120.5,
+        lon: -210.0,
+      }),
+    });
+    expect(badCoordRes.status).toBe(400);
+
+    const rfSyncRes = await fetch(`${baseUrl}/api/rf-logs`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rawLogs: [
+          { scan_time: '2026-12-16T10:00:00Z', lat: -6.2, lon: 106.8, altitude: 45, mcc: '510', mnc: '10', operator_name: 'Telkomsel', rat: '5G NR', freq: '2300 MHz', arfcn: 465210, pci: 304, rsrp: -55, rsrq: -8, sinr: 20 },
+          { id: 'rf-fixed-id', scan_time: '2026-12-16T10:00:02Z', lat: -6.2, lon: 106.8, altitude: 46, mcc: '510', mnc: '10', operator_name: 'Telkomsel', rat: '5G NR', freq: '2300 MHz', arfcn: 465210, pci: 304, rsrp: -54, rsrq: -8, sinr: 21 },
+          { id: 'rf-fixed-id', scan_time: '2026-12-16T10:00:04Z', lat: -6.2, lon: 106.8, altitude: 47, mcc: '510', mnc: '10', operator_name: 'Telkomsel', rat: '5G NR', freq: '2300 MHz', arfcn: 465210, pci: 304, rsrp: -53, rsrq: -8, sinr: 22 },
+        ],
+      }),
+    });
+    expect(rfSyncRes.status).toBe(200);
+    const rfSyncBody = (await rfSyncRes.json()) as { ok: boolean; count: number };
+    expect(rfSyncBody.ok).toBe(true);
+    expect(rfSyncBody.count).toBe(3);
+
+    const zeroFd = new FormData();
+    zeroFd.append('video', new Blob([], { type: 'video/mp4' }), 'empty_track.mp4');
+    await fetch(`${baseUrl}/api/towers/${towerId}/media-upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: zeroFd,
+    });
+    const zeroVidRes = await fetch(`${baseUrl}/api/towers/${towerId}/video`);
+    expect(zeroVidRes.status).toBe(404);
+
     // 6. Delete tower and verify media files are cleaned from disk and endpoints return 404
     const delRes = await fetch(`${baseUrl}/api/towers/${towerId}`, {
       method: 'DELETE',

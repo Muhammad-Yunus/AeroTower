@@ -25,6 +25,7 @@ export const TowerManagementPage: React.FC = () => {
   const [newLat, setNewLat] = useState(-6.1944);
   const [newLon, setNewLon] = useState(106.8229);
   const [newDatum, setNewDatum] = useState(12);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const filteredTowers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -47,25 +48,46 @@ export const TowerManagementPage: React.FC = () => {
 
   const handleCreateTower = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newCode.trim()) return;
+    setFormError(null);
+    if (!newName.trim() || !newCode.trim()) {
+      setFormError('Tower ID Code and Site Name are required.');
+      return;
+    }
+    const latNum = Number(newLat);
+    const lonNum = Number(newLon);
+    const heightNum = Number(newHeight);
+    const datumNum = Number(newDatum);
+    if (!Number.isFinite(latNum) || latNum < -90 || latNum > 90) {
+      setFormError('Latitude must be between -90 and 90 degrees.');
+      return;
+    }
+    if (!Number.isFinite(lonNum) || lonNum < -180 || lonNum > 180) {
+      setFormError('Longitude must be between -180 and 180 degrees.');
+      return;
+    }
+    if (!Number.isFinite(heightNum) || heightNum < 12 || heightNum > 300) {
+      setFormError('Tower height must be between 12m and 300m.');
+      return;
+    }
+
     const id = `tower-${Date.now()}`;
-    const ringCount = Math.max(8, Math.round(newHeight / 4));
+    const ringCount = Math.max(4, Math.round(heightNum / 4));
     const baseTower = {
       id,
       code: newCode.trim().toUpperCase(),
       name: newName.trim(),
       region: newRegion.trim() || 'Jakarta Pusat',
-      address: `${newRegion.trim()} Telecom Corridor`,
-      lat: Number(newLat) || -6.1944,
-      lon: Number(newLon) || 106.8229,
+      address: `${newRegion.trim() || 'Jakarta Pusat'} Telecom Corridor`,
+      lat: latNum,
+      lon: lonNum,
       structureType: newType,
-      heightMeters: Number(newHeight) || 56,
+      heightMeters: heightNum,
       ringCount,
-      groundElevationMsl: Number(newDatum) || 0,
+      groundElevationMsl: Number.isFinite(datumNum) ? datumNum : 0,
       lastAuditAt: 'Awaiting Drone Video + RF CSV Scan',
       opnameProgress: 0,
       rfVerifiedProgress: 0,
-      summary: `Registered ${newType} (${newHeight}m, ${ringCount} rings) awaiting airborne 3DGS reconstruction & SAM 3.1 RF auto-segmentation.`,
+      summary: `Registered ${newType} (${heightNum}m, ${ringCount} rings) awaiting airborne 3DGS reconstruction & SAM 3.1 RF auto-segmentation.`,
       assets: [],
       flightFrames: [],
     };
@@ -81,6 +103,7 @@ export const TowerManagementPage: React.FC = () => {
     addTower(newTower);
     setNewName('');
     setNewCode('');
+    setFormError(null);
     setModalOpen(false);
     navigate('sync-pipeline', { pipelineTab: 'pipeline', towerId: newTower.id });
   };
@@ -335,12 +358,21 @@ export const TowerManagementPage: React.FC = () => {
               <h2 className="text-base font-semibold text-slate-900">Register New Tower Site</h2>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  setFormError(null);
+                  setModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {formError && (
+              <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs">
+                {formError}
+              </div>
+            )}
 
             <div className="space-y-3 text-xs">
               <div>

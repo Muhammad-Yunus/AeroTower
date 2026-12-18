@@ -226,6 +226,9 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      disposed = true;
+      window.clearTimeout(frameId);
+      cancelAnimationFrame(frameId);
       setWebglError(true);
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
@@ -1304,16 +1307,18 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         _vec3B.copy(targetEntry.worldPos);
         droneGroup.lookAt(_vec3B.x, droneGroup.position.y, _vec3B.z);
         const dy = _vec3B.y - droneGroup.position.y;
-        const horizDist = Math.hypot(
-          _vec3B.x - droneGroup.position.x,
-          _vec3B.z - droneGroup.position.z
+        const horizDist = Math.max(
+          0.05,
+          Math.hypot(_vec3B.x - droneGroup.position.x, _vec3B.z - droneGroup.position.z)
         );
         droneModel.gimbalAssembly.rotation.x = THREE.MathUtils.clamp(
           -Math.atan2(dy, horizDist),
           -0.45,
           0.45
         );
-        _vec3Dir.copy(_vec3B).sub(droneGroup.position).normalize();
+        _vec3Dir.copy(_vec3B).sub(droneGroup.position);
+        if (_vec3Dir.lengthSq() > 1e-6) _vec3Dir.normalize();
+        else _vec3Dir.set(0, 0, 1);
       } else {
         droneGroup.lookAt(0, droneGroup.position.y, 0);
         droneModel.gimbalAssembly.rotation.x = 0.2;
@@ -1341,12 +1346,16 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         _vec3B.copy(targetEntry.worldPos);
         const startPos = droneModel.laserOriginLocal.clone().applyMatrix4(droneGroup.matrixWorld);
         const dist = startPos.distanceTo(_vec3B);
-        laserMesh.visible = true;
-        laserMesh.position.copy(startPos).add(_vec3B).multiplyScalar(0.5);
-        laserMesh.scale.set(1, dist, 1);
-        _vec3Dir.copy(_vec3B).sub(startPos).normalize();
-        _quat.setFromUnitVectors(_up, _vec3Dir);
-        laserMesh.quaternion.copy(_quat);
+        if (dist >= 0.05) {
+          laserMesh.visible = true;
+          laserMesh.position.copy(startPos).add(_vec3B).multiplyScalar(0.5);
+          laserMesh.scale.set(1, dist, 1);
+          _vec3Dir.copy(_vec3B).sub(startPos).normalize();
+          _quat.setFromUnitVectors(_up, _vec3Dir);
+          laserMesh.quaternion.copy(_quat);
+        } else {
+          laserMesh.visible = false;
+        }
 
         targetReticle.visible = true;
         targetReticle.position.copy(_vec3B);
@@ -1457,7 +1466,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         }
         gl.flush();
         const poll = () => {
-          if (disposed) {
+          if (disposed || gl.isContextLost?.()) {
             try {
               gl.deleteSync(sync);
             } catch {
@@ -1465,11 +1474,22 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
             }
             return;
           }
-          const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
-          if (state === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
-          } else {
-            gl.deleteSync(sync);
+          try {
+            const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+            if (state === gl.UNSIGNALED) {
+              frameId = window.setTimeout(poll, 5);
+            } else {
+              gl.deleteSync(sync);
+              frameId = window.setTimeout(() => {
+                if (!disposed) cb();
+              }, 80);
+            }
+          } catch {
+            try {
+              gl.deleteSync(sync);
+            } catch {
+              // ignore cleanup errors
+            }
             frameId = window.setTimeout(() => {
               if (!disposed) cb();
             }, 80);

@@ -432,6 +432,69 @@ class TestColabFusionAndStorage(unittest.TestCase):
         self.assertEqual(len(res["flightFrames"]), 1)
         self.assertEqual(res["flightFrames"][0]["pci"], 304)
 
+    def test_colab_report_html_handles_none_kpi_values(self):
+        try:
+            from colab_backend import main as colab_main
+        except ImportError:
+            self.skipTest("Requires Colab FastAPI dependencies")
+
+        job_id = "job-none-kpi-test"
+        with colab_main.CACHE_LOCK:
+            colab_main.JOB_CACHE[job_id] = {
+                "towerId": "tw-none",
+                "assets": [],
+                "report": {
+                    "towerName": None,
+                    "splatPointCount": None,
+                    "segmentedAssetCount": "invalid",
+                    "verifiedAssetCount": None,
+                    "syncedFrameCount": None,
+                    "rfCount": None,
+                    "samMode": None,
+                    "gsplatMode": None,
+                },
+            }
+        try:
+            resp = colab_main.download_report_html(job_id)
+            self.assertEqual(resp.status_code, 200)
+            html_str = resp.body.decode("utf-8")
+            self.assertIn("Aero Tower Engineering Report", html_str)
+        finally:
+            with colab_main.CACHE_LOCK:
+                colab_main.JOB_CACHE.pop(job_id, None)
+
+    def test_colab_execute_pipeline_rejects_out_of_range_coords(self):
+        try:
+            from fastapi import HTTPException
+            from colab_backend import main as colab_main
+        except ImportError:
+            self.skipTest("Requires Colab FastAPI dependencies")
+
+        with self.assertRaises(HTTPException) as ctx:
+            colab_main._execute_fusion_pipeline(
+                job_id="job-bad-lat",
+                video_path=None,
+                video_name=None,
+                srt_bytes=None,
+                rf_bytes=None,
+                rf_name=None,
+                tower_id="tw-bad",
+                tower_name="Bad Coord",
+                tower_code="BAD",
+                tower_region="Test",
+                tower_address="",
+                tower_lat=145.0,
+                tower_lon=106.8,
+                height_meters=60.0,
+                ring_count=15,
+                structure_type="SST 4-Leg",
+                time_drift_sec=0.0,
+                datum_m=0.0,
+                operators_json="[]",
+                bands_json="[]",
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
