@@ -518,17 +518,25 @@ class TestColabFusionAndStorage(unittest.TestCase):
         import numpy as np
 
         assert fp is not None
-        frame1 = np.zeros((180, 320, 3), dtype=np.uint8)
-        frame1[40:140, 120:200] = 220
-        frame1[60:120, 140:180] = 80
+        def _make_box_frame(shift_x: int):
+            img = np.zeros((180, 320, 3), dtype=np.uint8)
+            x0, x1 = 120 + shift_x, 200 + shift_x
+            img[40:140, x0:x1] = 220
+            # Textured interior (diagonal + 8px stripes) ensures both Shi-Tomasi
+            # corners and 4px-strided Sobel sampling detect edges on any shift.
+            for r in range(44, 136, 8):
+                img[r : r + 3, x0 + 4 : x1 - 4] = 40
+            for c in range(x0 + 4, x1 - 4, 8):
+                img[44:136, c : c + 3] = 40
+            return img
 
-        frame2 = np.zeros((180, 320, 3), dtype=np.uint8)
-        frame2[40:140, 126:206] = 220
-        frame2[60:120, 146:186] = 80
+        frame1 = _make_box_frame(0)
+        frame2 = _make_box_frame(6)
 
         _, prev_gray, prev_pts, _ = fp._analyze_video_frame(frame1, None, None, 0, 0.0)
         rec2, _, _, mean_flow = fp._analyze_video_frame(frame2, prev_gray, prev_pts, 1, 0.5)
         self.assertGreater(mean_flow, 1.0)
+        self.assertLess(mean_flow, 15.0)
         self.assertGreater(len(rec2["features"]), 0)
 
 
