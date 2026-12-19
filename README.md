@@ -15,7 +15,7 @@
 
 <br/>
 
-<a href="https://colab.research.google.com/github/YOUR_USERNAME/YOUR_AEROTOWER_REPO/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
+<a href="https://colab.research.google.com/github/Muhammad-Yunus/AeroTower/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
 </div>
 
@@ -210,8 +210,8 @@ flowchart LR
 ### 1. Clone & Install Dependencies
 
 ```bash
-git clone <your-repository-url>
-cd aerotower
+git clone https://github.com/Muhammad-Yunus/AeroTower.git
+cd AeroTower
 npm install
 ```
 
@@ -292,9 +292,7 @@ NODE_ENV=production PORT=3000 npm start
 
 ### Option B: Run the Whole Aero Tower App on Google Colab (All-in-One)
 
-<a href="https://colab.research.google.com/github/YOUR_USERNAME/YOUR_AEROTOWER_REPO/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
-
-> Replace `YOUR_USERNAME/YOUR_AEROTOWER_REPO` (and branch `main`, if different) in the badge links above and in the notebook's `REPO_URL` cell with your GitHub repository path.
+<a href="https://colab.research.google.com/github/Muhammad-Yunus/AeroTower/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
 Everything runs inside **one Google Colab T4/L4/A100 runtime** — the React frontend, Express + SQLite backend (`:3000`), and the FastAPI PyTorch/CUDA GPU engine (`127.0.0.1:8000`) connected internally via the same-origin `/colab-gpu` proxy and exposed through a single **ngrok HTTPS URL**:
 

@@ -18,7 +18,7 @@ Folder ini berisi **GPU Engine Python (FastAPI + OpenCV + PyTorch + SciPy + SQLi
 - `.env.example` — Contoh variabel lingkungan (`HF_TOKEN`, `SAM_MODEL_ID`, `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`, `AEROTOWER_DB_PATH`).
 
 ## Cara Menjalankan Penuh di Google Colab
-1. Buka [`AeroTower_Colab_Backend.ipynb` di Google Colab](https://colab.research.google.com/github/YOUR_USERNAME/YOUR_AEROTOWER_REPO/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb) (ganti `YOUR_USERNAME/YOUR_AEROTOWER_REPO` dan branch `main` sesuai repo GitHub Anda) lalu pilih **Runtime → Change runtime type → T4 GPU**.
+1. Buka [`AeroTower_Colab_Backend.ipynb` di Google Colab](https://colab.research.google.com/github/Muhammad-Yunus/AeroTower/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb) lalu pilih **Runtime → Change runtime type → T4 GPU**.
 2. Jalankan sel **Clone Repo**, **Node.js 22 + npm + smoke test**, dan **Python GPU Dependencies + self-check**.
 3. Isi `.env` atau **Colab Secrets** (`GMAPS_API_KEY`, `NGROK_AUTHTOKEN`, serta opsional `HF_TOKEN`, `COLAB_API_TOKEN`, `RUSTFS_*`).
 4. Jalankan sel **Type-Check, Build & Vitest**, lalu jalankan sel **Pre-Flight Readiness Gate & Launch** — tunnel `ngrok` hanya dibuka setelah Express (`:3000`), FastAPI GPU (`:8000`), dan proxy internal `/colab-gpu/health` terkonfirmasi sehat.
