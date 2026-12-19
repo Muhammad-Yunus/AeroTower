@@ -11,6 +11,8 @@ import math
 import os
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -25,11 +27,24 @@ logger = get_logger("storage")
 try:
     import boto3
     from botocore.client import Config as BotoConfig
+    from botocore.exceptions import ClientError as BotoClientError
     HAS_BOTO3 = True
 except Exception:
     boto3 = None  # type: ignore
     BotoConfig = None  # type: ignore
+    BotoClientError = None  # type: ignore
     HAS_BOTO3 = False
+
+
+def _is_s3_missing_bucket_error(exc: Exception) -> bool:
+    """Returns True only when S3 explicitly reports the bucket does not exist."""
+    if BotoClientError is not None and isinstance(exc, BotoClientError):
+        resp = getattr(exc, "response", None) or {}
+        code = str((resp.get("Error") or {}).get("Code") or "").strip()
+        http_status = int((resp.get("ResponseMetadata") or {}).get("HTTPStatusCode") or 0)
+        return code in {"404", "NoSuchBucket", "NotFound"} or http_status == 404
+    code_attr = str(getattr(exc, "code", "") or "").strip()
+    return code_attr in {"404", "NoSuchBucket", "NotFound"}
 
 try:
     import psycopg2
@@ -126,7 +141,7 @@ def _ensure_dirs() -> None:
 class _DbSession:
     """Thin dual-mode wrapper over psycopg2 (PostgreSQL) or sqlite3."""
 
-    def __init__(self, as_dict: bool = False) -> None:
+    def __init__(self, as_dict: bool = False, connect_timeout: int = 10) -> None:
         cfg = _get_pg_config()
         self.engine = "postgresql" if cfg["enabled"] else "sqlite"
         self.towers_table = "colab_towers" if self.engine == "postgresql" else "towers"
@@ -146,7 +161,7 @@ class _DbSession:
                 user=cfg["user"],
                 password=cfg["password"],
                 sslmode=cfg["sslmode"],
-                connect_timeout=10,
+                connect_timeout=max(1, int(connect_timeout)),
                 options=f"-c search_path={schema},public",
             )
         else:
@@ -206,82 +221,171 @@ def _safe_json_loads(raw: Any, fallback: Any) -> Any:
         return fallback
 
 
-def init_db() -> Dict[str, Any]:
-    """Initializes persistent PostgreSQL or SQLite tables for towers and 3DGS/RF fusion jobs."""
+_DB_INIT_LOCK = threading.Lock()
+_DB_INIT_DONE_KEYS: set[str] = set()
+_DB_HEALTH_LOCK = threading.Lock()
+_DB_HEALTH_CACHE: Dict[str, Any] = {"key": "", "ts": 0.0, "result": None}
+_DB_HEALTH_INFLIGHT: Dict[str, threading.Event] = {}
+
+
+def init_db(force: bool = False) -> Dict[str, Any]:
+    """Initializes persistent PostgreSQL or SQLite tables once per target DB."""
     _ensure_dirs()
-    session = _DbSession()
-    float_type = "DOUBLE PRECISION" if session.engine == "postgresql" else "REAL"
-    try:
-        if session.engine == "postgresql":
-            schema = session.cfg["schema"]
-            if schema != "public":
-                session.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-                session.execute(f'SET search_path TO "{schema}", public')
-        else:
-            session.execute("PRAGMA journal_mode=WAL;")
+    ident = _db_identity()
+    cache_key = f"{ident['dbEngine']}|{ident['dbTarget']}"
+    if not force and cache_key in _DB_INIT_DONE_KEYS:
+        return {"dbReady": True, **ident}
 
-        towers_tbl = session.towers_table
-        session.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS {towers_tbl} (
-                tower_id TEXT PRIMARY KEY,
-                tower_name TEXT NOT NULL,
-                lat {float_type} NOT NULL,
-                lon {float_type} NOT NULL,
-                height_meters {float_type} NOT NULL,
-                ring_count INTEGER NOT NULL,
-                structure_type TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        # Backward-compatible schema migrations for rich GIS tower persistence
-        migrations: List[Tuple[str, str]] = [
-            ("code", "TEXT DEFAULT ''"),
-            ("region", "TEXT DEFAULT 'Field Scan'"),
-            ("address", "TEXT DEFAULT ''"),
-            ("ground_elevation_msl", f"{float_type} DEFAULT 6.0"),
-            ("summary", "TEXT DEFAULT ''"),
-            ("assets_json", "TEXT DEFAULT '[]'"),
-        ]
-        if session.engine == "postgresql":
-            for col_name, col_def in migrations:
-                session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
-        else:
-            existing_cols = {
-                row[1] for row in session.fetchall(f"PRAGMA table_info({towers_tbl})")
-            }
-            for col_name, col_def in migrations:
-                if col_name not in existing_cols:
-                    session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN {col_name} {col_def}")
+    with _DB_INIT_LOCK:
+        if not force and cache_key in _DB_INIT_DONE_KEYS:
+            return {"dbReady": True, **ident}
+        session = _DbSession()
+        float_type = "DOUBLE PRECISION" if session.engine == "postgresql" else "REAL"
+        try:
+            if session.engine == "postgresql":
+                schema = session.cfg["schema"]
+                if schema != "public":
+                    session.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                    session.execute(f'SET search_path TO "{schema}", public')
+            else:
+                session.execute("PRAGMA journal_mode=WAL;")
 
-        session.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fusion_jobs (
-                job_id TEXT PRIMARY KEY,
-                tower_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                sam_mode TEXT NOT NULL,
-                gsplat_mode TEXT NOT NULL,
-                splat_point_count INTEGER NOT NULL,
-                local_splat_path TEXT,
-                local_ply_path TEXT,
-                rustfs_bucket TEXT,
-                rustfs_video_key TEXT,
-                rustfs_splat_key TEXT,
-                rustfs_ply_key TEXT,
-                rustfs_report_key TEXT,
-                report_json TEXT NOT NULL,
-                assets_json TEXT NOT NULL,
-                flight_frames_json TEXT NOT NULL,
-                previews_json TEXT NOT NULL
+            towers_tbl = session.towers_table
+            session.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {towers_tbl} (
+                    tower_id TEXT PRIMARY KEY,
+                    tower_name TEXT NOT NULL,
+                    lat {float_type} NOT NULL,
+                    lon {float_type} NOT NULL,
+                    height_meters {float_type} NOT NULL,
+                    ring_count INTEGER NOT NULL,
+                    structure_type TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        session.commit()
-    finally:
-        session.close()
-    return {"dbReady": True, **_db_identity()}
+            # Backward-compatible schema migrations for rich GIS tower persistence
+            migrations: List[Tuple[str, str]] = [
+                ("code", "TEXT DEFAULT ''"),
+                ("region", "TEXT DEFAULT 'Field Scan'"),
+                ("address", "TEXT DEFAULT ''"),
+                ("ground_elevation_msl", f"{float_type} DEFAULT 6.0"),
+                ("summary", "TEXT DEFAULT ''"),
+                ("assets_json", "TEXT DEFAULT '[]'"),
+            ]
+            if session.engine == "postgresql":
+                for col_name, col_def in migrations:
+                    session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+            else:
+                existing_cols = {
+                    row[1] for row in session.fetchall(f"PRAGMA table_info({towers_tbl})")
+                }
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN {col_name} {col_def}")
+
+            session.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fusion_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    tower_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    sam_mode TEXT NOT NULL,
+                    gsplat_mode TEXT NOT NULL,
+                    splat_point_count INTEGER NOT NULL,
+                    local_splat_path TEXT,
+                    local_ply_path TEXT,
+                    rustfs_bucket TEXT,
+                    rustfs_video_key TEXT,
+                    rustfs_splat_key TEXT,
+                    rustfs_ply_key TEXT,
+                    rustfs_report_key TEXT,
+                    report_json TEXT NOT NULL,
+                    assets_json TEXT NOT NULL,
+                    flight_frames_json TEXT NOT NULL,
+                    previews_json TEXT NOT NULL
+                )
+                """
+            )
+            session.commit()
+            _DB_INIT_DONE_KEYS.add(cache_key)
+        finally:
+            session.close()
+    return {"dbReady": True, **ident}
+
+
+def check_db_health(
+    ttl_sec: float = 15.0,
+    connect_timeout: int = 2,
+    max_wait_sec: float = 2.0,
+) -> Dict[str, Any]:
+    """Fast, TTL-cached, wall-clock-bounded DB health probe for /health."""
+    ident = _db_identity()
+    cache_key = f"{ident['dbEngine']}|{ident['dbTarget']}"
+    now = time.monotonic()
+    with _DB_HEALTH_LOCK:
+        cached = _DB_HEALTH_CACHE.get("result")
+        if (
+            cached is not None
+            and _DB_HEALTH_CACHE.get("key") == cache_key
+            and (now - float(_DB_HEALTH_CACHE.get("ts", 0.0))) < ttl_sec
+        ):
+            return dict(cached)
+        if ident["dbEngine"] == "sqlite":
+            # SQLite local file probe is fast; run directly so tests see fresh state
+            pass
+        else:
+            event = _DB_HEALTH_INFLIGHT.get(cache_key)
+            should_start = event is None
+            if should_start:
+                event = threading.Event()
+                _DB_HEALTH_INFLIGHT[cache_key] = event
+
+                def _probe_pg(ev: threading.Event = event) -> None:
+                    try:
+                        probe = _DbSession(connect_timeout=connect_timeout)
+                        try:
+                            probe.fetchone("SELECT 1")
+                        finally:
+                            probe.close()
+                        res = init_db()
+                    except Exception as exc:
+                        logger.warning("Database health check failed (%s): %s", ident["dbEngine"], exc)
+                        res = {"dbReady": False, **ident, "error": str(exc)}
+                    with _DB_HEALTH_LOCK:
+                        _DB_HEALTH_CACHE["key"] = cache_key
+                        _DB_HEALTH_CACHE["ts"] = time.monotonic()
+                        _DB_HEALTH_CACHE["result"] = res
+                        if _DB_HEALTH_INFLIGHT.get(cache_key) is ev:
+                            _DB_HEALTH_INFLIGHT.pop(cache_key, None)
+                    ev.set()
+
+                threading.Thread(target=_probe_pg, name="aerotower-db-health", daemon=True).start()
+
+    if ident["dbEngine"] == "sqlite":
+        try:
+            result = init_db()
+        except Exception as exc:
+            logger.warning("Database health check failed (sqlite): %s", exc)
+            result = {"dbReady": False, **ident, "error": str(exc)}
+        with _DB_HEALTH_LOCK:
+            _DB_HEALTH_CACHE["key"] = cache_key
+            _DB_HEALTH_CACHE["ts"] = time.monotonic()
+            _DB_HEALTH_CACHE["result"] = result
+        return dict(result)
+
+    assert event is not None
+    finished = event.wait(timeout=max(0.1, float(max_wait_sec)))
+    with _DB_HEALTH_LOCK:
+        cached = _DB_HEALTH_CACHE.get("result")
+        if finished and cached is not None and _DB_HEALTH_CACHE.get("key") == cache_key:
+            return dict(cached)
+    return {
+        "dbReady": False,
+        **ident,
+        "error": f"Database health probe timed out after {max_wait_sec:.1f}s (check DB_HOST/DB_PORT firewall or DNS).",
+    }
 
 
 class RustFSClient:
@@ -294,6 +398,11 @@ class RustFSClient:
         self.bucket = os.environ.get("RUSTFS_BUCKET", "aerotower-scans").strip() or "aerotower-scans"
         self.region = os.environ.get("RUSTFS_REGION", "us-east-1").strip() or "us-east-1"
         self._client = None
+        self._health_client = None
+        self._health_cache_ts = 0.0
+        self._health_cache_result: Optional[Dict[str, Any]] = None
+        self._health_lock = threading.Lock()
+        self._health_inflight: Optional[threading.Event] = None
         self._last_error: Optional[str] = None
 
     @property
@@ -310,11 +419,37 @@ class RustFSClient:
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
                 region_name=self.region,
-                config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "path"}),
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    connect_timeout=10,
+                    read_timeout=120,
+                    retries={"max_attempts": 2},
+                ),
             )
         return self._client
 
-    def check_health(self) -> Dict[str, Any]:
+    def _get_health_client(self):
+        if not self.configured:
+            return None
+        if self._health_client is None:
+            self._health_client = boto3.client(
+                "s3",
+                endpoint_url=self.endpoint,
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                region_name=self.region,
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    connect_timeout=2,
+                    read_timeout=2,
+                    retries={"max_attempts": 1},
+                ),
+            )
+        return self._health_client
+
+    def check_health(self, ttl_sec: float = 30.0, max_wait_sec: float = 2.0) -> Dict[str, Any]:
         if not HAS_BOTO3:
             return {"configured": False, "connected": False, "reason": "boto3 not installed"}
         if not (self.endpoint and self.access_key and self.secret_key):
@@ -323,31 +458,69 @@ class RustFSClient:
                 "connected": False,
                 "reason": "Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY env vars",
             }
-        try:
-            client = self._get_client()
-            assert client is not None
-            try:
-                client.head_bucket(Bucket=self.bucket)
-            except Exception as head_exc:
-                logger.info("RustFS bucket %s not found (%s); attempting create_bucket.", self.bucket, head_exc)
-                client.create_bucket(Bucket=self.bucket)
-            self._last_error = None
-            return {
-                "configured": True,
-                "connected": True,
-                "endpoint": self.endpoint,
-                "bucket": self.bucket,
-            }
-        except Exception as exc:
-            self._last_error = str(exc)
-            logger.warning("RustFS health check failed (%s): %s", self.endpoint, exc)
-            return {
-                "configured": True,
-                "connected": False,
-                "endpoint": self.endpoint,
-                "bucket": self.bucket,
-                "reason": str(exc),
-            }
+        now = time.monotonic()
+        with self._health_lock:
+            if self._health_cache_result is not None and (now - self._health_cache_ts) < ttl_sec:
+                return dict(self._health_cache_result)
+            event = self._health_inflight
+            should_start = event is None
+            if should_start:
+                event = threading.Event()
+                self._health_inflight = event
+
+                def _probe_rustfs(ev: threading.Event = event) -> None:
+                    try:
+                        client = self._get_health_client()
+                        assert client is not None
+                        try:
+                            client.head_bucket(Bucket=self.bucket)
+                        except Exception as head_exc:
+                            if not _is_s3_missing_bucket_error(head_exc):
+                                raise
+                            logger.info(
+                                "RustFS bucket %s missing (%s); attempting create_bucket.",
+                                self.bucket,
+                                head_exc,
+                            )
+                            client.create_bucket(Bucket=self.bucket)
+                        self._last_error = None
+                        res: Dict[str, Any] = {
+                            "configured": True,
+                            "connected": True,
+                            "endpoint": self.endpoint,
+                            "bucket": self.bucket,
+                        }
+                    except Exception as exc:
+                        self._last_error = str(exc)
+                        logger.warning("RustFS health check failed (%s): %s", self.endpoint, exc)
+                        res = {
+                            "configured": True,
+                            "connected": False,
+                            "endpoint": self.endpoint,
+                            "bucket": self.bucket,
+                            "reason": str(exc),
+                        }
+                    with self._health_lock:
+                        self._health_cache_ts = time.monotonic()
+                        self._health_cache_result = res
+                        if self._health_inflight is ev:
+                            self._health_inflight = None
+                    ev.set()
+
+                threading.Thread(target=_probe_rustfs, name="aerotower-rustfs-health", daemon=True).start()
+
+        assert event is not None
+        finished = event.wait(timeout=max(0.1, float(max_wait_sec)))
+        with self._health_lock:
+            if finished and self._health_cache_result is not None:
+                return dict(self._health_cache_result)
+        return {
+            "configured": True,
+            "connected": False,
+            "endpoint": self.endpoint,
+            "bucket": self.bucket,
+            "reason": f"RustFS health probe timed out after {max_wait_sec:.1f}s (endpoint unreachable or slow).",
+        }
 
     def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> Optional[str]:
         if not self.configured:
@@ -357,7 +530,9 @@ class RustFSClient:
             assert client is not None
             try:
                 client.head_bucket(Bucket=self.bucket)
-            except Exception:
+            except Exception as head_exc:
+                if not _is_s3_missing_bucket_error(head_exc):
+                    raise
                 client.create_bucket(Bucket=self.bucket)
             client.put_object(
                 Bucket=self.bucket,

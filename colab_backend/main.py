@@ -57,6 +57,7 @@ from fusion_pipeline import (
 )
 from storage_db import (
     RUSTFS,
+    check_db_health,
     delete_tower_record,
     get_fusion_job,
     init_db,
@@ -96,7 +97,13 @@ def _cleanup_stale_colab_temps(max_age_sec: int = 7200) -> None:
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _cleanup_stale_colab_temps()
-    init_db()
+    db_info = init_db()
+    logger.info(
+        "GPU backend ready (db=%s target=%s, rustfs_configured=%s)",
+        db_info.get("dbEngine"),
+        db_info.get("dbTarget"),
+        RUSTFS.configured,
+    )
     try:
         yield
     finally:
@@ -503,7 +510,8 @@ def _execute_fusion_pipeline(
 def health() -> Dict[str, Any]:
     cuda_ok = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
     gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
-    db_info = init_db()
+    db_info = check_db_health(max_wait_sec=1.0)
+    rustfs_info = RUSTFS.check_health(max_wait_sec=1.0)
     with CACHE_LOCK:
         cached_count = len(JOB_CACHE)
     return {
@@ -515,7 +523,7 @@ def health() -> Dict[str, Any]:
         "gsplatInstalled": HAS_GSPLAT,
         "samStatus": get_sam_status(),
         "database": db_info,
-        "rustfs": RUSTFS.check_health(),
+        "rustfs": rustfs_info,
         "authRequired": bool(os.environ.get("COLAB_API_TOKEN", "").strip()),
         "cachedJobs": cached_count,
         "maxVideoUploadMb": MAX_VIDEO_UPLOAD_MB,

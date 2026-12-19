@@ -583,6 +583,59 @@ class TestColabFusionAndStorage(unittest.TestCase):
         self.assertLess(mean_flow, 15.0)
         self.assertGreater(len(rec2["features"]), 0)
 
+    def test_health_probes_bounded_and_no_create_on_timeout(self):
+        import threading
+        import time
+        from unittest.mock import MagicMock, patch
+
+        # Generic timeout must not be treated as a missing bucket
+        self.assertFalse(storage_db._is_s3_missing_bucket_error(TimeoutError("connect timed out")))
+
+        class _Fake404(Exception):
+            code = "NoSuchBucket"
+
+        self.assertTrue(storage_db._is_s3_missing_bucket_error(_Fake404("missing")))
+
+        client = storage_db.RustFSClient()
+        client.endpoint = "http://127.0.0.1:9"
+        client.access_key = "ak"
+        client.secret_key = "sk"
+        client.bucket = "test-bucket"
+
+        mock_s3 = MagicMock()
+        mock_s3.head_bucket.side_effect = TimeoutError("simulated timeout")
+
+        with patch.object(storage_db, "HAS_BOTO3", True), patch.object(
+            client, "_get_health_client", return_value=mock_s3
+        ):
+            res = client.check_health(ttl_sec=0.0, max_wait_sec=1.0)
+            self.assertFalse(res["connected"])
+            self.assertIn("simulated timeout", res["reason"])
+            mock_s3.create_bucket.assert_not_called()
+
+        # Verify wall-clock bound even when underlying S3 call stalls
+        slow_client = storage_db.RustFSClient()
+        slow_client.endpoint = "http://127.0.0.1:9"
+        slow_client.access_key = "ak"
+        slow_client.secret_key = "sk"
+        slow_client.bucket = "slow-bucket"
+
+        release = threading.Event()
+        slow_s3 = MagicMock()
+        slow_s3.head_bucket.side_effect = lambda **_: release.wait(timeout=5.0)
+        try:
+            with patch.object(storage_db, "HAS_BOTO3", True), patch.object(
+                slow_client, "_get_health_client", return_value=slow_s3
+            ):
+                t0 = time.monotonic()
+                res2 = slow_client.check_health(ttl_sec=0.0, max_wait_sec=0.25)
+                dt = time.monotonic() - t0
+                self.assertFalse(res2["connected"])
+                self.assertIn("timed out", res2["reason"])
+                self.assertLess(dt, 1.0)
+        finally:
+            release.set()
+
 
 if __name__ == "__main__":
     unittest.main()
