@@ -290,7 +290,9 @@ def _run_sam_neural_masks(
             w, h = pil_img.size
 
             if sam3_model is not None and sam3_proc is not None and torch is not None:
-                for prompt_text, mapped_type in SAM_TOWER_CONCEPTS:
+                frame_dets_before = len(detections)
+                prompt_list = list(SAM_TOWER_CONCEPTS)
+                for prompt_idx, (prompt_text, mapped_type) in enumerate(prompt_list):
                     inputs = sam3_proc(images=pil_img, text=prompt_text, return_tensors="pt")
                     inputs = {
                         k: v.to(sam3_model.device) if hasattr(v, "to") else v
@@ -300,7 +302,7 @@ def _run_sam_neural_masks(
                         outputs = sam3_model(**inputs)
                     if hasattr(sam3_proc, "post_process_instance_segmentation"):
                         post = sam3_proc.post_process_instance_segmentation(
-                            outputs, threshold=0.35, target_sizes=[(h, w)]
+                            outputs, threshold=0.22, target_sizes=[(h, w)]
                         )[0]
                         masks_iter = post.get("masks", [])
                         scores_iter = post.get("scores", [])
@@ -317,6 +319,35 @@ def _run_sam_neural_masks(
                             else 0.92
                         )
                         rec = _extract_mask_record(mask_np, w, h, frame_idx, conf, label_hint=mapped_type)
+                        if rec is not None:
+                            detections.append(rec)
+                if len(detections) == frame_dets_before:
+                    inputs = sam3_proc(images=pil_img, text="antenna", return_tensors="pt")
+                    inputs = {
+                        k: v.to(sam3_model.device) if hasattr(v, "to") else v
+                        for k, v in inputs.items()
+                    }
+                    with torch.no_grad():
+                        outputs = sam3_model(**inputs)
+                    if hasattr(sam3_proc, "post_process_instance_segmentation"):
+                        post = sam3_proc.post_process_instance_segmentation(
+                            outputs, threshold=0.18, target_sizes=[(h, w)]
+                        )[0]
+                        masks_iter = post.get("masks", [])
+                        scores_iter = post.get("scores", [])
+                    else:
+                        post = sam3_proc.post_process_masks(outputs, original_sizes=[(h, w)])[0]
+                        masks_iter = post
+                        scores_iter = []
+                    for m_idx, mask in enumerate(masks_iter):
+                        stats["rawMasks"] += 1
+                        mask_np = mask.detach().cpu().numpy() if hasattr(mask, "detach") else np.asarray(mask)
+                        conf = (
+                            float(scores_iter[m_idx].item() if hasattr(scores_iter[m_idx], "item") else scores_iter[m_idx])
+                            if m_idx < len(scores_iter)
+                            else 0.85
+                        )
+                        rec = _extract_mask_record(mask_np, w, h, frame_idx, conf, label_hint="Sectoral Antenna")
                         if rec is not None:
                             detections.append(rec)
             elif pipe is not None:

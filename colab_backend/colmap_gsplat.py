@@ -421,21 +421,29 @@ def _run_colmap_cmd(
     *,
     timeout_sec: int = 300,
     label: str = "colmap",
+    use_xvfb: bool = False,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
-    env.setdefault("OMP_NUM_THREADS", "4")
+    env.setdefault("OMP_NUM_THREADS", str(max(2, os.cpu_count() or 2)))
+    exec_args = list(args)
+    if use_xvfb and not env.get("DISPLAY") and shutil.which("xvfb-run"):
+        exec_args = [shutil.which("xvfb-run") or "xvfb-run", "-a", *exec_args]
+    t0 = time.perf_counter()
     logger.info("Running COLMAP %s: %s", label, " ".join(args[:8]))
     res = subprocess.run(
-        args,
+        exec_args,
         capture_output=True,
         text=True,
         timeout=timeout_sec,
         env=env,
     )
+    elapsed_s = time.perf_counter() - t0
     if res.returncode != 0:
         tail = ((res.stderr or "") + "\n" + (res.stdout or ""))[-900:]
-        logger.warning("COLMAP %s failed (exit %d): %s", label, res.returncode, tail)
+        logger.warning("COLMAP %s failed (exit %d, %.1fs): %s", label, res.returncode, elapsed_s, tail)
+    else:
+        logger.info("COLMAP %s finished in %.1fs", label, elapsed_s)
     return res
 
 
@@ -486,12 +494,18 @@ def run_colmap_sfm(
         os.remove(db_path)
 
     has_cuda = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
-    max_features = _env_int("COLMAP_MAX_FEATURES", 8192, 2048, 16384)
+    max_features = _env_int("COLMAP_MAX_FEATURES", 3072, 1024, 16384)
+    seq_overlap = _env_int("COLMAP_OVERLAP", 6, 3, 20)
+    quad_overlap = 1 if os.environ.get("COLMAP_QUADRATIC_OVERLAP", "0").strip() == "1" else 0
 
     if progress_cb:
-        progress_cb(1, 24, f"COLMAP: extracting SIFT features across {num_images} HD frames...")
+        progress_cb(
+            1,
+            24,
+            f"COLMAP: extracting SIFT ({max_features} feats, {max_image_size}px) across {num_images} frames...",
+        )
 
-    # Try CPU SIFT when headless GL fails on GPU; also allow explicit override via COLMAP_USE_GPU=0
+    # Probe GPU SIFT only briefly (headless OpenGL/CUDA builds vary); fall back cleanly to fast CPU SIFT
     prefer_gpu = has_cuda and os.environ.get("COLMAP_USE_GPU", "1").strip() != "0"
     used_gpu_sift = False
 
@@ -514,15 +528,28 @@ def run_colmap_sfm(
             "--SiftExtraction.max_num_features",
             str(max_features),
         ]
-        return _run_colmap_cmd(cmd, timeout_sec=360, label=f"feature_extractor(gpu={use_gpu})")
+        return _run_colmap_cmd(
+            cmd,
+            timeout_sec=75 if use_gpu else 300,
+            label=f"feature_extractor(gpu={use_gpu})",
+            use_xvfb=use_gpu,
+        )
 
-    fe_res = _extract(prefer_gpu)
-    if fe_res.returncode == 0 and prefer_gpu:
-        used_gpu_sift = True
-    elif fe_res.returncode != 0 and prefer_gpu:
+    fe_res: Optional[subprocess.CompletedProcess] = None
+    if prefer_gpu:
+        try:
+            fe_res = _extract(True)
+            if fe_res.returncode == 0:
+                used_gpu_sift = True
+        except subprocess.TimeoutExpired:
+            logger.warning("COLMAP GPU feature_extractor timed out; falling back to CPU SIFT.")
+            fe_res = None
+
+    if fe_res is None or fe_res.returncode != 0:
         if os.path.exists(db_path):
             os.remove(db_path)
-        logger.info("Retrying COLMAP feature_extractor on CPU (headless fallback)...")
+        if prefer_gpu:
+            logger.info("Retrying COLMAP feature_extractor on CPU (headless fallback)...")
         fe_res = _extract(False)
     if fe_res.returncode != 0:
         raise RuntimeError(f"COLMAP feature_extractor failed (exit {fe_res.returncode}).")
@@ -530,11 +557,11 @@ def run_colmap_sfm(
     if is_cancelled and is_cancelled():
         raise RuntimeError("Job cancelled during COLMAP feature extraction.")
 
-    # Use exhaustive_matcher for <= 70 frames (guarantees 360-degree loop closure!), sequential above that
-    use_exhaustive = num_images <= 70
+    # Use sequential_matcher for smooth orbit videos (>24 frames) — ~5x fewer pairs than exhaustive!
+    use_exhaustive = num_images <= 24
     if progress_cb:
-        mode_lbl = "exhaustive" if use_exhaustive else "sequential"
-        progress_cb(2, 34, f"COLMAP: running {mode_lbl} feature matching...")
+        mode_lbl = "exhaustive" if use_exhaustive else f"sequential (overlap={seq_overlap})"
+        progress_cb(2, 34, f"COLMAP: running {mode_lbl} matching (gpu={used_gpu_sift})...")
 
     def _match(exhaustive: bool, use_gpu: bool) -> subprocess.CompletedProcess:
         if exhaustive:
@@ -545,6 +572,10 @@ def run_colmap_sfm(
                 db_path,
                 "--SiftMatching.use_gpu",
                 "1" if use_gpu else "0",
+                "--SiftMatching.max_num_matches",
+                "4096",
+                "--SiftMatching.guided_matching",
+                "0",
             ]
         else:
             cmd = [
@@ -554,19 +585,73 @@ def run_colmap_sfm(
                 db_path,
                 "--SiftMatching.use_gpu",
                 "1" if use_gpu else "0",
+                "--SiftMatching.max_num_matches",
+                "4096",
+                "--SiftMatching.guided_matching",
+                "0",
                 "--SequentialMatching.overlap",
-                "14",
+                str(seq_overlap),
                 "--SequentialMatching.quadratic_overlap",
-                "1",
+                str(quad_overlap),
             ]
-        return _run_colmap_cmd(cmd, timeout_sec=420, label=f"matcher(exh={exhaustive},gpu={use_gpu})")
+        return _run_colmap_cmd(
+            cmd,
+            timeout_sec=120 if use_gpu else 360,
+            label=f"matcher(exh={exhaustive},gpu={use_gpu})",
+            use_xvfb=use_gpu,
+        )
 
-    mt_res = _match(use_exhaustive, used_gpu_sift)
-    if mt_res.returncode != 0 and used_gpu_sift:
+    mt_res: Optional[subprocess.CompletedProcess] = None
+    try:
+        mt_res = _match(use_exhaustive, used_gpu_sift)
+    except subprocess.TimeoutExpired:
+        if used_gpu_sift:
+            logger.warning("COLMAP GPU matcher timed out; falling back to CPU matcher.")
+            mt_res = None
+        else:
+            raise
+    if mt_res is None or (mt_res.returncode != 0 and used_gpu_sift):
         logger.info("Retrying COLMAP matcher on CPU...")
+        used_gpu_sift = False
         mt_res = _match(use_exhaustive, False)
     if mt_res.returncode != 0:
         raise RuntimeError(f"COLMAP matching failed (exit {mt_res.returncode}).")
+
+    # Lightweight 360-degree orbit loop closure: match first 4 frames against last 4 frames (only 16 pairs!)
+    if not use_exhaustive and num_images >= 16:
+        try:
+            img_names = sorted(
+                fn for fn in os.listdir(image_dir) if fn.lower().endswith((".jpg", ".jpeg", ".png"))
+            )
+            if len(img_names) >= 16:
+                pair_list_path = os.path.join(work_dir, "loop_closure_pairs.txt")
+                head = img_names[:4]
+                tail = img_names[-4:]
+                with open(pair_list_path, "w", encoding="utf-8") as pf:
+                    for h_name in head:
+                        for t_name in tail:
+                            pf.write(f"{h_name} {t_name}\n")
+                _run_colmap_cmd(
+                    [
+                        colmap_bin,
+                        "matches_importer",
+                        "--database_path",
+                        db_path,
+                        "--match_list_path",
+                        pair_list_path,
+                        "--match_type",
+                        "pairs",
+                        "--SiftMatching.use_gpu",
+                        "1" if used_gpu_sift else "0",
+                        "--SiftMatching.max_num_matches",
+                        "4096",
+                    ],
+                    timeout_sec=90,
+                    label="loop_closure_pairs",
+                    use_xvfb=used_gpu_sift,
+                )
+        except Exception as lc_exc:
+            logger.info("Optional loop-closure pair match skipped (%s).", lc_exc)
 
     if is_cancelled and is_cancelled():
         raise RuntimeError("Job cancelled during COLMAP matching.")
@@ -590,12 +675,18 @@ def run_colmap_sfm(
             "0",
             "--Mapper.ba_refine_extra_params",
             "1",
+            "--Mapper.ba_local_max_num_iterations",
+            "15",
+            "--Mapper.ba_global_max_num_iterations",
+            "25",
+            "--Mapper.ba_global_images_ratio",
+            "1.2",
             "--Mapper.min_num_matches",
             "15",
             "--Mapper.multiple_models",
             "1",
         ],
-        timeout_sec=600,
+        timeout_sec=420,
         label="mapper",
     )
     if map_res.returncode != 0:
@@ -1091,7 +1182,7 @@ def train_gsplat_cuda(
 
     t0 = time.perf_counter()
     device = torch.device("cuda")
-    total_steps = steps if steps is not None else _env_int("GSPLAT_STEPS", 1200, 100, 6000)
+    total_steps = steps if steps is not None else _env_int("GSPLAT_STEPS", 1000, 100, 6000)
     t_width = train_width if train_width is not None else _env_int("GSPLAT_TRAIN_WIDTH", 960, 320, 1600)
     cap_gaussians = max_gaussians if max_gaussians is not None else _env_int("GSPLAT_MAX_GAUSSIANS", 140000, 10000, 400000)
     max_export = export_max_splats if export_max_splats is not None else _env_int("GSPLAT_EXPORT_MAX_SPLATS", 45000, 8000, 48000)
@@ -1368,13 +1459,13 @@ def run_colmap_gsplat_pipeline(
     if not colmap_info["installed"]:
         raise RuntimeError("COLMAP CLI is not installed.")
 
-    max_kf = _env_int("COLMAP_MAX_FRAMES", 90, 24, 240)
-    kf_width = _env_int("COLMAP_IMAGE_WIDTH", 1280, 640, 1920)
+    max_kf = _env_int("COLMAP_MAX_FRAMES", 56, 20, 240)
+    kf_width = _env_int("COLMAP_IMAGE_WIDTH", 960, 640, 1920)
     work_dir = tempfile.mkdtemp(prefix="aerotower_colmap_")
     images_dir = os.path.join(work_dir, "images")
     try:
         if progress_cb:
-            progress_cb(0, 16, f"Extracting up to {max_kf} sharpest HD keyframes for COLMAP...")
+            progress_cb(0, 16, f"Extracting up to {max_kf} sharpest keyframes ({kf_width}px) for COLMAP...")
         keyframes = extract_colmap_keyframes(
             video_path,
             images_dir,
@@ -1389,7 +1480,7 @@ def run_colmap_gsplat_pipeline(
             images_dir,
             work_dir,
             num_images=len(keyframes),
-            max_image_size=max(1280, kf_width),
+            max_image_size=kf_width,
             is_cancelled=is_cancelled,
             progress_cb=progress_cb,
         )
