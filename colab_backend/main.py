@@ -43,9 +43,15 @@ from logging_utils import (
     reset_log_job_id,
     set_log_job_id,
 )
+from colmap_gsplat import (
+    get_colmap_status,
+    get_gsplat_status,
+    run_colmap_gsplat_pipeline,
+)
 from fusion_pipeline import (
     HAS_GSPLAT,
     HAS_TORCH,
+    WORLD_SCALE,
     encode_ply_text,
     encode_splat_binary,
     extract_video_frames_and_optical_flow,
@@ -315,6 +321,7 @@ def _execute_fusion_pipeline(
     operators: List[Dict[str, Any]],
     bands: List[Dict[str, Any]],
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     has_video_input = bool((video_path and os.path.exists(video_path)) or raw_video_bytes)
     if not srt_points and not rf_entries and not has_video_input:
@@ -357,41 +364,77 @@ def _execute_fusion_pipeline(
     )
 
     video_frames: List[Dict[str, Any]] = []
+    temp_video_for_colmap: Optional[str] = None
+    active_video_path: Optional[str] = video_path if (video_path and os.path.exists(video_path)) else None
     t_video_start = time.perf_counter()
-    if video_path and os.path.exists(video_path):
-        if progress_cb:
-            progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
-        video_frames = extract_video_frames_and_optical_flow(video_path, srt_points)
-    elif raw_video_bytes:
-        if progress_cb:
-            progress_cb(0, 18, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
-        suffix = _sanitize_video_extension(video_filename)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(raw_video_bytes)
-            tmp_path = tmp.name
-        try:
-            video_frames = extract_video_frames_and_optical_flow(tmp_path, srt_points)
-        finally:
-            _cleanup_temp_path(tmp_path)
-    elif progress_cb:
-        progress_cb(1, 24, "Aligning .SRT telemetry poses & airborne RF logs...")
-    stage_timings_ms["videoOpticalFlowMs"] = round((time.perf_counter() - t_video_start) * 1000.0, 2)
+    try:
+        if not active_video_path and raw_video_bytes:
+            suffix = _sanitize_video_extension(video_filename)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(raw_video_bytes)
+                temp_video_for_colmap = tmp.name
+                active_video_path = temp_video_for_colmap
 
-    if progress_cb:
-        progress_cb(3, 48, "Training volumetric 3D Gaussian Splatting cloud...")
+        if active_video_path:
+            if progress_cb:
+                progress_cb(0, 12, "Extracting RGB keyframes & Lucas-Kanade optical flow...")
+            video_frames = extract_video_frames_and_optical_flow(active_video_path, srt_points)
+        elif progress_cb:
+            progress_cb(1, 24, "Aligning .SRT telemetry poses & airborne RF logs...")
+        stage_timings_ms["videoOpticalFlowMs"] = round((time.perf_counter() - t_video_start) * 1000.0, 2)
 
-    t_splat_start = time.perf_counter()
-    splat = reconstruct_3dgs_splats(
-        srt_points=srt_points,
-        video_frames=video_frames,
-        tower_lat=float(tower_lat),
-        tower_lon=float(tower_lon),
-        height_meters=float(height_meters),
-        structure_type=structure_type,
-        datum_m=float(datum_m),
-        source_name=video_filename or srt_filename or "colab-3dgs",
-    )
-    stage_timings_ms["gaussianSplattingMs"] = round((time.perf_counter() - t_splat_start) * 1000.0, 2)
+        t_splat_start = time.perf_counter()
+        splat: Optional[Dict[str, Any]] = None
+        colmap_fallback_reason: Optional[str] = None
+        colmap_enabled = os.environ.get("AEROTOWER_ENABLE_COLMAP", "1").strip() != "0"
+
+        if active_video_path and colmap_enabled and get_colmap_status().get("installed"):
+            try:
+                splat = run_colmap_gsplat_pipeline(
+                    active_video_path,
+                    srt_points,
+                    tower_lat=float(tower_lat),
+                    tower_lon=float(tower_lon),
+                    height_meters=float(height_meters),
+                    datum_m=float(datum_m),
+                    source_name=video_filename or srt_filename or "colab-colmap-3dgs",
+                    world_scale=WORLD_SCALE,
+                    is_cancelled=is_cancelled,
+                    progress_cb=progress_cb,
+                )
+            except Exception as colmap_exc:
+                if is_cancelled and is_cancelled():
+                    raise
+                if "cancelled" in str(colmap_exc).lower():
+                    raise
+                colmap_fallback_reason = str(colmap_exc)
+                logger.warning(
+                    "COLMAP+gsplat pipeline failed (%s); falling back to geometric 3DGS refinement.",
+                    colmap_fallback_reason,
+                )
+                if progress_cb:
+                    progress_cb(3, 52, "COLMAP fallback: running PyTorch 3DGS geometric refinement...")
+
+        if splat is None:
+            if progress_cb and not colmap_fallback_reason:
+                progress_cb(3, 48, "Training volumetric 3D Gaussian Splatting cloud...")
+            splat = reconstruct_3dgs_splats(
+                srt_points=srt_points,
+                video_frames=video_frames,
+                tower_lat=float(tower_lat),
+                tower_lon=float(tower_lon),
+                height_meters=float(height_meters),
+                structure_type=structure_type,
+                datum_m=float(datum_m),
+                source_name=video_filename or srt_filename or "colab-3dgs",
+            )
+            if colmap_fallback_reason:
+                prev_notice = splat.get("gsplatNotice") or ""
+                splat["gsplatNotice"] = f"COLMAP fallback ({colmap_fallback_reason}). {prev_notice}".strip()
+        stage_timings_ms["gaussianSplattingMs"] = round((time.perf_counter() - t_splat_start) * 1000.0, 2)
+    finally:
+        if temp_video_for_colmap:
+            _cleanup_temp_path(temp_video_for_colmap)
 
     resolved_tower_id = (
         f"tower-colab-{uuid.uuid4().hex[:8]}"
@@ -432,7 +475,13 @@ def _execute_fusion_pipeline(
         quats=splat.get("quats"),
         opacities=splat.get("opacities"),
     )
-    ply_bytes = encode_ply_text(splat["positions"], splat["colors"])
+    ply_pos = splat.get("fullPositions") if splat.get("fullPositions") is not None else splat["positions"]
+    ply_col = splat.get("fullColors") if splat.get("fullColors") is not None else splat["colors"]
+    if len(ply_pos) > 120000:
+        stride_idx = np.linspace(0, len(ply_pos) - 1, 120000, dtype=int)
+        ply_pos = ply_pos[stride_idx]
+        ply_col = ply_col[stride_idx]
+    ply_bytes = encode_ply_text(ply_pos, ply_col)
     _store_job_cloud(job_id, splat_bytes, ply_bytes)
 
     persisted = persist_fusion_job(
@@ -512,6 +561,8 @@ def health() -> Dict[str, Any]:
     gpu_name = torch.cuda.get_device_name(0) if cuda_ok and torch is not None else "CPU"
     db_info = check_db_health(max_wait_sec=1.0)
     rustfs_info = RUSTFS.check_health(max_wait_sec=1.0)
+    colmap_info = get_colmap_status()
+    gsplat_info = get_gsplat_status()
     with CACHE_LOCK:
         cached_count = len(JOB_CACHE)
     return {
@@ -520,7 +571,10 @@ def health() -> Dict[str, Any]:
         "device": gpu_name,
         "opencv": cv2.__version__,
         "torch": torch.__version__ if (HAS_TORCH and torch is not None) else None,
+        "colmapInstalled": bool(colmap_info["installed"]),
+        "colmapStatus": colmap_info,
         "gsplatInstalled": HAS_GSPLAT,
+        "gsplatStatus": gsplat_info,
         "samStatus": get_sam_status(),
         "database": db_info,
         "rustfs": rustfs_info,
@@ -677,6 +731,7 @@ async def enqueue_fusion_job(
                     operators=operators,
                     bands=bands,
                     progress_cb=_progress,
+                    is_cancelled=_is_cancelled,
                 )
                 if _is_cancelled():
                     _update_async_job(job_id, status="cancelled", progress_pct=100, detail="Cancelled by user.")

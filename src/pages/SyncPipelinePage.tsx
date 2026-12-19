@@ -1620,18 +1620,29 @@ export const SyncPipelinePage: React.FC = () => {
                       </p>
                     )}
                     {(fusionReport.samNotice || fusionReport.gsplatNotice) && (
-                      <div className="mt-1.5 p-2 rounded-lg bg-amber-50/90 border border-amber-200 text-[10px] text-amber-900 space-y-0.5">
-                        {fusionReport.gsplatNotice && (
-                          <p className="flex items-start gap-1">
-                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
+                      <div className="mt-1.5 space-y-1">
+                        {fusionReport.gsplatNotice && fusionReport.gsplatMode === 'colmap-gsplat-cuda' && (
+                          <p className="p-2 rounded-lg bg-emerald-50/90 border border-emerald-200 text-[10px] text-emerald-900 flex items-start gap-1">
+                            <CheckCircle2 className="w-3 h-3 shrink-0 mt-0.5 text-emerald-700" />
                             <span>{fusionReport.gsplatNotice}</span>
                           </p>
                         )}
-                        {fusionReport.samNotice && (
-                          <p className="flex items-start gap-1">
-                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
-                            <span>{fusionReport.samNotice}</span>
-                          </p>
+                        {(fusionReport.samNotice ||
+                          (fusionReport.gsplatNotice && fusionReport.gsplatMode !== 'colmap-gsplat-cuda')) && (
+                          <div className="p-2 rounded-lg bg-amber-50/90 border border-amber-200 text-[10px] text-amber-900 space-y-0.5">
+                            {fusionReport.gsplatNotice && fusionReport.gsplatMode !== 'colmap-gsplat-cuda' && (
+                              <p className="flex items-start gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
+                                <span>{fusionReport.gsplatNotice}</span>
+                              </p>
+                            )}
+                            {fusionReport.samNotice && (
+                              <p className="flex items-start gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-700" />
+                                <span>{fusionReport.samNotice}</span>
+                              </p>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}

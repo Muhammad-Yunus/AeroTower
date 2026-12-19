@@ -779,6 +779,7 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
         assetGroup.add(hitMesh);
         hitMeshes.push(hitMesh);
 
+        assetGroup.userData.isAssetGroup = true;
         towerGroup.add(assetGroup);
 
         // 3D RF Radiation Beam Cone / Sectoral Lobe oriented by azimuth, total tilt & peakRsrp
@@ -1198,6 +1199,16 @@ export const TowerThreeViewport: React.FC<TowerThreeViewportProps> = ({
       splatGroup.visible = isSplat;
       orbitGroup.visible = isOrbit;
       rfBeamsGroup.visible = isRfBeams;
+
+      const curSplat = stateRef.current.uploadedSplatPoints;
+      const hideProceduralSteel = Boolean(
+        isSplat && curSplat && Math.floor(curSplat.positions.length / 3) >= 5000
+      );
+      towerGroup.children.forEach((child) => {
+        if (!child.userData.isAssetGroup) {
+          child.visible = !hideProceduralSteel;
+        }
+      });
 
       assetEntries.forEach((entry, id) => {
         entry.bbox.visible = isSam || id === selId;

@@ -636,6 +636,95 @@ class TestColabFusionAndStorage(unittest.TestCase):
         finally:
             release.set()
 
+    def test_colmap_gsplat_parsers_alignment_and_filtering(self):
+        import struct
+        import tempfile
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("Requires NumPy for COLMAP math tests")
+        from colab_backend import colmap_gsplat as cg
+
+        # 1. Binary cameras.bin / images.bin / points3D.bin round-trip
+        with tempfile.TemporaryDirectory() as tmp:
+            cams_path = os.path.join(tmp, "cameras.bin")
+            with open(cams_path, "wb") as f:
+                f.write(struct.pack("<Q", 1))
+                f.write(struct.pack("<iiQQ", 1, 2, 1280, 720))  # SIMPLE_RADIAL
+                f.write(struct.pack("<4d", 950.0, 640.0, 360.0, -0.04))
+            cams = cg.parse_colmap_cameras_bin(cams_path)
+            self.assertEqual(cams[1]["model"], "SIMPLE_RADIAL")
+            K, dist = cg.camera_intrinsics_matrix(cams[1])
+            self.assertAlmostEqual(float(K[0, 0]), 950.0)
+            self.assertIsNotNone(dist)
+
+            imgs_path = os.path.join(tmp, "images.bin")
+            with open(imgs_path, "wb") as f:
+                f.write(struct.pack("<Q", 1))
+                f.write(struct.pack("<idddddddi", 7, 1.0, 0.0, 0.0, 0.0, 1.0, -2.0, 5.0, 1))
+                f.write(b"frame_00000.jpg\x00")
+                f.write(struct.pack("<Q", 1))
+                f.write(struct.pack("<ddq", 100.0, 200.0, 42))
+            imgs = cg.parse_colmap_images_bin(imgs_path)
+            self.assertEqual(imgs[7]["name"], "frame_00000.jpg")
+            self.assertEqual(imgs[7]["camera_id"], 1)
+
+            pts_path = os.path.join(tmp, "points3D.bin")
+            with open(pts_path, "wb") as f:
+                f.write(struct.pack("<Q", 2))
+                f.write(struct.pack("<QdddBBBd", 1, 0.5, 1.5, 2.5, 220, 60, 50, 0.4))
+                f.write(struct.pack("<Q", 1))
+                f.write(struct.pack("<ii", 7, 0))
+                f.write(struct.pack("<QdddBBBd", 2, -0.5, 0.5, 1.0, 200, 200, 200, 0.3))
+                f.write(struct.pack("<Q", 0))
+            xyz, rgb, err = cg.parse_colmap_points3d_bin(pts_path)
+            self.assertEqual(xyz.shape, (2, 3))
+            self.assertAlmostEqual(float(rgb[0, 0]), 220.0 / 255.0, places=4)
+            self.assertAlmostEqual(float(err[0]), 0.4)
+
+        # 2. Exact camera projection invariance under similarity transform
+        rng = np.random.default_rng(7)
+        pts_old = rng.normal(size=(12, 3))
+        R_wc = cg._qvec_to_rotmat(np.array([0.85, 0.2, -0.35, 0.33]))
+        t_wc = np.array([1.2, -0.7, 4.5], dtype=np.float64)
+        R_align = cg._qvec_to_rotmat(np.array([0.7, -0.4, 0.5, 0.3]))
+        t_align = np.array([-3.0, 2.5, 1.1], dtype=np.float64)
+        scale = 2.75
+        pts_new, R_new, t_new = cg.transform_point_and_viewmat(scale, R_align, t_align, pts_old, R_wc, t_wc)
+        cam_old = (pts_old @ R_wc.T) + t_wc
+        cam_new = (pts_new @ R_new.T) + t_new
+        np.testing.assert_allclose(cam_new, scale * cam_old, atol=1e-6)
+
+        # 3. Cylinder masking strips surrounding rooftop & high sky floaters while retaining tower core
+        tower_n = 250
+        tower_pts = np.column_stack([
+            rng.uniform(-0.8, 0.8, tower_n),
+            rng.uniform(0.4, 9.5, tower_n),
+            rng.uniform(-0.8, 0.8, tower_n),
+        ]).astype(np.float32)
+        roof_pts = np.column_stack([
+            rng.uniform(7.0, 14.0, 80),
+            rng.uniform(0.5, 3.0, 80),
+            rng.uniform(7.0, 14.0, 80),
+        ]).astype(np.float32)
+        sky_pts = np.column_stack([
+            rng.uniform(-1.0, 1.0, 40),
+            rng.uniform(14.0, 19.0, 40),
+            rng.uniform(-1.0, 1.0, 40),
+        ]).astype(np.float32)
+        all_pts = np.vstack([tower_pts, roof_pts, sky_pts])
+        all_col = np.full_like(all_pts, 0.6)
+        all_scl = np.full_like(all_pts, 0.08)
+        all_q = np.zeros((len(all_pts), 4), dtype=np.float32)
+        all_q[:, 0] = 1.0
+        all_op = np.full((len(all_pts),), 0.85, dtype=np.float32)
+        f_pos, _, _, _, _ = cg.filter_tower_cylinder_gaussians(
+            all_pts, all_col, all_scl, all_q, all_op, height_meters=40.0, world_scale=0.25, max_splats=45000
+        )
+        self.assertGreaterEqual(len(f_pos), 200)
+        self.assertTrue(np.all(np.hypot(f_pos[:, 0], f_pos[:, 2]) <= 6.0))
+        self.assertTrue(np.all(f_pos[:, 1] <= 11.5))
+
 
 if __name__ == "__main__":
     unittest.main()

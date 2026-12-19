@@ -341,6 +341,17 @@ def _run_sam_neural_masks(
 
     stats["keptDetections"] = len(detections)
     stats["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    if (sam3_model is not None or pipe is not None) and not detections:
+        if stats["failedKeyframes"] > 0:
+            stats["notice"] = (
+                f"SAM ({stats['modelId']}) failed on {stats['failedKeyframes']}/{stats['keyframesEvaluated']} "
+                "keyframes; fell back to 3DGS spatial clustering."
+            )
+        else:
+            stats["notice"] = (
+                f"SAM ({stats['modelId']}) returned 0 masks above threshold across "
+                f"{stats['keyframesEvaluated']} keyframes; used 3DGS spatial clustering."
+            )
     logger.info(
         "SAM inference completed (%s, model=%s): keyframes=%d, raw_masks=%d, kept=%d, failed=%d in %.1f ms",
         stats["backendKind"],
@@ -1220,7 +1231,11 @@ def reconstruct_3dgs_splats(
                 )
                 ray_dir = ray_dir / max(1e-6, float(np.linalg.norm(ray_dir)))
                 pt_world = origin + ray_dir * depth_ray
-                wy = max(0.15, min(total_h + 0.7, float(pt_world[1])))
+                wy = float(pt_world[1])
+                wr = math.hypot(float(pt_world[0]), float(pt_world[2]))
+                # Drop out-of-bounds background/rooftop/sky projections instead of clamping into a top halo blob
+                if wy < 0.12 or wy > total_h + 0.45 or wr > max(3.6, total_h * 0.45):
+                    continue
 
                 pos_rows.append((float(pt_world[0]), wy, float(pt_world[2])))
                 col_rows.append((feat["r"], feat["g"], feat["b"]))
@@ -1643,18 +1658,31 @@ def run_sam31_segmentation_and_rf_fusion(
 
     assets: List[Dict[str, Any]] = []
     used_keys = set()
+    used_panel_keys = set()
     occupied_sectors: List[Tuple[int, int]] = []
     added_idx = 1
 
-    for cl in clusters.values():
+    # Sort strongest RF clusters first so deduplication preserves peak-signal physical panels
+    sorted_clusters = sorted(
+        clusters.values(),
+        key=lambda c: max((s["rsrp"] for s in c["samples"]), default=-140.0),
+        reverse=True,
+    )
+
+    for cl in sorted_clusters:
         rep = max(cl["samples"], key=lambda s: s["rsrp"])
+        op, band_name, freq_label = resolve_band(rep["mcc"], rep["mnc"], rep["arfcn"], rep["rat"])
+        effective_band = rep.get("bandHint") or band_name
         sig_key = f"{rep['pci']}-{rep['arfcn']}"
+        panel_key = (cl["ringNumber"], cl["azimuth"], (op["id"] if op else str(rep.get("mnc", ""))), effective_band)
+        if panel_key in used_panel_keys:
+            continue
         if sig_key in used_keys and len(assets) >= 6:
             continue
+        used_panel_keys.add(panel_key)
         used_keys.add(sig_key)
         occupied_sectors.append((cl["ringNumber"], cl["azimuth"]))
 
-        op, band_name, freq_label = resolve_band(rep["mcc"], rep["mnc"], rep["arfcn"], rep["rat"])
         vert_span = cl["maxAltM"] - cl["minAltM"]
         mean_rad = cl["radSumM"] / cl["splatWeight"] if cl["splatWeight"] > 0 else 2.0
 
@@ -1978,6 +2006,8 @@ def run_sam31_segmentation_and_rf_fusion(
 
     verified_count = sum(1 for a in assets if a.get("auditStatus") == "Verified")
     sam_status = get_sam_status()
+    effective_sam_notice = sam_stats.get("notice") or sam_status.get("samNotice")
+    colmap_stats = splat.get("colmapStats")
     logger.info(
         "SAM 3.1 + RF fusion summary: mode=%s, neural_dets=%d (rf_matched=%d), assets=%d (verified=%d, pending_rf=%d), frames=%d",
         sam_mode,
@@ -1989,6 +2019,27 @@ def run_sam31_segmentation_and_rf_fusion(
         len(flight_frames),
     )
 
+    report_obj: Dict[str, Any] = {
+        "towerId": tower_id,
+        "towerName": tower_name,
+        "videoFrameCount": len(video_frames),
+        "srtCount": len(srt_points),
+        "rfCount": len(effective_logs),
+        "splatPointCount": splat["pointCount"],
+        "segmentedAssetCount": len(assets),
+        "verifiedAssetCount": verified_count,
+        "syncedFrameCount": len(flight_frames),
+        "timeDriftSec": time_drift_sec,
+        "datumM": datum_m,
+        "samMode": sam_mode,
+        "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
+        "samNeuralDetections": len(sam_detections),
+        "samNotice": effective_sam_notice,
+        "gsplatNotice": splat.get("gsplatNotice"),
+    }
+    if colmap_stats:
+        report_obj["colmapStats"] = colmap_stats
+
     return {
         "assets": assets,
         "flightFrames": flight_frames,
@@ -1998,25 +2049,9 @@ def run_sam31_segmentation_and_rf_fusion(
         "thumbnailUrl": video_frames[0].get("previewUrl") if video_frames else None,
         "samMode": sam_mode,
         "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
-        "samNotice": sam_status.get("samNotice"),
+        "samNotice": effective_sam_notice,
         "gsplatNotice": splat.get("gsplatNotice"),
+        "colmapStats": colmap_stats,
         "samStats": sam_stats,
-        "report": {
-            "towerId": tower_id,
-            "towerName": tower_name,
-            "videoFrameCount": len(video_frames),
-            "srtCount": len(srt_points),
-            "rfCount": len(effective_logs),
-            "splatPointCount": splat["pointCount"],
-            "segmentedAssetCount": len(assets),
-            "verifiedAssetCount": verified_count,
-            "syncedFrameCount": len(flight_frames),
-            "timeDriftSec": time_drift_sec,
-            "datumM": datum_m,
-            "samMode": sam_mode,
-            "gsplatMode": splat.get("gsplatMode", "photogrammetry-3dgs"),
-            "samNeuralDetections": len(sam_detections),
-            "samNotice": sam_status.get("samNotice"),
-            "gsplatNotice": splat.get("gsplatNotice"),
-        },
+        "report": report_obj,
     }
