@@ -273,6 +273,20 @@ function uploadFormDataWithProgress(
   });
 }
 
+function toCompactTowerPayload(tower: TowerSite): TowerSite {
+  const compactFrames = (tower.flightFrames || []).map((f) => {
+    if (typeof f.framePreviewUrl === 'string' && f.framePreviewUrl.startsWith('data:')) {
+      const { framePreviewUrl: _omit, ...rest } = f;
+      return rest;
+    }
+    return f;
+  });
+  return {
+    ...tower,
+    flightFrames: compactFrames,
+  };
+}
+
 async function persistMediaToBackend(
   bundle: TowerMediaBundle,
   videoFile?: File | null,
@@ -285,7 +299,7 @@ async function persistMediaToBackend(
 
   let uploadedFrameUrls: Record<string, string> | undefined;
 
-  // Stream video + .splat + JPEG frames via multipart/form-data to RustFS / confined backend disk
+  // Stream video + .splat + deduplicated JPEG keyframes via multipart/form-data
   const fd = new FormData();
   let hasMultipart = false;
 
@@ -303,22 +317,29 @@ async function persistMediaToBackend(
     hasMultipart = true;
   }
 
-  const inlineFrames = Object.entries(framePreviews || {}).filter(([, url]) =>
-    typeof url === 'string' && url.startsWith('data:image/')
-  );
-  if (inlineFrames.length > 0) {
-    const frameIndices: number[] = [];
-    inlineFrames.slice(0, 64).forEach(([idxStr, dataUrl]) => {
-      const blob = dataUrlToBlob(dataUrl);
-      if (blob) {
-        fd.append('frames', blob, `frame_${idxStr}.jpg`);
-        frameIndices.push(Number(idxStr));
-      }
-    });
-    if (frameIndices.length > 0) {
-      fd.append('frameIndices', JSON.stringify(frameIndices));
+  // Deduplicate shared keyframe data URLs (e.g. 1,235 SRT poses referencing 40 unique keyframes)
+  const uniqueDataUrlToRepIdx = new Map<string, number>();
+  const frameAliases = new Map<string, number>();
+  const frameIndices: number[] = [];
+
+  Object.entries(framePreviews || {}).forEach(([idxStr, url]) => {
+    if (typeof url !== 'string' || !url.startsWith('data:image/')) return;
+    let repIdx = uniqueDataUrlToRepIdx.get(url);
+    if (repIdx === undefined) {
+      if (uniqueDataUrlToRepIdx.size >= 64) return;
+      const blob = dataUrlToBlob(url);
+      if (!blob) return;
+      repIdx = Number.isFinite(Number(idxStr)) ? Number(idxStr) : uniqueDataUrlToRepIdx.size;
+      uniqueDataUrlToRepIdx.set(url, repIdx);
+      fd.append('frames', blob, `frame_${repIdx}.jpg`);
+      frameIndices.push(repIdx);
       hasMultipart = true;
     }
+    frameAliases.set(idxStr, repIdx);
+  });
+
+  if (frameIndices.length > 0) {
+    fd.append('frameIndices', JSON.stringify(frameIndices));
   }
 
   if (hasMultipart) {
@@ -345,7 +366,14 @@ async function persistMediaToBackend(
     if (upRes.text) {
       try {
         const upJson = JSON.parse(upRes.text) as { framePreviews?: Record<string, string> };
-        uploadedFrameUrls = upJson.framePreviews;
+        if (upJson.framePreviews) {
+          const expanded: Record<string, string> = { ...upJson.framePreviews };
+          frameAliases.forEach((repIdx, origIdxStr) => {
+            const servedUrl = upJson.framePreviews?.[String(repIdx)];
+            if (servedUrl) expanded[origIdxStr] = servedUrl;
+          });
+          uploadedFrameUrls = expanded;
+        }
       } catch {
         // ignore JSON parse errors
       }
@@ -355,7 +383,7 @@ async function persistMediaToBackend(
   // Persist lightweight metadata (non-base64 frame URLs + SVG previews)
   const externalFramePreviews: Record<string, string> = {};
   Object.entries(framePreviews || {}).forEach(([k, v]) => {
-    if (typeof v === 'string' && !v.startsWith('data:image/jpeg')) {
+    if (typeof v === 'string' && !v.startsWith('data:image/')) {
       externalFramePreviews[k] = v;
     }
   });
@@ -663,7 +691,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
         normalized.push(t);
 
-        await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(t) }).catch(() => undefined);
+        await apiJson('/api/towers', {
+          method: 'POST',
+          body: JSON.stringify(toCompactTowerPayload(t)),
+        }).catch(() => undefined);
         const mediaBundle: TowerMediaBundle = {
           towerId: t.id,
           splatPreviewUrl: t.splatPreviewUrl,
@@ -865,9 +896,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const syncTowerToActiveBackends = useCallback(
     (tower: TowerSite) => {
+      const compactPayload = JSON.stringify(toCompactTowerPayload(tower));
       void apiJson('/api/towers', {
         method: 'POST',
-        body: JSON.stringify(tower),
+        body: compactPayload,
       }).catch(() => undefined);
 
       const cfg = pipelineConfigRef.current;
@@ -878,7 +910,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         void fetch(`${colabUrl}/api/towers`, {
           method: 'POST',
           headers,
-          body: JSON.stringify(tower),
+          body: compactPayload,
         }).catch(() => undefined);
       }
     },
@@ -1850,7 +1882,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }));
         }
 
-        await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(finalSavedTower) });
+        await apiJson('/api/towers', {
+          method: 'POST',
+          body: JSON.stringify(toCompactTowerPayload(finalSavedTower)),
+        });
       } catch (persistErr) {
         if (prevMeta) {
           splatMetaIndex.current[updatedTower.id] = prevMeta;
@@ -2078,7 +2113,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }));
       }
 
-      await apiJson('/api/towers', { method: 'POST', body: JSON.stringify(finalSavedTower) });
+      await apiJson('/api/towers', {
+        method: 'POST',
+        body: JSON.stringify(toCompactTowerPayload(finalSavedTower)),
+      });
     } catch (persistErr) {
       if (prevMeta) {
         splatMetaIndex.current[updatedTower.id] = prevMeta;

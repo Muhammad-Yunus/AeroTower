@@ -87,7 +87,11 @@ class TestColabFusionAndStorage(unittest.TestCase):
         self.assertIn(f"element vertex {cloud['pointCount']}", ply_bytes)
 
     def test_sqlite_tower_crud_isolated(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"DB_HOST": "", "DB_NAME": "", "DB_USER": ""}, clear=False
+        ):
             orig_data = storage_db.DATA_DIR
             orig_clouds = storage_db.CLOUDS_DIR
             orig_reports = storage_db.REPORTS_DIR
@@ -99,7 +103,8 @@ class TestColabFusionAndStorage(unittest.TestCase):
                 storage_db.REPORTS_DIR = tmp_path / "reports"
                 storage_db.DB_PATH = tmp_path / "test_aerotower.db"
 
-                storage_db.init_db()
+                init_info = storage_db.init_db()
+                self.assertEqual(init_info["dbEngine"], "sqlite")
                 storage_db.upsert_tower_record(
                     {
                         "id": "tw-py-1",
@@ -127,10 +132,49 @@ class TestColabFusionAndStorage(unittest.TestCase):
                 storage_db.REPORTS_DIR = orig_reports
                 storage_db.DB_PATH = orig_db
 
+    def test_postgres_config_and_placeholder_conversion(self):
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "DB_HOST": "pg.example.internal",
+                "DB_PORT": "5433",
+                "DB_NAME": "aerotower_prod",
+                "DB_USER": "aero_user",
+                "DB_PASSWORD": "secret-value",
+                "DB_SSL": "true",
+                "DB_SCHEMA": "aerotower_v2",
+            },
+            clear=False,
+        ):
+            cfg = storage_db._get_pg_config()
+            self.assertTrue(cfg["enabled"])
+            self.assertEqual(cfg["host"], "pg.example.internal")
+            self.assertEqual(cfg["port"], 5433)
+            self.assertEqual(cfg["dbname"], "aerotower_prod")
+            self.assertEqual(cfg["user"], "aero_user")
+            self.assertEqual(cfg["sslmode"], "require")
+            self.assertEqual(cfg["schema"], "aerotower_v2")
+            identity = storage_db._db_identity()
+            self.assertEqual(identity["dbEngine"], "postgresql")
+            self.assertNotIn("secret-value", str(identity))
+
+        self.assertEqual(storage_db._sanitize_pg_schema("public; DROP TABLE towers"), "public")
+        self.assertEqual(storage_db._parse_pg_sslmode("false"), "disable")
+        self.assertEqual(storage_db._parse_pg_sslmode("verify-full"), "verify-full")
+        self.assertEqual(
+            storage_db._convert_placeholders_to_pg("SELECT * FROM towers WHERE id = ? AND note = 'why?' AND code = ?"),
+            "SELECT * FROM towers WHERE id = %s AND note = 'why?' AND code = %s",
+        )
+
     def test_corrupted_json_columns_fallback_safely(self):
         import sqlite3
+        from unittest.mock import patch
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"DB_HOST": "", "DB_NAME": "", "DB_USER": ""}, clear=False
+        ):
             orig_data = storage_db.DATA_DIR
             orig_clouds = storage_db.CLOUDS_DIR
             orig_reports = storage_db.REPORTS_DIR

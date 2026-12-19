@@ -7,6 +7,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
+import type { Pool as PgPool, PoolClient } from 'pg';
 import {
   CreateBucketCommand,
   DeleteObjectCommand,
@@ -17,8 +19,10 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import multer from 'multer';
+
+const { Pool } = pg;
 
 if (process.env.AEROTOWER_SKIP_DOTENV !== '1') {
   dotenv.config();
@@ -44,140 +48,348 @@ const MAX_VIDEO_UPLOAD_BYTES = MAX_VIDEO_UPLOAD_MB * 1024 * 1024;
 const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi']);
 
-const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL;');
+// ---------- Dual-Mode Database Layer (PostgreSQL via DB_* env vars, SQLite fallback) ----------
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS towers (
-    id TEXT PRIMARY KEY,
-    code TEXT NOT NULL,
-    name TEXT NOT NULL,
-    region TEXT NOT NULL,
-    address TEXT NOT NULL,
-    lat REAL NOT NULL,
-    lon REAL NOT NULL,
-    structure_type TEXT NOT NULL,
-    height_meters REAL NOT NULL,
-    ring_count INTEGER NOT NULL,
-    ground_elevation_msl REAL NOT NULL,
-    last_audit_at TEXT NOT NULL,
-    opname_progress INTEGER NOT NULL DEFAULT 0,
-    rf_verified_progress INTEGER NOT NULL DEFAULT 0,
-    summary TEXT NOT NULL DEFAULT '',
-    thumbnail_url TEXT NOT NULL DEFAULT '',
-    splat_preview_url TEXT NOT NULL DEFAULT '',
-    sam_mask_url TEXT NOT NULL DEFAULT '',
-    rf_heatmap_url TEXT NOT NULL DEFAULT '',
-    splat_point_count INTEGER NOT NULL DEFAULT 0,
-    video_source_name TEXT DEFAULT '',
-    srt_source_name TEXT DEFAULT '',
-    rf_csv_source_name TEXT DEFAULT '',
-    assets_json TEXT NOT NULL DEFAULT '[]',
-    flight_frames_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
-  );
+type DbParam = string | number | null;
+type DbRow = Record<string, unknown>;
 
-  CREATE TABLE IF NOT EXISTS tower_media (
-    tower_id TEXT PRIMARY KEY,
-    splat_path TEXT DEFAULT '',
-    splat_point_count INTEGER NOT NULL DEFAULT 0,
-    splat_source TEXT DEFAULT 'photogrammetry',
-    splat_source_name TEXT DEFAULT '',
-    splat_generated_at TEXT DEFAULT '',
-    splat_preview_url TEXT DEFAULT '',
-    sam_mask_url TEXT DEFAULT '',
-    rf_heatmap_url TEXT DEFAULT '',
-    thumbnail_url TEXT DEFAULT '',
-    frame_previews_json TEXT NOT NULL DEFAULT '{}',
-    rustfs_splat_key TEXT DEFAULT '',
-    rustfs_video_key TEXT DEFAULT '',
-    video_path TEXT DEFAULT '',
-    frame_keys_json TEXT NOT NULL DEFAULT '{}',
-    updated_at TEXT NOT NULL
-  );
+function parseDbSsl(raw: string | undefined): false | { rejectUnauthorized: boolean } {
+  const normalized = (raw || '').trim().toLowerCase();
+  if (!normalized || normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'disable') {
+    return false;
+  }
+  if (normalized === 'verify-full' || normalized === 'verify-ca') {
+    return { rejectUnauthorized: true };
+  }
+  return { rejectUnauthorized: false };
+}
 
-  CREATE TABLE IF NOT EXISTS operators (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    mcc TEXT NOT NULL,
-    mnc TEXT NOT NULL,
-    color TEXT NOT NULL,
-    short_code TEXT NOT NULL
-  );
+function sanitizePgSchema(raw: string | undefined): string {
+  const candidate = (raw || 'public').trim();
+  return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(candidate) ? candidate : 'public';
+}
 
-  CREATE TABLE IF NOT EXISTS bands (
-    id TEXT PRIMARY KEY,
-    operator_id TEXT NOT NULL,
-    rat TEXT NOT NULL,
-    band TEXT NOT NULL,
-    frequency_label TEXT NOT NULL,
-    arfcn_min INTEGER NOT NULL,
-    arfcn_max INTEGER NOT NULL,
-    bandwidth_mhz INTEGER NOT NULL,
-    spectrum_offset_pct REAL NOT NULL,
-    spectrum_width_pct REAL NOT NULL
-  );
+function convertPlaceholdersToPg(sql: string): string {
+  let out = '';
+  let paramIdx = 0;
+  let inSingleQuote = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i++;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+      continue;
+    }
+    if (!inSingleQuote && ch === '?') {
+      paramIdx++;
+      out += `$${paramIdx}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
 
-  CREATE TABLE IF NOT EXISTS rf_logs (
-    id TEXT PRIMARY KEY,
-    scan_time TEXT NOT NULL,
-    lat REAL NOT NULL,
-    lon REAL NOT NULL,
-    altitude REAL NOT NULL,
-    mcc TEXT NOT NULL,
-    mnc TEXT NOT NULL,
-    operator_name TEXT NOT NULL,
-    rat TEXT NOT NULL,
-    freq TEXT NOT NULL,
-    arfcn INTEGER NOT NULL,
-    pci INTEGER NOT NULL,
-    rsrp REAL NOT NULL,
-    rsrq REAL NOT NULL,
-    sinr REAL NOT NULL,
-    band_hint TEXT DEFAULT '',
-    matched_tower_id TEXT DEFAULT '',
-    matched_tower_name TEXT DEFAULT '',
-    distance_meters REAL,
-    altitude_agl REAL,
-    decoded_band TEXT DEFAULT '',
-    matched_asset_id TEXT DEFAULT ''
-  );
+interface DbExecutor {
+  queryAll<T = DbRow>(sql: string, params?: DbParam[]): Promise<T[]>;
+  queryOne<T = DbRow>(sql: string, params?: DbParam[]): Promise<T | undefined>;
+  execute(sql: string, params?: DbParam[]): Promise<void>;
+}
 
-  CREATE TABLE IF NOT EXISTS workspace_settings (
-    id TEXT PRIMARY KEY,
-    selected_tower_id TEXT NOT NULL DEFAULT '',
-    pipeline_config_json TEXT NOT NULL,
-    profile_json TEXT NOT NULL,
-    admin_passcode_hash TEXT DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
+const PG_HOST = (process.env.DB_HOST || '').trim();
+const PG_PORT = Math.max(1, Math.min(65535, Number(process.env.DB_PORT) || 5432));
+const PG_NAME = (process.env.DB_NAME || '').trim();
+const PG_USER = (process.env.DB_USER || '').trim();
+const PG_PASSWORD = process.env.DB_PASSWORD ?? '';
+const PG_SSL = parseDbSsl(process.env.DB_SSL);
+const PG_SCHEMA = sanitizePgSchema(process.env.DB_SCHEMA);
+const PG_POOL_MAX = Math.max(1, Math.min(50, Number(process.env.DB_POOL_MAX) || 10));
 
-  CREATE TABLE IF NOT EXISTS audit_snapshots (
-    id TEXT PRIMARY KEY,
-    tower_id TEXT NOT NULL,
-    captured_at TEXT NOT NULL,
-    source_label TEXT NOT NULL,
-    opname_progress INTEGER NOT NULL DEFAULT 0,
-    rf_verified_progress INTEGER NOT NULL DEFAULT 0,
-    splat_point_count INTEGER NOT NULL DEFAULT 0,
-    assets_json TEXT NOT NULL DEFAULT '[]',
-    summary TEXT NOT NULL DEFAULT ''
-  );
-`);
+const USE_POSTGRES = Boolean(PG_HOST && PG_NAME && PG_USER);
 
-// Safe column migrations for existing aerotower.db files
-function ensureColumn(table: string, col: string, defSql: string) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === col)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+function getSchemaDdl(floatType: 'DOUBLE PRECISION' | 'REAL'): string[] {
+  return [
+    `CREATE TABLE IF NOT EXISTS towers (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL,
+      name TEXT NOT NULL,
+      region TEXT NOT NULL,
+      address TEXT NOT NULL,
+      lat ${floatType} NOT NULL,
+      lon ${floatType} NOT NULL,
+      structure_type TEXT NOT NULL,
+      height_meters ${floatType} NOT NULL,
+      ring_count INTEGER NOT NULL,
+      ground_elevation_msl ${floatType} NOT NULL,
+      last_audit_at TEXT NOT NULL,
+      opname_progress INTEGER NOT NULL DEFAULT 0,
+      rf_verified_progress INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL DEFAULT '',
+      thumbnail_url TEXT NOT NULL DEFAULT '',
+      splat_preview_url TEXT NOT NULL DEFAULT '',
+      sam_mask_url TEXT NOT NULL DEFAULT '',
+      rf_heatmap_url TEXT NOT NULL DEFAULT '',
+      splat_point_count INTEGER NOT NULL DEFAULT 0,
+      video_source_name TEXT DEFAULT '',
+      srt_source_name TEXT DEFAULT '',
+      rf_csv_source_name TEXT DEFAULT '',
+      assets_json TEXT NOT NULL DEFAULT '[]',
+      flight_frames_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS tower_media (
+      tower_id TEXT PRIMARY KEY,
+      splat_path TEXT DEFAULT '',
+      splat_point_count INTEGER NOT NULL DEFAULT 0,
+      splat_source TEXT DEFAULT 'photogrammetry',
+      splat_source_name TEXT DEFAULT '',
+      splat_generated_at TEXT DEFAULT '',
+      splat_preview_url TEXT DEFAULT '',
+      sam_mask_url TEXT DEFAULT '',
+      rf_heatmap_url TEXT DEFAULT '',
+      thumbnail_url TEXT DEFAULT '',
+      frame_previews_json TEXT NOT NULL DEFAULT '{}',
+      rustfs_splat_key TEXT DEFAULT '',
+      rustfs_video_key TEXT DEFAULT '',
+      video_path TEXT DEFAULT '',
+      frame_keys_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS operators (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      mcc TEXT NOT NULL,
+      mnc TEXT NOT NULL,
+      color TEXT NOT NULL,
+      short_code TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS bands (
+      id TEXT PRIMARY KEY,
+      operator_id TEXT NOT NULL,
+      rat TEXT NOT NULL,
+      band TEXT NOT NULL,
+      frequency_label TEXT NOT NULL,
+      arfcn_min INTEGER NOT NULL,
+      arfcn_max INTEGER NOT NULL,
+      bandwidth_mhz INTEGER NOT NULL,
+      spectrum_offset_pct ${floatType} NOT NULL,
+      spectrum_width_pct ${floatType} NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS rf_logs (
+      id TEXT PRIMARY KEY,
+      scan_time TEXT NOT NULL,
+      lat ${floatType} NOT NULL,
+      lon ${floatType} NOT NULL,
+      altitude ${floatType} NOT NULL,
+      mcc TEXT NOT NULL,
+      mnc TEXT NOT NULL,
+      operator_name TEXT NOT NULL,
+      rat TEXT NOT NULL,
+      freq TEXT NOT NULL,
+      arfcn INTEGER NOT NULL,
+      pci INTEGER NOT NULL,
+      rsrp ${floatType} NOT NULL,
+      rsrq ${floatType} NOT NULL,
+      sinr ${floatType} NOT NULL,
+      band_hint TEXT DEFAULT '',
+      matched_tower_id TEXT DEFAULT '',
+      matched_tower_name TEXT DEFAULT '',
+      distance_meters ${floatType},
+      altitude_agl ${floatType},
+      decoded_band TEXT DEFAULT '',
+      matched_asset_id TEXT DEFAULT ''
+    )`,
+    `CREATE TABLE IF NOT EXISTS workspace_settings (
+      id TEXT PRIMARY KEY,
+      selected_tower_id TEXT NOT NULL DEFAULT '',
+      pipeline_config_json TEXT NOT NULL,
+      profile_json TEXT NOT NULL,
+      admin_passcode_hash TEXT DEFAULT '',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS audit_snapshots (
+      id TEXT PRIMARY KEY,
+      tower_id TEXT NOT NULL,
+      captured_at TEXT NOT NULL,
+      source_label TEXT NOT NULL,
+      opname_progress INTEGER NOT NULL DEFAULT 0,
+      rf_verified_progress INTEGER NOT NULL DEFAULT 0,
+      splat_point_count INTEGER NOT NULL DEFAULT 0,
+      assets_json TEXT NOT NULL DEFAULT '[]',
+      summary TEXT NOT NULL DEFAULT ''
+    )`,
+  ];
+}
+
+class AppDatabase implements DbExecutor {
+  public readonly engine: 'postgresql' | 'sqlite';
+  private pgPool: PgPool | null = null;
+  private sqlite: DatabaseSync | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+
+  constructor() {
+    if (USE_POSTGRES) {
+      this.engine = 'postgresql';
+      this.pgPool = new Pool({
+        host: PG_HOST,
+        port: PG_PORT,
+        database: PG_NAME,
+        user: PG_USER,
+        password: PG_PASSWORD,
+        ssl: PG_SSL,
+        max: PG_POOL_MAX,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 10_000,
+        options: `-c search_path=${PG_SCHEMA},public`,
+      });
+    } else {
+      this.engine = 'sqlite';
+      this.sqlite = new DatabaseSync(DB_PATH);
+      this.sqlite.exec('PRAGMA journal_mode = WAL;');
+    }
+  }
+
+  get targetLabel(): string {
+    if (this.engine === 'postgresql') {
+      return `${PG_HOST}:${PG_PORT}/${PG_NAME} (${PG_SCHEMA})`;
+    }
+    return DB_PATH;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this._runInit();
+    try {
+      await this.initPromise;
+      this.initialized = true;
+    } catch (err) {
+      this.initPromise = null;
+      throw err;
+    }
+  }
+
+  private async _runInit(): Promise<void> {
+    if (this.engine === 'postgresql' && this.pgPool) {
+      const client = await this.pgPool.connect();
+      try {
+        if (PG_SCHEMA !== 'public') {
+          await client.query(`CREATE SCHEMA IF NOT EXISTS "${PG_SCHEMA}"`);
+          await client.query(`SET search_path TO "${PG_SCHEMA}", public`);
+        }
+        for (const ddl of getSchemaDdl('DOUBLE PRECISION')) {
+          await client.query(ddl);
+        }
+        // Safe additive column migrations for existing PostgreSQL tables
+        await client.query("ALTER TABLE workspace_settings ADD COLUMN IF NOT EXISTS admin_passcode_hash TEXT DEFAULT ''");
+        await client.query("ALTER TABLE tower_media ADD COLUMN IF NOT EXISTS rustfs_splat_key TEXT DEFAULT ''");
+        await client.query("ALTER TABLE tower_media ADD COLUMN IF NOT EXISTS rustfs_video_key TEXT DEFAULT ''");
+        await client.query("ALTER TABLE tower_media ADD COLUMN IF NOT EXISTS video_path TEXT DEFAULT ''");
+        await client.query("ALTER TABLE tower_media ADD COLUMN IF NOT EXISTS frame_keys_json TEXT NOT NULL DEFAULT '{}'");
+      } finally {
+        client.release();
+      }
+      return;
+    }
+
+    if (this.sqlite) {
+      for (const ddl of getSchemaDdl('REAL')) {
+        this.sqlite.exec(ddl);
+      }
+      this.ensureSqliteColumn('workspace_settings', 'admin_passcode_hash', "TEXT DEFAULT ''");
+      this.ensureSqliteColumn('tower_media', 'rustfs_splat_key', "TEXT DEFAULT ''");
+      this.ensureSqliteColumn('tower_media', 'rustfs_video_key', "TEXT DEFAULT ''");
+      this.ensureSqliteColumn('tower_media', 'video_path', "TEXT DEFAULT ''");
+      this.ensureSqliteColumn('tower_media', 'frame_keys_json', "TEXT NOT NULL DEFAULT '{}'");
+    }
+  }
+
+  private ensureSqliteColumn(table: string, col: string, defSql: string): void {
+    if (!this.sqlite) return;
+    const cols = this.sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+    }
+  }
+
+  async queryAll<T = DbRow>(sql: string, params: DbParam[] = []): Promise<T[]> {
+    if (this.engine === 'postgresql' && this.pgPool) {
+      const res = await this.pgPool.query(convertPlaceholdersToPg(sql), params);
+      return res.rows as T[];
+    }
+    return this.sqlite!.prepare(sql).all(...params) as T[];
+  }
+
+  async queryOne<T = DbRow>(sql: string, params: DbParam[] = []): Promise<T | undefined> {
+    if (this.engine === 'postgresql' && this.pgPool) {
+      const res = await this.pgPool.query(convertPlaceholdersToPg(sql), params);
+      return res.rows[0] as T | undefined;
+    }
+    return this.sqlite!.prepare(sql).get(...params) as T | undefined;
+  }
+
+  async execute(sql: string, params: DbParam[] = []): Promise<void> {
+    if (this.engine === 'postgresql' && this.pgPool) {
+      await this.pgPool.query(convertPlaceholdersToPg(sql), params);
+      return;
+    }
+    this.sqlite!.prepare(sql).run(...params);
+  }
+
+  async withTransaction(fn: (tx: DbExecutor) => Promise<void>): Promise<void> {
+    if (this.engine === 'postgresql' && this.pgPool) {
+      const client: PoolClient = await this.pgPool.connect();
+      const txExecutor: DbExecutor = {
+        async queryAll<T = DbRow>(sql: string, params: DbParam[] = []): Promise<T[]> {
+          const res = await client.query(convertPlaceholdersToPg(sql), params);
+          return res.rows as T[];
+        },
+        async queryOne<T = DbRow>(sql: string, params: DbParam[] = []): Promise<T | undefined> {
+          const res = await client.query(convertPlaceholdersToPg(sql), params);
+          return res.rows[0] as T | undefined;
+        },
+        async execute(sql: string, params: DbParam[] = []): Promise<void> {
+          await client.query(convertPlaceholdersToPg(sql), params);
+        },
+      };
+      try {
+        await client.query('BEGIN');
+        await fn(txExecutor);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+      return;
+    }
+
+    const sqlite = this.sqlite!;
+    sqlite.exec('BEGIN;');
+    try {
+      await fn(this);
+      sqlite.exec('COMMIT;');
+    } catch (err) {
+      sqlite.exec('ROLLBACK;');
+      throw err;
+    }
   }
 }
 
-ensureColumn('workspace_settings', 'admin_passcode_hash', "TEXT DEFAULT ''");
-ensureColumn('tower_media', 'rustfs_splat_key', "TEXT DEFAULT ''");
-ensureColumn('tower_media', 'rustfs_video_key', "TEXT DEFAULT ''");
-ensureColumn('tower_media', 'video_path', "TEXT DEFAULT ''");
-ensureColumn('tower_media', 'frame_keys_json', "TEXT NOT NULL DEFAULT '{}'");
+const db = new AppDatabase();
+
+function wrapAsync(fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
 
 const ENV_COLAB_BACKEND_URL = process.env.COLAB_BACKEND_URL?.trim() || '';
 
@@ -310,16 +522,17 @@ function verifyPasscodeHash(passcode: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
-function getClaimedPasscodeHash(): string {
-  const row = db
-    .prepare('SELECT admin_passcode_hash FROM workspace_settings WHERE id = ?')
-    .get('default') as { admin_passcode_hash?: string } | undefined;
+async function getClaimedPasscodeHash(): Promise<string> {
+  const row = await db.queryOne<{ admin_passcode_hash?: string }>(
+    'SELECT admin_passcode_hash FROM workspace_settings WHERE id = ?',
+    ['default']
+  );
   return String(row?.admin_passcode_hash || '');
 }
 
-function getAuthPolicy() {
+async function getAuthPolicy() {
   const envConfigured = Boolean(ENV_API_KEY);
-  const claimed = Boolean(getClaimedPasscodeHash());
+  const claimed = Boolean(await getClaimedPasscodeHash());
   return {
     envConfigured,
     claimed,
@@ -327,12 +540,12 @@ function getAuthPolicy() {
   };
 }
 
-function verifyWorkspacePasscode(candidate: string): boolean {
+async function verifyWorkspacePasscode(candidate: string): Promise<boolean> {
   if (!candidate) return false;
   if (ENV_API_KEY) {
     return timingSafeMatch(candidate, ENV_API_KEY);
   }
-  const claimedHash = getClaimedPasscodeHash();
+  const claimedHash = await getClaimedPasscodeHash();
   if (!claimedHash) return false;
   return verifyPasscodeHash(candidate, claimedHash);
 }
@@ -375,8 +588,8 @@ function isRequestAuthenticated(req: Request): boolean {
   return false;
 }
 
-function requireMutationAuth(req: Request, res: Response, next: NextFunction) {
-  const policy = getAuthPolicy();
+const requireMutationAuth: RequestHandler = wrapAsync(async (req, res, next) => {
+  const policy = await getAuthPolicy();
   if (!policy.authRequired) {
     return next();
   }
@@ -387,7 +600,7 @@ function requireMutationAuth(req: Request, res: Response, next: NextFunction) {
     });
   }
   return next();
-}
+});
 
 function createAuthRateLimiter(maxAttempts = 12, windowMs = 5 * 60 * 1000) {
   const hits = new Map<string, number[]>();
@@ -676,16 +889,12 @@ async function cleanupTowerMediaArtifacts(mediaRow: Record<string, unknown> | un
 
 // ---------- Database Query Helpers ----------
 
-function getSettingsRow() {
-  const row = db
-    .prepare('SELECT * FROM workspace_settings WHERE id = ?')
-    .get('default') as
-    | {
-        selected_tower_id: string;
-        pipeline_config_json: string;
-        profile_json: string;
-      }
-    | undefined;
+async function getSettingsRow() {
+  const row = await db.queryOne<{
+    selected_tower_id: string;
+    pipeline_config_json: string;
+    profile_json: string;
+  }>('SELECT * FROM workspace_settings WHERE id = ?', ['default']);
 
   if (!row) {
     return {
@@ -716,7 +925,7 @@ function getSettingsRow() {
   };
 }
 
-function mapTowerRow(r: Record<string, unknown>) {
+function mapTowerRow(r: DbRow) {
   return {
     id: String(r.id),
     code: String(r.code),
@@ -746,13 +955,13 @@ function mapTowerRow(r: Record<string, unknown>) {
   };
 }
 
-function listTowersFromDb() {
-  const rows = db.prepare('SELECT * FROM towers ORDER BY updated_at DESC').all() as Record<string, unknown>[];
+async function listTowersFromDb() {
+  const rows = await db.queryAll<DbRow>('SELECT * FROM towers ORDER BY updated_at DESC');
   return rows.map(mapTowerRow);
 }
 
-function listOperatorsFromDb() {
-  const rows = db.prepare('SELECT * FROM operators ORDER BY name ASC').all() as Record<string, unknown>[];
+async function listOperatorsFromDb() {
+  const rows = await db.queryAll<DbRow>('SELECT * FROM operators ORDER BY name ASC');
   return rows.map((r) => ({
     id: String(r.id),
     name: String(r.name),
@@ -763,8 +972,8 @@ function listOperatorsFromDb() {
   }));
 }
 
-function listBandsFromDb() {
-  const rows = db.prepare('SELECT * FROM bands ORDER BY arfcn_min ASC').all() as Record<string, unknown>[];
+async function listBandsFromDb() {
+  const rows = await db.queryAll<DbRow>('SELECT * FROM bands ORDER BY arfcn_min ASC');
   return rows.map((r) => ({
     id: String(r.id),
     operatorId: String(r.operator_id),
@@ -779,8 +988,8 @@ function listBandsFromDb() {
   }));
 }
 
-function listRfLogsFromDb() {
-  const rows = db.prepare('SELECT * FROM rf_logs ORDER BY scan_time DESC').all() as Record<string, unknown>[];
+async function listRfLogsFromDb() {
+  const rows = await db.queryAll<DbRow>('SELECT * FROM rf_logs ORDER BY scan_time DESC');
   return rows.map((r) => ({
     id: String(r.id),
     scan_time: String(r.scan_time),
@@ -811,8 +1020,8 @@ function listRfLogsFromDb() {
   }));
 }
 
-function listMediaMetaFromDb() {
-  const rows = db.prepare('SELECT * FROM tower_media').all() as Record<string, unknown>[];
+async function listMediaMetaFromDb() {
+  const rows = await db.queryAll<DbRow>('SELECT * FROM tower_media');
   const out: Record<string, Record<string, unknown>> = {};
   for (const r of rows) {
     const tid = String(r.tower_id);
@@ -836,10 +1045,11 @@ function listMediaMetaFromDb() {
   return out;
 }
 
-function listSnapshotsForTower(towerId: string) {
-  const rows = db
-    .prepare('SELECT * FROM audit_snapshots WHERE tower_id = ? ORDER BY captured_at DESC')
-    .all(towerId) as Record<string, unknown>[];
+async function listSnapshotsForTower(towerId: string) {
+  const rows = await db.queryAll<DbRow>(
+    'SELECT * FROM audit_snapshots WHERE tower_id = ? ORDER BY captured_at DESC',
+    [towerId]
+  );
   return rows.map((r) => {
     const assets = safeJsonParse<Array<{ auditStatus?: string }>>(r.assets_json, []);
     const verifiedCount = assets.filter((a) => a.auditStatus === 'Verified').length;
@@ -859,7 +1069,7 @@ function listSnapshotsForTower(towerId: string) {
   });
 }
 
-function upsertTowerInDb(tower: Record<string, unknown>) {
+async function upsertTowerInDb(tower: Record<string, unknown>) {
   const id = String(tower.id || '').trim();
   const name = String(tower.name || '').trim();
   const lat = Number(tower.lat);
@@ -877,15 +1087,15 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
   const framesRaw = Array.isArray(tower.flightFrames) ? tower.flightFrames : [];
   // Keep lightweight frame URLs or empty metadata inside flight_frames_json (never giant data URIs)
   const compactFrames = framesRaw.map((f: Record<string, unknown>) => {
-    const preview = typeof f.framePreviewUrl === 'string' && !f.framePreviewUrl.startsWith('data:image/jpeg')
+    const preview = typeof f.framePreviewUrl === 'string' && !f.framePreviewUrl.startsWith('data:')
       ? f.framePreviewUrl
       : undefined;
     return preview ? { ...f, framePreviewUrl: preview } : { ...f, framePreviewUrl: undefined };
   });
   const nowIso = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO towers (
+  await db.execute(
+    `INSERT INTO towers (
       id, code, name, region, address, lat, lon, structure_type, height_meters, ring_count,
       ground_elevation_msl, last_audit_at, opname_progress, rf_verified_progress, summary,
       thumbnail_url, splat_preview_url, sam_mask_url, rf_heatmap_url, splat_point_count,
@@ -916,34 +1126,35 @@ function upsertTowerInDb(tower: Record<string, unknown>) {
       rf_csv_source_name=excluded.rf_csv_source_name,
       assets_json=excluded.assets_json,
       flight_frames_json=excluded.flight_frames_json,
-      updated_at=excluded.updated_at
-  `).run(
-    id,
-    String(tower.code || id.toUpperCase().slice(0, 12)),
-    name,
-    String(tower.region || 'Field Scan'),
-    String(tower.address || `GPS ${lat.toFixed(5)}, ${lon.toFixed(5)}`),
-    lat,
-    lon,
-    String(tower.structureType || 'SST 4-Leg'),
-    finiteOr(tower.heightMeters, 60),
-    Math.max(4, Math.round(finiteOr(tower.ringCount, 15))),
-    finiteOr(tower.groundElevationMsl, 0),
-    String(tower.lastAuditAt || nowIso),
-    Math.round(finiteOr(tower.opnameProgress, 0)),
-    Math.round(finiteOr(tower.rfVerifiedProgress, 0)),
-    String(tower.summary || ''),
-    String(tower.thumbnailUrl || ''),
-    String(tower.splatPreviewUrl || ''),
-    String(tower.samMaskUrl || ''),
-    String(tower.rfHeatmapUrl || ''),
-    Math.max(0, Math.round(finiteOr(tower.splatPointCount, 0))),
-    String(tower.videoSourceName || ''),
-    String(tower.srtSourceName || ''),
-    String(tower.rfCsvSourceName || ''),
-    JSON.stringify(Array.isArray(tower.assets) ? tower.assets : []),
-    JSON.stringify(compactFrames),
-    nowIso
+      updated_at=excluded.updated_at`,
+    [
+      id,
+      String(tower.code || id.toUpperCase().slice(0, 12)),
+      name,
+      String(tower.region || 'Field Scan'),
+      String(tower.address || `GPS ${lat.toFixed(5)}, ${lon.toFixed(5)}`),
+      lat,
+      lon,
+      String(tower.structureType || 'SST 4-Leg'),
+      finiteOr(tower.heightMeters, 60),
+      Math.max(4, Math.round(finiteOr(tower.ringCount, 15))),
+      finiteOr(tower.groundElevationMsl, 0),
+      String(tower.lastAuditAt || nowIso),
+      Math.round(finiteOr(tower.opnameProgress, 0)),
+      Math.round(finiteOr(tower.rfVerifiedProgress, 0)),
+      String(tower.summary || ''),
+      String(tower.thumbnailUrl || ''),
+      String(tower.splatPreviewUrl || ''),
+      String(tower.samMaskUrl || ''),
+      String(tower.rfHeatmapUrl || ''),
+      Math.max(0, Math.round(finiteOr(tower.splatPointCount, 0))),
+      String(tower.videoSourceName || ''),
+      String(tower.srtSourceName || ''),
+      String(tower.rfCsvSourceName || ''),
+      JSON.stringify(Array.isArray(tower.assets) ? tower.assets : []),
+      JSON.stringify(compactFrames),
+      nowIso,
+    ]
   );
 }
 
@@ -1041,6 +1252,7 @@ function createColabProxyMiddleware() {
 }
 
 async function buildExpressApp() {
+  await db.init();
   cleanupStaleTempUploads(TMP_UPLOAD_DIR);
   const app = express();
   app.set('trust proxy', 1);
@@ -1051,34 +1263,37 @@ async function buildExpressApp() {
   app.use(express.json({ limit: '16mb' }));
 
   // Health & Storage Checks
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const auth = getAuthPolicy();
+  app.get('/api/health', wrapAsync(async (_req: Request, res: Response) => {
+    const auth = await getAuthPolicy();
+    const towers = await listTowersFromDb();
     res.json({
       status: 'ok',
-      engine: 'express-sqlite',
-      dbPath: DB_PATH,
-      towersCount: listTowersFromDb().length,
+      engine: db.engine === 'postgresql' ? 'express-postgresql' : 'express-sqlite',
+      dbEngine: db.engine,
+      dbTarget: db.targetLabel,
+      ...(db.engine === 'sqlite' ? { dbPath: DB_PATH } : {}),
+      towersCount: towers.length,
       authRequired: auth.authRequired,
       maxVideoUploadMb: MAX_VIDEO_UPLOAD_MB,
       rustfsConfigured: rustfs.configured,
     });
-  });
+  }));
 
-  app.get('/api/storage/status', async (_req: Request, res: Response) => {
+  app.get('/api/storage/status', wrapAsync(async (_req: Request, res: Response) => {
     const st = await rustfs.ensureBucket();
     res.json(st);
-  });
+  }));
 
   // Auth Endpoints (Passcode Claim + Login -> In-Memory Bearer Token)
-  app.get('/api/auth/status', (req: Request, res: Response) => {
-    const policy = getAuthPolicy();
+  app.get('/api/auth/status', wrapAsync(async (req: Request, res: Response) => {
+    const policy = await getAuthPolicy();
     res.json({
       ...policy,
       authenticated: policy.authRequired ? isRequestAuthenticated(req) : true,
     });
-  });
+  }));
 
-  app.post('/api/auth/claim', (req: Request, res: Response) => {
+  app.post('/api/auth/claim', wrapAsync(async (req: Request, res: Response) => {
     const clientIp = req.ip || 'local';
     const rl = authRateLimiter.check(clientIp);
     if (!rl.allowed) {
@@ -1087,7 +1302,7 @@ async function buildExpressApp() {
         error: `Too many authentication attempts. Try again in ${rl.retryAfterSec}s.`,
       });
     }
-    const policy = getAuthPolicy();
+    const policy = await getAuthPolicy();
     if (policy.envConfigured || policy.claimed) {
       return res.status(409).json({
         error: 'Workspace passcode is already configured. Please sign in instead.',
@@ -1100,28 +1315,29 @@ async function buildExpressApp() {
     authRateLimiter.clear(clientIp);
     const hash = hashPasscode(passcode);
     const nowIso = new Date().toISOString();
-    const current = getSettingsRow();
-    db.prepare(`
-      INSERT INTO workspace_settings (id, selected_tower_id, pipeline_config_json, profile_json, admin_passcode_hash, updated_at)
-      VALUES ('default', ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        admin_passcode_hash = CASE
-          WHEN COALESCE(admin_passcode_hash, '') = '' THEN excluded.admin_passcode_hash
-          ELSE admin_passcode_hash
-        END,
-        updated_at = excluded.updated_at
-    `).run(
-      current.selectedTowerId || '',
-      JSON.stringify(current.pipelineConfig),
-      JSON.stringify(current.profile),
-      hash,
-      nowIso
+    const current = await getSettingsRow();
+    await db.execute(
+      `INSERT INTO workspace_settings (id, selected_tower_id, pipeline_config_json, profile_json, admin_passcode_hash, updated_at)
+       VALUES ('default', ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         admin_passcode_hash = CASE
+           WHEN COALESCE(workspace_settings.admin_passcode_hash, '') = '' THEN excluded.admin_passcode_hash
+           ELSE workspace_settings.admin_passcode_hash
+         END,
+         updated_at = excluded.updated_at`,
+      [
+        current.selectedTowerId || '',
+        JSON.stringify(current.pipelineConfig),
+        JSON.stringify(current.profile),
+        hash,
+        nowIso,
+      ]
     );
     const session = signSessionToken();
     res.json({ ok: true, ...session, claimed: true });
-  });
+  }));
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', wrapAsync(async (req: Request, res: Response) => {
     const clientIp = req.ip || 'local';
     const rl = authRateLimiter.check(clientIp);
     if (!rl.allowed) {
@@ -1130,39 +1346,46 @@ async function buildExpressApp() {
         error: `Too many login attempts. Try again in ${rl.retryAfterSec}s.`,
       });
     }
-    const policy = getAuthPolicy();
+    const policy = await getAuthPolicy();
     if (!policy.authRequired) {
       authRateLimiter.clear(clientIp);
       const session = signSessionToken();
       return res.json({ ok: true, ...session });
     }
     const passcode = String((req.body as Record<string, unknown>)?.passcode || '').trim();
-    if (!verifyWorkspacePasscode(passcode)) {
+    if (!(await verifyWorkspacePasscode(passcode))) {
       return res.status(401).json({ error: 'Invalid workspace passcode or API key.' });
     }
     authRateLimiter.clear(clientIp);
     const session = signSessionToken();
     return res.json({ ok: true, ...session });
-  });
+  }));
 
   // Bootstrap Hydration
-  app.get('/api/bootstrap', (_req: Request, res: Response) => {
-    const settings = getSettingsRow();
+  app.get('/api/bootstrap', wrapAsync(async (_req: Request, res: Response) => {
+    const [settings, towers, operators, bands, rawLogs, mediaMeta] = await Promise.all([
+      getSettingsRow(),
+      listTowersFromDb(),
+      listOperatorsFromDb(),
+      listBandsFromDb(),
+      listRfLogsFromDb(),
+      listMediaMetaFromDb(),
+    ]);
     res.json({
-      towers: listTowersFromDb(),
-      operators: listOperatorsFromDb(),
-      bands: listBandsFromDb(),
-      rawLogs: listRfLogsFromDb(),
-      mediaMeta: listMediaMetaFromDb(),
+      towers,
+      operators,
+      bands,
+      rawLogs,
+      mediaMeta,
       selectedTowerId: settings.selectedTowerId,
       pipelineConfig: settings.pipelineConfig,
       profile: settings.profile,
     });
-  });
+  }));
 
   // Workspace Settings (Protected)
-  app.put('/api/config', requireMutationAuth, (req: Request, res: Response) => {
-    const current = getSettingsRow();
+  app.put('/api/config', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
+    const current = await getSettingsRow();
     const body = (req.body || {}) as Record<string, unknown>;
     const selectedTowerId =
       typeof body.selectedTowerId === 'string' ? body.selectedTowerId : current.selectedTowerId;
@@ -1192,41 +1415,42 @@ async function buildExpressApp() {
         ? { ...current.profile, ...(body.profile as Record<string, unknown>) }
         : current.profile;
 
-    db.prepare(`
-      INSERT INTO workspace_settings (id, selected_tower_id, pipeline_config_json, profile_json, updated_at)
-      VALUES ('default', ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        selected_tower_id=excluded.selected_tower_id,
-        pipeline_config_json=excluded.pipeline_config_json,
-        profile_json=excluded.profile_json,
-        updated_at=excluded.updated_at
-    `).run(
-      selectedTowerId,
-      JSON.stringify(nextPipelineConfig),
-      JSON.stringify(profile),
-      new Date().toISOString()
+    await db.execute(
+      `INSERT INTO workspace_settings (id, selected_tower_id, pipeline_config_json, profile_json, updated_at)
+       VALUES ('default', ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         selected_tower_id=excluded.selected_tower_id,
+         pipeline_config_json=excluded.pipeline_config_json,
+         profile_json=excluded.profile_json,
+         updated_at=excluded.updated_at`,
+      [
+        selectedTowerId,
+        JSON.stringify(nextPipelineConfig),
+        JSON.stringify(profile),
+        new Date().toISOString(),
+      ]
     );
     res.json({ ok: true, selectedTowerId, pipelineConfig: nextPipelineConfig, profile });
-  });
+  }));
 
-  app.post('/api/workspace/clear', requireMutationAuth, async (req: Request, res: Response) => {
+  app.post('/api/workspace/clear', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     if (String(req.headers['x-confirm-clear'] || '') !== 'true') {
       return res.status(400).json({
         error: 'Explicit confirmation header (X-Confirm-Clear: true) is required to clear workspace records.',
       });
     }
-    const mediaRows = db.prepare('SELECT * FROM tower_media').all() as Record<string, unknown>[];
+    const mediaRows = await db.queryAll<DbRow>('SELECT * FROM tower_media');
     await Promise.all(mediaRows.map((row) => cleanupTowerMediaArtifacts(row)));
 
-    db.exec(`
-      DELETE FROM towers;
-      DELETE FROM tower_media;
-      DELETE FROM operators;
-      DELETE FROM bands;
-      DELETE FROM rf_logs;
-      DELETE FROM audit_snapshots;
-      UPDATE workspace_settings SET selected_tower_id = '' WHERE id = 'default';
-    `);
+    await db.withTransaction(async (tx) => {
+      await tx.execute('DELETE FROM towers');
+      await tx.execute('DELETE FROM tower_media');
+      await tx.execute('DELETE FROM operators');
+      await tx.execute('DELETE FROM bands');
+      await tx.execute('DELETE FROM rf_logs');
+      await tx.execute('DELETE FROM audit_snapshots');
+      await tx.execute("UPDATE workspace_settings SET selected_tower_id = '' WHERE id = 'default'");
+    });
     for (const dir of [MEDIA_DIR, TMP_UPLOAD_DIR]) {
       try {
         for (const f of fs.readdirSync(dir)) {
@@ -1238,50 +1462,48 @@ async function buildExpressApp() {
       }
     }
     res.json({ ok: true });
-  });
+  }));
 
   // Towers CRUD
-  app.get('/api/towers', (_req: Request, res: Response) => {
-    res.json({ towers: listTowersFromDb() });
-  });
+  app.get('/api/towers', wrapAsync(async (_req: Request, res: Response) => {
+    res.json({ towers: await listTowersFromDb() });
+  }));
 
-  app.post('/api/towers', requireMutationAuth, (req: Request, res: Response) => {
+  app.post('/api/towers', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     try {
       const payload = req.body as Record<string, unknown>;
-      upsertTowerInDb(payload);
+      await upsertTowerInDb(payload);
       res.json({ ok: true, id: String(payload.id) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid tower payload' });
     }
-  });
+  }));
 
-  app.delete('/api/towers/:id', requireMutationAuth, async (req: Request, res: Response) => {
+  app.delete('/api/towers/:id', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    const mediaRow = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const mediaRow = await db.queryOne<DbRow>('SELECT * FROM tower_media WHERE tower_id = ?', [id]);
     await cleanupTowerMediaArtifacts(mediaRow);
 
-    db.prepare('DELETE FROM towers WHERE id = ?').run(id);
-    db.prepare('DELETE FROM audit_snapshots WHERE tower_id = ?').run(id);
-    db.prepare('DELETE FROM tower_media WHERE tower_id = ?').run(id);
+    await db.withTransaction(async (tx) => {
+      await tx.execute('DELETE FROM towers WHERE id = ?', [id]);
+      await tx.execute('DELETE FROM audit_snapshots WHERE tower_id = ?', [id]);
+      await tx.execute('DELETE FROM tower_media WHERE tower_id = ?', [id]);
+    });
     res.json({ ok: true });
-  });
+  }));
 
   // Multi-Survey Audit Snapshots (Time-Series Diff History)
-  app.get('/api/towers/:id/snapshots', (req: Request, res: Response) => {
+  app.get('/api/towers/:id/snapshots', wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    res.json({ snapshots: listSnapshotsForTower(id) });
-  });
+    res.json({ snapshots: await listSnapshotsForTower(id) });
+  }));
 
-  app.post('/api/towers/:id/snapshots', requireMutationAuth, (req: Request, res: Response) => {
+  app.post('/api/towers/:id/snapshots', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const towerId = String(req.params.id || '').trim();
     if (!towerId) return res.status(400).json({ error: 'Missing tower id' });
 
     const body = (req.body || {}) as Record<string, unknown>;
-    const towerRow = db.prepare('SELECT * FROM towers WHERE id = ?').get(towerId) as
-      | Record<string, unknown>
-      | undefined;
+    const towerRow = await db.queryOne<DbRow>('SELECT * FROM towers WHERE id = ?', [towerId]);
 
     const snapshotId = String(body.id || `snap-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
     const capturedAt = String(body.capturedAt || new Date().toISOString());
@@ -1305,40 +1527,41 @@ async function buildExpressApp() {
         : [];
     const summary = String(body.summary || (towerRow ? String(towerRow.summary || '') : ''));
 
-    db.prepare(`
-      INSERT INTO audit_snapshots (
+    await db.execute(
+      `INSERT INTO audit_snapshots (
         id, tower_id, captured_at, source_label, opname_progress, rf_verified_progress,
         splat_point_count, assets_json, summary
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      snapshotId,
-      towerId,
-      capturedAt,
-      sourceLabel,
-      opnameProgress,
-      rfVerifiedProgress,
-      splatPointCount,
-      JSON.stringify(assets),
-      summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        snapshotId,
+        towerId,
+        capturedAt,
+        sourceLabel,
+        opnameProgress,
+        rfVerifiedProgress,
+        splatPointCount,
+        JSON.stringify(assets),
+        summary,
+      ]
     );
 
-    const snapshots = listSnapshotsForTower(towerId);
+    const snapshots = await listSnapshotsForTower(towerId);
     res.json({
       ok: true,
       snapshot: snapshots.find((s) => s.id === snapshotId),
       snapshots,
     });
-  });
+  }));
 
   app.delete(
     '/api/towers/:id/snapshots/:snapshotId',
     requireMutationAuth,
-    (req: Request, res: Response) => {
+    wrapAsync(async (req: Request, res: Response) => {
       const towerId = String(req.params.id || '');
       const snapshotId = String(req.params.snapshotId || '');
-      db.prepare('DELETE FROM audit_snapshots WHERE id = ? AND tower_id = ?').run(snapshotId, towerId);
+      await db.execute('DELETE FROM audit_snapshots WHERE id = ? AND tower_id = ?', [snapshotId, towerId]);
       res.json({ ok: true });
-    }
+    })
   );
 
   // Multipart Streaming Upload for Drone Video + .splat + JPEG Frame Previews (RustFS / Confined Disk)
@@ -1370,9 +1593,7 @@ async function buildExpressApp() {
           return res.status(400).json({ error: 'Missing tower id' });
         }
 
-        const existing = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
-          | Record<string, unknown>
-          | undefined;
+        const existing = await db.queryOne<DbRow>('SELECT * FROM tower_media WHERE tower_id = ?', [id]);
 
         const framePreviews: Record<string, string> = safeJsonParse<Record<string, string>>(
           existing?.frame_previews_json,
@@ -1479,8 +1700,8 @@ async function buildExpressApp() {
         }
 
         const nowIso = new Date().toISOString();
-        db.prepare(`
-          INSERT INTO tower_media (
+        await db.execute(
+          `INSERT INTO tower_media (
             tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
             splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url,
             frame_previews_json, rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
@@ -1493,24 +1714,25 @@ async function buildExpressApp() {
             rustfs_video_key=excluded.rustfs_video_key,
             video_path=excluded.video_path,
             frame_keys_json=excluded.frame_keys_json,
-            updated_at=excluded.updated_at
-        `).run(
-          id,
-          localSplatPath,
-          splatPointCount,
-          String(existing?.splat_source || 'video-3dgs'),
-          String(existing?.splat_source_name || ''),
-          String(existing?.splat_generated_at || nowIso),
-          String(existing?.splat_preview_url || ''),
-          String(existing?.sam_mask_url || ''),
-          String(existing?.rf_heatmap_url || ''),
-          String(existing?.thumbnail_url || ''),
-          JSON.stringify(framePreviews),
-          rustfsSplatKey,
-          rustfsVideoKey,
-          localVideoPath,
-          JSON.stringify(frameKeys),
-          nowIso
+            updated_at=excluded.updated_at`,
+          [
+            id,
+            localSplatPath,
+            splatPointCount,
+            String(existing?.splat_source || 'video-3dgs'),
+            String(existing?.splat_source_name || ''),
+            String(existing?.splat_generated_at || nowIso),
+            String(existing?.splat_preview_url || ''),
+            String(existing?.sam_mask_url || ''),
+            String(existing?.rf_heatmap_url || ''),
+            String(existing?.thumbnail_url || ''),
+            JSON.stringify(framePreviews),
+            rustfsSplatKey,
+            rustfsVideoKey,
+            localVideoPath,
+            JSON.stringify(frameKeys),
+            nowIso,
+          ]
         );
 
         res.json({
@@ -1527,12 +1749,13 @@ async function buildExpressApp() {
   );
 
   // Serve individual extracted frame JPEG from RustFS or confined local disk
-  app.get('/api/towers/:id/frames/:frameIndex', async (req: Request, res: Response) => {
+  app.get('/api/towers/:id/frames/:frameIndex', wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     const frameIndex = String(req.params.frameIndex || '').replace(/[^0-9]/g, '');
-    const row = db
-      .prepare('SELECT frame_keys_json, frame_previews_json FROM tower_media WHERE tower_id = ?')
-      .get(id) as { frame_keys_json?: string; frame_previews_json?: string } | undefined;
+    const row = await db.queryOne<{ frame_keys_json?: string; frame_previews_json?: string }>(
+      'SELECT frame_keys_json, frame_previews_json FROM tower_media WHERE tower_id = ?',
+      [id]
+    );
 
     if (!row) return res.status(404).end();
     const frameKeys = safeJsonParse<Record<string, string>>(row.frame_keys_json, {});
@@ -1559,14 +1782,15 @@ async function buildExpressApp() {
       }
     }
     return res.status(404).end();
-  });
+  }));
 
   // Serve uploaded drone video with HTTP Byte-Range (206 Partial Content) streaming
-  app.get('/api/towers/:id/video', async (req: Request, res: Response) => {
+  app.get('/api/towers/:id/video', wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    const row = db
-      .prepare('SELECT rustfs_video_key, video_path FROM tower_media WHERE tower_id = ?')
-      .get(id) as { rustfs_video_key?: string; video_path?: string } | undefined;
+    const row = await db.queryOne<{ rustfs_video_key?: string; video_path?: string }>(
+      'SELECT rustfs_video_key, video_path FROM tower_media WHERE tower_id = ?',
+      [id]
+    );
 
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
@@ -1638,17 +1862,15 @@ async function buildExpressApp() {
       return;
     }
     return res.status(404).json({ error: 'Drone video stream not found' });
-  });
+  }));
 
   // Tower Media Metadata
-  app.post('/api/towers/:id/media', requireMutationAuth, (req: Request, res: Response) => {
+  app.post('/api/towers/:id/media', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!id) return res.status(400).json({ error: 'Missing tower id' });
 
     const body = (req.body || {}) as Record<string, unknown>;
-    const existing = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const existing = await db.queryOne<DbRow>('SELECT * FROM tower_media WHERE tower_id = ?', [id]);
 
     const nowIso = new Date().toISOString();
     const existingFrames = safeJsonParse<Record<string, string>>(existing?.frame_previews_json, {});
@@ -1662,8 +1884,8 @@ async function buildExpressApp() {
       rustfs.configured ? sanitizeRustfsKey(body.rustfsVideoKey) : '';
     const resolvedRustfsVideoKey = incomingRustfsVideoKey || String(existing?.rustfs_video_key || '');
 
-    db.prepare(`
-      INSERT INTO tower_media (
+    await db.execute(
+      `INSERT INTO tower_media (
         tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
         splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json,
         rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
@@ -1679,36 +1901,37 @@ async function buildExpressApp() {
         thumbnail_url=excluded.thumbnail_url,
         frame_previews_json=excluded.frame_previews_json,
         rustfs_video_key=excluded.rustfs_video_key,
-        updated_at=excluded.updated_at
-    `).run(
-      id,
-      String(existing?.splat_path || ''),
-      Math.max(
-        0,
-        Math.round(finiteOr(body.splatPointCount !== undefined ? body.splatPointCount : existing?.splat_point_count, 0))
-      ),
-      body.splatSource !== undefined ? String(body.splatSource) : String(existing?.splat_source || 'photogrammetry'),
-      body.splatSourceName !== undefined ? String(body.splatSourceName) : String(existing?.splat_source_name || ''),
-      body.splatGeneratedAt !== undefined ? String(body.splatGeneratedAt) : String(existing?.splat_generated_at || ''),
-      body.splatPreviewUrl !== undefined ? String(body.splatPreviewUrl || '') : String(existing?.splat_preview_url || ''),
-      body.samMaskUrl !== undefined ? String(body.samMaskUrl || '') : String(existing?.sam_mask_url || ''),
-      body.rfHeatmapUrl !== undefined ? String(body.rfHeatmapUrl || '') : String(existing?.rf_heatmap_url || ''),
-      body.thumbnailUrl !== undefined ? String(body.thumbnailUrl || '') : String(existing?.thumbnail_url || ''),
-      JSON.stringify(mergedFrames),
-      String(existing?.rustfs_splat_key || ''),
-      resolvedRustfsVideoKey,
-      String(existing?.video_path || ''),
-      String(existing?.frame_keys_json || '{}'),
-      nowIso
+        updated_at=excluded.updated_at`,
+      [
+        id,
+        String(existing?.splat_path || ''),
+        Math.max(
+          0,
+          Math.round(finiteOr(body.splatPointCount !== undefined ? body.splatPointCount : existing?.splat_point_count, 0))
+        ),
+        body.splatSource !== undefined ? String(body.splatSource) : String(existing?.splat_source || 'photogrammetry'),
+        body.splatSourceName !== undefined ? String(body.splatSourceName) : String(existing?.splat_source_name || ''),
+        body.splatGeneratedAt !== undefined ? String(body.splatGeneratedAt) : String(existing?.splat_generated_at || ''),
+        body.splatPreviewUrl !== undefined ? String(body.splatPreviewUrl || '') : String(existing?.splat_preview_url || ''),
+        body.samMaskUrl !== undefined ? String(body.samMaskUrl || '') : String(existing?.sam_mask_url || ''),
+        body.rfHeatmapUrl !== undefined ? String(body.rfHeatmapUrl || '') : String(existing?.rf_heatmap_url || ''),
+        body.thumbnailUrl !== undefined ? String(body.thumbnailUrl || '') : String(existing?.thumbnail_url || ''),
+        JSON.stringify(mergedFrames),
+        String(existing?.rustfs_splat_key || ''),
+        resolvedRustfsVideoKey,
+        String(existing?.video_path || ''),
+        String(existing?.frame_keys_json || '{}'),
+        nowIso,
+      ]
     );
     res.json({ ok: true });
-  });
+  }));
 
   app.post(
     '/api/towers/:id/cloud.splat',
     requireMutationAuth,
     express.raw({ type: 'application/octet-stream', limit: '64mb' }),
-    async (req: Request, res: Response) => {
+    wrapAsync(async (req: Request, res: Response) => {
       const id = String(req.params.id || '');
       const buf = req.body as Buffer;
       if (!id || !Buffer.isBuffer(buf) || buf.byteLength < 32) {
@@ -1730,12 +1953,10 @@ async function buildExpressApp() {
       const generatedAt = String(req.query.generatedAt || new Date().toISOString());
       const nowIso = new Date().toISOString();
 
-      const existing = db.prepare('SELECT * FROM tower_media WHERE tower_id = ?').get(id) as
-        | Record<string, unknown>
-        | undefined;
+      const existing = await db.queryOne<DbRow>('SELECT * FROM tower_media WHERE tower_id = ?', [id]);
 
-      db.prepare(`
-        INSERT INTO tower_media (
+      await db.execute(
+        `INSERT INTO tower_media (
           tower_id, splat_path, splat_point_count, splat_source, splat_source_name, splat_generated_at,
           splat_preview_url, sam_mask_url, rf_heatmap_url, thumbnail_url, frame_previews_json,
           rustfs_splat_key, rustfs_video_key, video_path, frame_keys_json, updated_at
@@ -1747,38 +1968,40 @@ async function buildExpressApp() {
           splat_source_name=excluded.splat_source_name,
           splat_generated_at=excluded.splat_generated_at,
           rustfs_splat_key=excluded.rustfs_splat_key,
-          updated_at=excluded.updated_at
-      `).run(
-        id,
-        outPath,
-        pointCount,
-        source,
-        sourceName,
-        generatedAt,
-        String(existing?.splat_preview_url || ''),
-        String(existing?.sam_mask_url || ''),
-        String(existing?.rf_heatmap_url || ''),
-        String(existing?.thumbnail_url || ''),
-        String(existing?.frame_previews_json || '{}'),
-        uploadedToRustfs ? s3Key : '',
-        String(existing?.rustfs_video_key || ''),
-        String(existing?.video_path || ''),
-        String(existing?.frame_keys_json || '{}'),
-        nowIso
+          updated_at=excluded.updated_at`,
+        [
+          id,
+          outPath,
+          pointCount,
+          source,
+          sourceName,
+          generatedAt,
+          String(existing?.splat_preview_url || ''),
+          String(existing?.sam_mask_url || ''),
+          String(existing?.rf_heatmap_url || ''),
+          String(existing?.thumbnail_url || ''),
+          String(existing?.frame_previews_json || '{}'),
+          uploadedToRustfs ? s3Key : '',
+          String(existing?.rustfs_video_key || ''),
+          String(existing?.video_path || ''),
+          String(existing?.frame_keys_json || '{}'),
+          nowIso,
+        ]
       );
       res.json({
         ok: true,
         pointCount,
         storageBackend: uploadedToRustfs ? 'rustfs-s3' : 'local-disk',
       });
-    }
+    })
   );
 
-  app.get('/api/towers/:id/cloud.splat', async (req: Request, res: Response) => {
+  app.get('/api/towers/:id/cloud.splat', wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    const row = db
-      .prepare('SELECT splat_path, rustfs_splat_key FROM tower_media WHERE tower_id = ?')
-      .get(id) as { splat_path?: string; rustfs_splat_key?: string } | undefined;
+    const row = await db.queryOne<{ splat_path?: string; rustfs_splat_key?: string }>(
+      'SELECT splat_path, rustfs_splat_key FROM tower_media WHERE tower_id = ?',
+      [id]
+    );
 
     if (row?.rustfs_splat_key) {
       const s3Buf = await rustfs.getObjectBuffer(row.rustfs_splat_key);
@@ -1796,57 +2019,60 @@ async function buildExpressApp() {
       return res.send(fs.readFileSync(row.splat_path));
     }
     return res.status(404).json({ error: '3DGS .splat binary not found' });
-  });
+  }));
 
   // Operators CRUD
-  app.get('/api/operators', (_req: Request, res: Response) => {
-    res.json({ operators: listOperatorsFromDb() });
-  });
+  app.get('/api/operators', wrapAsync(async (_req: Request, res: Response) => {
+    res.json({ operators: await listOperatorsFromDb() });
+  }));
 
-  app.post('/api/operators', requireMutationAuth, (req: Request, res: Response) => {
+  app.post('/api/operators', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const op = req.body as Record<string, unknown>;
     if (!op.id || !op.name || !op.mcc || !op.mnc) {
       return res.status(400).json({ error: 'id, name, mcc, and mnc are required' });
     }
-    db.prepare(`
-      INSERT INTO operators (id, name, mcc, mnc, color, short_code)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        name=excluded.name,
-        mcc=excluded.mcc,
-        mnc=excluded.mnc,
-        color=excluded.color,
-        short_code=excluded.short_code
-    `).run(
-      String(op.id),
-      String(op.name),
-      String(op.mcc),
-      String(op.mnc),
-      String(op.color || '#0078D4'),
-      String(op.shortCode || String(op.name).slice(0, 4).toUpperCase())
+    await db.execute(
+      `INSERT INTO operators (id, name, mcc, mnc, color, short_code)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name=excluded.name,
+         mcc=excluded.mcc,
+         mnc=excluded.mnc,
+         color=excluded.color,
+         short_code=excluded.short_code`,
+      [
+        String(op.id),
+        String(op.name),
+        String(op.mcc),
+        String(op.mnc),
+        String(op.color || '#0078D4'),
+        String(op.shortCode || String(op.name).slice(0, 4).toUpperCase()),
+      ]
     );
     res.json({ ok: true });
-  });
+  }));
 
-  app.delete('/api/operators/:id', requireMutationAuth, (req: Request, res: Response) => {
+  app.delete('/api/operators/:id', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    db.prepare('DELETE FROM operators WHERE id = ?').run(id);
-    db.prepare('DELETE FROM bands WHERE operator_id = ?').run(id);
+    await db.withTransaction(async (tx) => {
+      await tx.execute('DELETE FROM operators WHERE id = ?', [id]);
+      await tx.execute('DELETE FROM bands WHERE operator_id = ?', [id]);
+    });
     res.json({ ok: true });
-  });
+  }));
 
   // Bands CRUD
-  app.get('/api/bands', (_req: Request, res: Response) => {
-    res.json({ bands: listBandsFromDb() });
-  });
+  app.get('/api/bands', wrapAsync(async (_req: Request, res: Response) => {
+    res.json({ bands: await listBandsFromDb() });
+  }));
 
-  app.post('/api/bands', requireMutationAuth, (req: Request, res: Response) => {
+  app.post('/api/bands', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const b = req.body as Record<string, unknown>;
     if (!b.id || !b.operatorId || !b.band) {
       return res.status(400).json({ error: 'id, operatorId, and band are required' });
     }
-    db.prepare(`
-      INSERT INTO bands (
+    await db.execute(
+      `INSERT INTO bands (
         id, operator_id, rat, band, frequency_label, arfcn_min, arfcn_max,
         bandwidth_mhz, spectrum_offset_pct, spectrum_width_pct
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1859,86 +2085,108 @@ async function buildExpressApp() {
         arfcn_max=excluded.arfcn_max,
         bandwidth_mhz=excluded.bandwidth_mhz,
         spectrum_offset_pct=excluded.spectrum_offset_pct,
-        spectrum_width_pct=excluded.spectrum_width_pct
-    `).run(
-      String(b.id),
-      String(b.operatorId),
-      String(b.rat || 'LTE'),
-      String(b.band),
-      String(b.frequencyLabel || '1800 MHz'),
-      Math.round(finiteOr(b.arfcnMin, 0)),
-      Math.round(finiteOr(b.arfcnMax, 999999)),
-      Math.max(1, Math.round(finiteOr(b.bandwidthMhz, 20))),
-      finiteOr(b.spectrumOffsetPct, 20),
-      finiteOr(b.spectrumWidthPct, 14)
+        spectrum_width_pct=excluded.spectrum_width_pct`,
+      [
+        String(b.id),
+        String(b.operatorId),
+        String(b.rat || 'LTE'),
+        String(b.band),
+        String(b.frequencyLabel || '1800 MHz'),
+        Math.round(finiteOr(b.arfcnMin, 0)),
+        Math.round(finiteOr(b.arfcnMax, 999999)),
+        Math.max(1, Math.round(finiteOr(b.bandwidthMhz, 20))),
+        finiteOr(b.spectrumOffsetPct, 20),
+        finiteOr(b.spectrumWidthPct, 14),
+      ]
     );
     res.json({ ok: true });
-  });
+  }));
 
-  app.delete('/api/bands/:id', requireMutationAuth, (req: Request, res: Response) => {
+  app.delete('/api/bands/:id', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
-    db.prepare('DELETE FROM bands WHERE id = ?').run(id);
+    await db.execute('DELETE FROM bands WHERE id = ?', [id]);
     res.json({ ok: true });
-  });
+  }));
 
   // RF Logs CRUD
-  app.get('/api/rf-logs', (_req: Request, res: Response) => {
-    res.json({ rawLogs: listRfLogsFromDb() });
-  });
+  app.get('/api/rf-logs', wrapAsync(async (_req: Request, res: Response) => {
+    res.json({ rawLogs: await listRfLogsFromDb() });
+  }));
 
-  app.put('/api/rf-logs', requireMutationAuth, (req: Request, res: Response) => {
+  app.put('/api/rf-logs', requireMutationAuth, wrapAsync(async (req: Request, res: Response) => {
     const body = (req.body || {}) as { rawLogs?: Record<string, unknown>[] } | Record<string, unknown>[];
     const logs = Array.isArray(body)
       ? body
       : Array.isArray(body.rawLogs)
       ? body.rawLogs
       : [];
-    const insertStmt = db.prepare(`
-      INSERT OR REPLACE INTO rf_logs (
+    const upsertSql = `
+      INSERT INTO rf_logs (
         id, scan_time, lat, lon, altitude, mcc, mnc, operator_name, rat, freq, arfcn, pci,
         rsrp, rsrq, sinr, band_hint, matched_tower_id, matched_tower_name, distance_meters,
         altitude_agl, decoded_band, matched_asset_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+      ON CONFLICT(id) DO UPDATE SET
+        scan_time=excluded.scan_time,
+        lat=excluded.lat,
+        lon=excluded.lon,
+        altitude=excluded.altitude,
+        mcc=excluded.mcc,
+        mnc=excluded.mnc,
+        operator_name=excluded.operator_name,
+        rat=excluded.rat,
+        freq=excluded.freq,
+        arfcn=excluded.arfcn,
+        pci=excluded.pci,
+        rsrp=excluded.rsrp,
+        rsrq=excluded.rsrq,
+        sinr=excluded.sinr,
+        band_hint=excluded.band_hint,
+        matched_tower_id=excluded.matched_tower_id,
+        matched_tower_name=excluded.matched_tower_name,
+        distance_meters=excluded.distance_meters,
+        altitude_agl=excluded.altitude_agl,
+        decoded_band=excluded.decoded_band,
+        matched_asset_id=excluded.matched_asset_id
+    `;
     let savedCount = 0;
-    db.exec('BEGIN;');
     try {
-      db.exec('DELETE FROM rf_logs;');
-      for (const l of logs) {
-        if (!l || typeof l !== 'object') continue;
-        insertStmt.run(
-          String(l.id || `rf-${crypto.randomUUID()}`),
-          String(l.scan_time || ''),
-          finiteOr(l.lat, 0),
-          finiteOr(l.lon, 0),
-          finiteOr(l.altitude, 0),
-          String(l.mcc || ''),
-          String(l.mnc || ''),
-          String(l.operator_name || ''),
-          String(l.rat || 'LTE'),
-          String(l.freq || ''),
-          Math.round(finiteOr(l.arfcn, 0)),
-          Math.round(finiteOr(l.pci, 0)),
-          finiteOr(l.rsrp, -95),
-          finiteOr(l.rsrq, -10),
-          finiteOr(l.sinr, 10),
-          String(l.bandHint || ''),
-          String(l.matchedTowerId || ''),
-          String(l.matchedTowerName || ''),
-          l.distanceMeters !== undefined && Number.isFinite(Number(l.distanceMeters)) ? Number(l.distanceMeters) : null,
-          l.altitudeAgl !== undefined && Number.isFinite(Number(l.altitudeAgl)) ? Number(l.altitudeAgl) : null,
-          String(l.decodedBand || ''),
-          String(l.matchedAssetId || '')
-        );
-        savedCount++;
-      }
-      db.exec('COMMIT;');
+      await db.withTransaction(async (tx) => {
+        await tx.execute('DELETE FROM rf_logs');
+        for (const l of logs) {
+          if (!l || typeof l !== 'object') continue;
+          await tx.execute(upsertSql, [
+            String(l.id || `rf-${crypto.randomUUID()}`),
+            String(l.scan_time || ''),
+            finiteOr(l.lat, 0),
+            finiteOr(l.lon, 0),
+            finiteOr(l.altitude, 0),
+            String(l.mcc || ''),
+            String(l.mnc || ''),
+            String(l.operator_name || ''),
+            String(l.rat || 'LTE'),
+            String(l.freq || ''),
+            Math.round(finiteOr(l.arfcn, 0)),
+            Math.round(finiteOr(l.pci, 0)),
+            finiteOr(l.rsrp, -95),
+            finiteOr(l.rsrq, -10),
+            finiteOr(l.sinr, 10),
+            String(l.bandHint || ''),
+            String(l.matchedTowerId || ''),
+            String(l.matchedTowerName || ''),
+            l.distanceMeters !== undefined && Number.isFinite(Number(l.distanceMeters)) ? Number(l.distanceMeters) : null,
+            l.altitudeAgl !== undefined && Number.isFinite(Number(l.altitudeAgl)) ? Number(l.altitudeAgl) : null,
+            String(l.decodedBand || ''),
+            String(l.matchedAssetId || ''),
+          ]);
+          savedCount++;
+        }
+      });
     } catch (err) {
-      db.exec('ROLLBACK;');
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save RF logs' });
     }
     res.json({ ok: true, count: savedCount });
-  });
+  }));
 
   // Dev Vite middleware or Production Static Build
   if (!IS_PROD && process.env.AEROTOWER_API_ONLY !== '1') {
@@ -1979,6 +2227,17 @@ async function buildExpressApp() {
     if (err instanceof SyntaxError && 'body' in err) {
       return res.status(400).json({ error: 'Malformed JSON request body' });
     }
+    if (
+      err &&
+      typeof err === 'object' &&
+      ((err as { type?: string }).type === 'entity.too.large' ||
+        (err as { status?: number }).status === 413 ||
+        (err as { statusCode?: number }).statusCode === 413)
+    ) {
+      return res.status(413).json({
+        error: 'Request payload too large (inline image frames must be uploaded via /media-upload, not JSON).',
+      });
+    }
     const message = err instanceof Error ? err.message : 'Internal server error';
     return res.status(500).json({ error: message });
   });
@@ -1993,7 +2252,9 @@ export async function createAeroTowerApp() {
 async function startServer() {
   const app = await buildExpressApp();
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Aero Tower full-stack server running at http://localhost:${PORT}`);
+    console.log(
+      `Aero Tower full-stack server running at http://localhost:${PORT} (DB: ${db.engine} -> ${db.targetLabel})`
+    );
   });
   server.requestTimeout = UPLOAD_REQUEST_TIMEOUT_MS;
   server.headersTimeout = 60 * 1000;

@@ -11,6 +11,14 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
   let authToken = '';
 
   const isolatedEnvKeys = [
+    'DB_HOST',
+    'DB_PORT',
+    'DB_NAME',
+    'DB_USER',
+    'DB_PASSWORD',
+    'DB_SSL',
+    'DB_SCHEMA',
+    'DB_POOL_MAX',
     'RUSTFS_ENDPOINT',
     'RUSTFS_ACCESS_KEY',
     'RUSTFS_SECRET_KEY',
@@ -73,8 +81,14 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     ]);
 
     expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { status: string; towersCount: number; maxVideoUploadMb: number };
+    const health = (await healthRes.json()) as {
+      status: string;
+      dbEngine: string;
+      towersCount: number;
+      maxVideoUploadMb: number;
+    };
     expect(health.status).toBe('ok');
+    expect(health.dbEngine).toBe('sqlite');
     expect(health.towersCount).toBe(0);
     expect(health.maxVideoUploadMb).toBeGreaterThanOrEqual(1536);
 
@@ -348,6 +362,53 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
       }),
     });
     expect(badCoordRes.status).toBe(400);
+
+    // Compact 1,235-frame tower payload (shared served URLs, zero base64 data URIs) must save cleanly
+    const manyFrames = Array.from({ length: 1235 }, (_, idx) => ({
+      index: idx,
+      scanTime: '09:00:00',
+      elapsedSec: idx * 0.1,
+      lat: -6.22,
+      lon: 106.82,
+      altitudeAgl: 40,
+      orbitAngleDeg: (idx * 3) % 360,
+      orbitRadiusM: 12,
+      rfMatched: false,
+      mcc: '--',
+      mnc: '--',
+      operatorName: 'No RF Lock',
+      rat: 'LTE',
+      band: 'N/A',
+      arfcn: 0,
+      pci: 0,
+      rsrp: -120,
+      rsrq: -20,
+      sinr: 0,
+      targetAssetId: '',
+      framePreviewUrl: `/api/towers/${towerId}/frames/${Math.floor(idx / 32) * 32}`,
+    }));
+    const manyFramesRes = await fetch(`${baseUrl}/api/towers`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: towerId,
+        code: 'API-01',
+        name: 'API Integration Tower',
+        lat: -6.22,
+        lon: 106.82,
+        flightFrames: manyFrames,
+      }),
+    });
+    expect(manyFramesRes.status).toBe(200);
+
+    // Oversized JSON (>16 MB) must return HTTP 413 instead of HTTP 500
+    const oversizedBody = JSON.stringify({ id: 'tw-huge', name: 'Huge', lat: -6.2, lon: 106.8, pad: 'x'.repeat(17 * 1024 * 1024) });
+    const oversizedRes = await fetch(`${baseUrl}/api/towers`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: oversizedBody,
+    });
+    expect(oversizedRes.status).toBe(413);
 
     const rfSyncRes = await fetch(`${baseUrl}/api/rf-logs`, {
       method: 'PUT',

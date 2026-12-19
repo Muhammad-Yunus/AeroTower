@@ -1,7 +1,7 @@
 """
 Aero Tower Colab Backend — Persistent SQL Database & RustFS (S3-Compatible) Storage Layer.
-Uses SQLite (or DATABASE_URL such as PostgreSQL via SQLAlchemy if configured) for persistent
-job/report history, and boto3 S3 client for RustFS object storage.
+Supports PostgreSQL via discrete env vars (DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD,
+DB_SSL, DB_SCHEMA) with automatic SQLite fallback when DB_HOST is unset.
 """
 
 from __future__ import annotations
@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from logging_utils import get_logger
@@ -30,11 +31,90 @@ except Exception:
     BotoConfig = None  # type: ignore
     HAS_BOTO3 = False
 
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+    HAS_PSYCOPG2 = True
+except Exception:
+    psycopg2 = None  # type: ignore
+    RealDictCursor = None  # type: ignore
+    HAS_PSYCOPG2 = False
+
 
 DATA_DIR = Path(os.environ.get("AEROTOWER_DATA_DIR", "./aerotower_data")).resolve()
 CLOUDS_DIR = DATA_DIR / "clouds"
 REPORTS_DIR = DATA_DIR / "reports"
 DB_PATH = Path(os.environ.get("AEROTOWER_DB_PATH", str(DATA_DIR / "aerotower.db"))).resolve()
+
+_SCHEMA_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+
+def _parse_pg_sslmode(raw: Optional[str]) -> str:
+    val = (raw or "").strip().lower()
+    if not val or val in {"false", "0", "off", "disable"}:
+        return "disable"
+    if val == "verify-full":
+        return "verify-full"
+    if val == "verify-ca":
+        return "verify-ca"
+    return "require"
+
+
+def _sanitize_pg_schema(raw: Optional[str]) -> str:
+    candidate = (raw or "public").strip()
+    return candidate if _SCHEMA_IDENT_RE.match(candidate) else "public"
+
+
+def _get_pg_config() -> Dict[str, Any]:
+    host = os.environ.get("DB_HOST", "").strip()
+    name = os.environ.get("DB_NAME", "").strip()
+    user = os.environ.get("DB_USER", "").strip()
+    password = os.environ.get("DB_PASSWORD", "")
+    raw_port = os.environ.get("DB_PORT", "5432").strip()
+    try:
+        port = max(1, min(65535, int(raw_port or "5432")))
+    except ValueError:
+        port = 5432
+    sslmode = _parse_pg_sslmode(os.environ.get("DB_SSL"))
+    schema = _sanitize_pg_schema(os.environ.get("DB_SCHEMA"))
+    return {
+        "enabled": bool(host and name and user),
+        "host": host,
+        "port": port,
+        "dbname": name,
+        "user": user,
+        "password": password,
+        "sslmode": sslmode,
+        "schema": schema,
+    }
+
+
+def is_postgres_enabled() -> bool:
+    return bool(_get_pg_config()["enabled"])
+
+
+def _convert_placeholders_to_pg(sql: str) -> str:
+    out: List[str] = []
+    in_single_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            if in_single_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_single_quote = not in_single_quote
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single_quote and ch == "?":
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _ensure_dirs() -> None:
@@ -43,11 +123,77 @@ def _ensure_dirs() -> None:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _connect(row_factory: Optional[Any] = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
-    if row_factory is not None:
-        conn.row_factory = row_factory
-    return conn
+class _DbSession:
+    """Thin dual-mode wrapper over psycopg2 (PostgreSQL) or sqlite3."""
+
+    def __init__(self, as_dict: bool = False) -> None:
+        cfg = _get_pg_config()
+        self.engine = "postgresql" if cfg["enabled"] else "sqlite"
+        self.towers_table = "colab_towers" if self.engine == "postgresql" else "towers"
+        self.cfg = cfg
+        self.as_dict = as_dict
+        if self.engine == "postgresql":
+            if not HAS_PSYCOPG2 or psycopg2 is None:
+                raise RuntimeError(
+                    "PostgreSQL is configured via DB_HOST/DB_NAME/DB_USER, "
+                    "but psycopg2-binary is not installed."
+                )
+            schema = cfg["schema"]
+            self.conn = psycopg2.connect(
+                host=cfg["host"],
+                port=cfg["port"],
+                dbname=cfg["dbname"],
+                user=cfg["user"],
+                password=cfg["password"],
+                sslmode=cfg["sslmode"],
+                connect_timeout=10,
+                options=f"-c search_path={schema},public",
+            )
+        else:
+            self.conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
+            if as_dict:
+                self.conn.row_factory = sqlite3.Row
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> Any:
+        if self.engine == "postgresql":
+            cur = self.conn.cursor(cursor_factory=RealDictCursor if self.as_dict else None)
+            cur.execute(_convert_placeholders_to_pg(sql), tuple(params) if params is not None else ())
+            return cur
+        return self.conn.execute(sql, tuple(params) if params is not None else ())
+
+    def fetchall(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Any]:
+        cur = self.execute(sql, params)
+        rows = cur.fetchall()
+        if self.engine == "postgresql":
+            cur.close()
+        return rows
+
+    def fetchone(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Any]:
+        cur = self.execute(sql, params)
+        row = cur.fetchone()
+        if self.engine == "postgresql":
+            cur.close()
+        return row
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+def _db_identity() -> Dict[str, Any]:
+    cfg = _get_pg_config()
+    if cfg["enabled"]:
+        return {
+            "dbEngine": "postgresql",
+            "dbTarget": f"{cfg['host']}:{cfg['port']}/{cfg['dbname']} ({cfg['schema']})",
+        }
+    return {
+        "dbEngine": "sqlite",
+        "dbTarget": str(DB_PATH),
+        "dbPath": str(DB_PATH),
+    }
 
 
 def _safe_json_loads(raw: Any, fallback: Any) -> Any:
@@ -61,19 +207,28 @@ def _safe_json_loads(raw: Any, fallback: Any) -> Any:
 
 
 def init_db() -> Dict[str, Any]:
-    """Initializes persistent SQLite tables for towers and 3DGS/RF fusion jobs."""
+    """Initializes persistent PostgreSQL or SQLite tables for towers and 3DGS/RF fusion jobs."""
     _ensure_dirs()
-    conn = _connect()
+    session = _DbSession()
+    float_type = "DOUBLE PRECISION" if session.engine == "postgresql" else "REAL"
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS towers (
+        if session.engine == "postgresql":
+            schema = session.cfg["schema"]
+            if schema != "public":
+                session.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                session.execute(f'SET search_path TO "{schema}", public')
+        else:
+            session.execute("PRAGMA journal_mode=WAL;")
+
+        towers_tbl = session.towers_table
+        session.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {towers_tbl} (
                 tower_id TEXT PRIMARY KEY,
                 tower_name TEXT NOT NULL,
-                lat REAL NOT NULL,
-                lon REAL NOT NULL,
-                height_meters REAL NOT NULL,
+                lat {float_type} NOT NULL,
+                lon {float_type} NOT NULL,
+                height_meters {float_type} NOT NULL,
                 ring_count INTEGER NOT NULL,
                 structure_type TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -81,22 +236,26 @@ def init_db() -> Dict[str, Any]:
             """
         )
         # Backward-compatible schema migrations for rich GIS tower persistence
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(towers)").fetchall()
-        }
-        migrations = [
+        migrations: List[Tuple[str, str]] = [
             ("code", "TEXT DEFAULT ''"),
             ("region", "TEXT DEFAULT 'Field Scan'"),
             ("address", "TEXT DEFAULT ''"),
-            ("ground_elevation_msl", "REAL DEFAULT 6.0"),
+            ("ground_elevation_msl", f"{float_type} DEFAULT 6.0"),
             ("summary", "TEXT DEFAULT ''"),
             ("assets_json", "TEXT DEFAULT '[]'"),
         ]
-        for col_name, col_def in migrations:
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE towers ADD COLUMN {col_name} {col_def}")
+        if session.engine == "postgresql":
+            for col_name, col_def in migrations:
+                session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+        else:
+            existing_cols = {
+                row[1] for row in session.fetchall(f"PRAGMA table_info({towers_tbl})")
+            }
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    session.execute(f"ALTER TABLE {towers_tbl} ADD COLUMN {col_name} {col_def}")
 
-        conn.execute(
+        session.execute(
             """
             CREATE TABLE IF NOT EXISTS fusion_jobs (
                 job_id TEXT PRIMARY KEY,
@@ -119,10 +278,10 @@ def init_db() -> Dict[str, Any]:
             )
             """
         )
-        conn.commit()
+        session.commit()
     finally:
-        conn.close()
-    return {"dbReady": True, "dbPath": str(DB_PATH)}
+        session.close()
+    return {"dbReady": True, **_db_identity()}
 
 
 class RustFSClient:
@@ -343,15 +502,16 @@ def persist_fusion_job(
         for f in flight_frames
     ]
 
-    conn = _connect()
+    session = _DbSession()
     try:
         summary_text = tower_meta.get("summary") or (
             f"{tower_meta['structureType']} digital twin reconstructed with "
             f"{int(report.get('splatPointCount', 0)):,} 3DGS splats and {len(assets)} SAM assemblies."
         )
-        conn.execute(
-            """
-            INSERT INTO towers (
+        towers_tbl = session.towers_table
+        session.execute(
+            f"""
+            INSERT INTO {towers_tbl} (
                 tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at,
                 code, region, address, ground_elevation_msl, summary, assets_json
             )
@@ -364,11 +524,11 @@ def persist_fusion_job(
                 ring_count=excluded.ring_count,
                 structure_type=excluded.structure_type,
                 updated_at=excluded.updated_at,
-                code=CASE WHEN excluded.code != '' THEN excluded.code ELSE towers.code END,
-                region=CASE WHEN excluded.region != '' THEN excluded.region ELSE towers.region END,
-                address=CASE WHEN excluded.address != '' THEN excluded.address ELSE towers.address END,
+                code=CASE WHEN excluded.code != '' THEN excluded.code ELSE {towers_tbl}.code END,
+                region=CASE WHEN excluded.region != '' THEN excluded.region ELSE {towers_tbl}.region END,
+                address=CASE WHEN excluded.address != '' THEN excluded.address ELSE {towers_tbl}.address END,
                 ground_elevation_msl=excluded.ground_elevation_msl,
-                summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE towers.summary END,
+                summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE {towers_tbl}.summary END,
                 assets_json=excluded.assets_json
             """,
             (
@@ -388,14 +548,31 @@ def persist_fusion_job(
                 json.dumps(assets),
             ),
         )
-        conn.execute(
+        session.execute(
             """
-            INSERT OR REPLACE INTO fusion_jobs (
+            INSERT INTO fusion_jobs (
                 job_id, tower_id, created_at, sam_mode, gsplat_mode, splat_point_count,
                 local_splat_path, local_ply_path,
                 rustfs_bucket, rustfs_video_key, rustfs_splat_key, rustfs_ply_key, rustfs_report_key,
                 report_json, assets_json, flight_frames_json, previews_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                tower_id=excluded.tower_id,
+                created_at=excluded.created_at,
+                sam_mode=excluded.sam_mode,
+                gsplat_mode=excluded.gsplat_mode,
+                splat_point_count=excluded.splat_point_count,
+                local_splat_path=excluded.local_splat_path,
+                local_ply_path=excluded.local_ply_path,
+                rustfs_bucket=excluded.rustfs_bucket,
+                rustfs_video_key=excluded.rustfs_video_key,
+                rustfs_splat_key=excluded.rustfs_splat_key,
+                rustfs_ply_key=excluded.rustfs_ply_key,
+                rustfs_report_key=excluded.rustfs_report_key,
+                report_json=excluded.report_json,
+                assets_json=excluded.assets_json,
+                flight_frames_json=excluded.flight_frames_json,
+                previews_json=excluded.previews_json
             """,
             (
                 job_id,
@@ -417,10 +594,11 @@ def persist_fusion_job(
                 json.dumps(previews),
             ),
         )
-        conn.commit()
+        session.commit()
         logger.info(
-            "Persisted fusion job %s (tower=%s, splats=%d, assets=%d, sam=%s, 3dgs=%s)",
+            "Persisted fusion job %s (db=%s, tower=%s, splats=%d, assets=%d, sam=%s, 3dgs=%s)",
             job_id,
+            session.engine,
             tower_meta["towerId"],
             int(report.get("splatPointCount", 0)),
             len(assets),
@@ -428,10 +606,10 @@ def persist_fusion_job(
             gsplat_mode,
         )
     finally:
-        conn.close()
+        session.close()
 
     return {
-        "dbPath": str(DB_PATH),
+        **_db_identity(),
         "rustfs": {
             "enabled": bool(rustfs_splat_key or rustfs_ply_key),
             "bucket": RUSTFS.bucket if RUSTFS.configured else None,
@@ -447,9 +625,9 @@ def persist_fusion_job(
 
 def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
     init_db()
-    conn = _connect(sqlite3.Row)
+    session = _DbSession(as_dict=True)
     try:
-        rows = conn.execute(
+        rows = session.fetchall(
             """
             SELECT job_id, tower_id, created_at, sam_mode, gsplat_mode, splat_point_count,
                    rustfs_bucket, rustfs_splat_key, rustfs_ply_key, report_json
@@ -458,7 +636,7 @@ def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
             LIMIT ?
             """,
             (limit,),
-        ).fetchall()
+        )
         out = []
         for r in rows:
             out.append(
@@ -477,14 +655,14 @@ def list_fusion_jobs(limit: int = 25) -> List[Dict[str, Any]]:
             )
         return out
     finally:
-        conn.close()
+        session.close()
 
 
 def get_fusion_job(job_id: str) -> Optional[Dict[str, Any]]:
     init_db()
-    conn = _connect(sqlite3.Row)
+    session = _DbSession(as_dict=True)
     try:
-        r = conn.execute("SELECT * FROM fusion_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        r = session.fetchone("SELECT * FROM fusion_jobs WHERE job_id = ?", (job_id,))
         if not r:
             return None
         return {
@@ -506,7 +684,7 @@ def get_fusion_job(job_id: str) -> Optional[Dict[str, Any]]:
             "previews": _safe_json_loads(r["previews_json"], {}),
         }
     finally:
-        conn.close()
+        session.close()
 
 
 def load_cloud_bytes(job_id: str, kind: str) -> Optional[bytes]:
@@ -524,7 +702,7 @@ def load_cloud_bytes(job_id: str, kind: str) -> Optional[bytes]:
 
 
 def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
-    """Upserts a tower site & its asset inventory into SQLite towers table."""
+    """Upserts a tower site & its asset inventory into PostgreSQL or SQLite towers table."""
     init_db()
     now_iso = datetime.now(timezone.utc).isoformat()
     tower_id = str(tower.get("id") or tower.get("towerId") or "").strip()
@@ -559,11 +737,12 @@ def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
         ground_msl = 6.0
 
     assets = tower.get("assets") if isinstance(tower.get("assets"), list) else []
-    conn = _connect()
+    session = _DbSession()
     try:
-        conn.execute(
-            """
-            INSERT INTO towers (
+        towers_tbl = session.towers_table
+        session.execute(
+            f"""
+            INSERT INTO {towers_tbl} (
                 tower_id, tower_name, lat, lon, height_meters, ring_count, structure_type, updated_at,
                 code, region, address, ground_elevation_msl, summary, assets_json
             )
@@ -600,39 +779,45 @@ def upsert_tower_record(tower: Dict[str, Any]) -> Dict[str, Any]:
                 json.dumps(assets),
             ),
         )
-        conn.commit()
+        session.commit()
     finally:
-        conn.close()
+        session.close()
     return {"towerId": tower_id, "updatedAt": now_iso}
 
 
 def delete_tower_record(tower_id: str) -> bool:
     init_db()
-    conn = _connect()
+    session = _DbSession()
     try:
-        cur = conn.execute("DELETE FROM towers WHERE tower_id = ?", (tower_id,))
-        conn.execute("DELETE FROM fusion_jobs WHERE tower_id = ?", (tower_id,))
-        conn.commit()
-        return cur.rowcount > 0
+        cur = session.execute(f"DELETE FROM {session.towers_table} WHERE tower_id = ?", (tower_id,))
+        deleted = cur.rowcount > 0
+        if session.engine == "postgresql":
+            cur.close()
+        cur2 = session.execute("DELETE FROM fusion_jobs WHERE tower_id = ?", (tower_id,))
+        if session.engine == "postgresql":
+            cur2.close()
+        session.commit()
+        return deleted
     finally:
-        conn.close()
+        session.close()
 
 
 def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
-    """Returns all towers stored in SQLite hydrated with their latest 3DGS/RF fusion job."""
+    """Returns all towers stored in PostgreSQL/SQLite hydrated with their latest 3DGS/RF fusion job."""
     init_db()
-    conn = _connect(sqlite3.Row)
+    session = _DbSession(as_dict=True)
+    db_label = "PostgreSQL" if session.engine == "postgresql" else "SQLite"
     try:
-        tower_rows = conn.execute(
+        tower_rows = session.fetchall(
+            f"""
+            SELECT * FROM {session.towers_table} ORDER BY updated_at DESC
             """
-            SELECT * FROM towers ORDER BY updated_at DESC
-            """
-        ).fetchall()
+        )
 
         out: List[Dict[str, Any]] = []
         for tr in tower_rows:
             tid = tr["tower_id"]
-            job_row = conn.execute(
+            job_row = session.fetchone(
                 """
                 SELECT * FROM fusion_jobs
                 WHERE tower_id = ?
@@ -640,7 +825,7 @@ def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
                 LIMIT 1
                 """,
                 (tid,),
-            ).fetchone()
+            )
 
             tower_assets = _safe_json_loads(tr["assets_json"], [])
             if not isinstance(tower_assets, list):
@@ -687,7 +872,7 @@ def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
                     "lastAuditAt": last_audit_at,
                     "opnameProgress": opname_pct,
                     "rfVerifiedProgress": rf_verified_pct,
-                    "summary": tr["summary"] or f"{tr['structure_type']} digital twin synced from SQLite database.",
+                    "summary": tr["summary"] or f"{tr['structure_type']} digital twin synced from {db_label} database.",
                     "splatPointCount": splat_point_count,
                     "assets": tower_assets,
                     "flightFrames": flight_frames,
@@ -701,4 +886,4 @@ def list_towers_with_latest_jobs() -> List[Dict[str, Any]]:
             )
         return out
     finally:
-        conn.close()
+        session.close()

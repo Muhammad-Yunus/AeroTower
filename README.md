@@ -6,7 +6,7 @@
 
 [![React](https://img.shields.io/badge/React-19-0f172a?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-0f172a?style=for-the-badge&logo=typescript&logoColor=3178C6)](https://www.typescriptlang.org/)
-[![Express](https://img.shields.io/badge/Express-4_%2B_SQLite-0f172a?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
+[![Express](https://img.shields.io/badge/Express-4_%2B_PostgreSQL%2FSQLite-0f172a?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
 [![Three.js](https://img.shields.io/badge/Three.js-3DGS_WebGL2-0f172a?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
 [![Google Maps](https://img.shields.io/badge/Google_Maps-JS_API-0f172a?style=for-the-badge&logo=googlemaps&logoColor=4285F4)](https://developers.google.com/maps)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-0f172a?style=for-the-badge&logo=tailwindcss&logoColor=38BDF8)](https://tailwindcss.com/)
@@ -23,7 +23,7 @@
 
 **Aero Tower** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM` up to **1.5 GB**), flight subtitle telemetry (`.SRT`), and airborne RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3 PCS / SAM 2.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
 
-The application runs as a **full-stack TypeScript + SQLite platform** (`server.ts` + React 19 SPA) with **zero browser-storage dummy injection**, persistent **Node SQLite** & **RustFS (S3-compatible)** binary storage, HTTP `206` Byte-Range drone video streaming, and an **integrated Google Colab GPU (T4/L4/A100) full-stack runtime** with `/colab-gpu` same-origin proxying, async SSE streaming, and live job diagnostics.
+The application runs as a **full-stack TypeScript + PostgreSQL/SQLite platform** (`server.ts` + React 19 SPA) with **zero browser-storage dummy injection**, persistent **PostgreSQL** (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL`, automatic **SQLite** fallback when `DB_HOST` is blank) & **RustFS (S3-compatible)** binary storage, HTTP `206` Byte-Range drone video streaming, and an **integrated Google Colab GPU (T4/L4/A100) full-stack runtime** with `/colab-gpu` same-origin proxying, async SSE streaming, and live job diagnostics.
 
 ---
 
@@ -231,6 +231,17 @@ GMAPS_API_KEY="MY_GOOGLE_MAPS_API_KEY"
 PORT=3000
 NODE_ENV=development
 APP_URL="http://localhost:3000"
+# Database (PostgreSQL — leave DB_HOST blank for automatic local SQLite fallback)
+DB_HOST=
+DB_PORT=5432
+DB_NAME=aerotower
+DB_USER=postgres
+DB_PASSWORD=
+DB_SSL=false
+DB_SCHEMA=public
+DB_POOL_MAX=10
+
+# SQLite fallback & local media storage
 AEROTOWER_DATA_DIR=./data
 AEROTOWER_DB_PATH=./data/aerotower.db
 MAX_VIDEO_UPLOAD_MB=1536
