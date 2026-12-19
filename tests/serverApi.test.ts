@@ -10,7 +10,24 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
   let baseUrl = '';
   let authToken = '';
 
+  const isolatedEnvKeys = [
+    'RUSTFS_ENDPOINT',
+    'RUSTFS_ACCESS_KEY',
+    'RUSTFS_SECRET_KEY',
+    'RUSTFS_BUCKET',
+    'RUSTFS_REGION',
+    'AEROTOWER_API_KEY',
+    'COLAB_API_TOKEN',
+    'COLAB_BACKEND_URL',
+  ] as const;
+  const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
+
   beforeAll(async () => {
+    for (const key of isolatedEnvKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aerotower-api-test-'));
     process.env.AEROTOWER_NO_LISTEN = '1';
     process.env.AEROTOWER_API_ONLY = '1';
@@ -36,6 +53,14 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     }
     if (tmpDir && fs.existsSync(tmpDir)) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    for (const key of isolatedEnvKeys) {
+      const prev = savedEnv[key];
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
     }
   });
 
