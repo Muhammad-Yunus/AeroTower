@@ -225,31 +225,41 @@ cp .env.example .env
 
 ```env
 # Google Maps Platform (required for interactive map on GIS Dashboard)
-GMAPS_API_KEY="YOUR_GOOGLE_MAPS_API_KEY"
-GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+GMAPS_API_KEY="MY_GOOGLE_MAPS_API_KEY"
+
+# Server & Storage
+PORT=3000
+NODE_ENV=development
 APP_URL="http://localhost:3000"
+AEROTOWER_DATA_DIR=./data
+AEROTOWER_DB_PATH=./data/aerotower.db
+MAX_VIDEO_UPLOAD_MB=1536
 
-# Optional Server-Side API Protection (leave blank for first-run UI workspace passcode claim)
-AEROTOWER_API_KEY=""
-COLAB_API_TOKEN=""
-CORS_ALLOW_ORIGINS=""
+# Security, Sessions & Auth (leave AEROTOWER_API_KEY blank for first-run UI passcode claim)
+SESSION_SECRET=
+AEROTOWER_API_KEY=
+COLAB_API_TOKEN=
+CORS_ALLOW_ORIGINS=
 
-# Optional Built-in Colab GPU Same-Origin Proxy (auto-configured in Colab Full-Stack mode)
-COLAB_BACKEND_URL=""
-COLAB_LOCAL_URL="http://127.0.0.1:8000"
+# Integrated GPU Engine Proxy (auto-set to /colab-gpu in Colab All-in-One mode)
+COLAB_BACKEND_URL=
+COLAB_LOCAL_URL=http://127.0.0.1:8000
+
+# Python GPU Engine: SAM 3 / 2.1, Logging & Colab Tunnel
+HF_TOKEN=
+SAM_MODEL_ID=facebook/sam3
+AEROTOWER_LOG_LEVEL=INFO
+NGROK_AUTHTOKEN=
 
 # Optional RustFS / S3-Compatible Object Storage (.splat, drone videos, frame JPEGs)
-RUSTFS_ENDPOINT=""
-RUSTFS_ACCESS_KEY=""
-RUSTFS_SECRET_KEY=""
-RUSTFS_BUCKET="aerotower-scans"
-RUSTFS_REGION="us-east-1"
-
-# Max drone flight video upload size in MB (default 1536 MB = 1.5 GB)
-MAX_VIDEO_UPLOAD_MB=1536
+RUSTFS_ENDPOINT=
+RUSTFS_ACCESS_KEY=
+RUSTFS_SECRET_KEY=
+RUSTFS_BUCKET=aerotower-scans
+RUSTFS_REGION=us-east-1
 ```
 
-> `vite.config.ts` forwards `GMAPS_API_KEY` (or `VITE_GMAPS_API_KEY`) into `import.meta.env.VITE_GMAPS_API_KEY` during dev and production builds. Leave `AEROTOWER_API_KEY` blank to claim a workspace passcode interactively on first write, or set `AEROTOWER_API_KEY` to lock mutations immediately. When running the Colab GPU backend, optionally set `HF_TOKEN` (for gated Hugging Face `facebook/sam3` / `facebook/sam2.1-hiera-large` weights) and `SAM_MODEL_ID` (defaults to `facebook/sam3`).
+> `vite.config.ts` forwards `GMAPS_API_KEY` (also accepting `VITE_GMAPS_API_KEY` or `VITE_GOOGLE_MAPS_API_KEY`) into `import.meta.env.VITE_GMAPS_API_KEY` during dev and production builds. Leave `AEROTOWER_API_KEY` blank to claim a workspace passcode interactively on first write, or set `AEROTOWER_API_KEY` to lock mutations immediately. When running the integrated GPU engine, optionally set `HF_TOKEN` (for gated Hugging Face `facebook/sam3` / `facebook/sam2.1-hiera-large` weights) and `SAM_MODEL_ID` (defaults to `facebook/sam3`).
 
 ### 3. Run Development Server, Tests & Build
 
