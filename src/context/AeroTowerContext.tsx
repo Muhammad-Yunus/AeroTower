@@ -775,7 +775,7 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         void refreshAuthStatus();
         void refreshStorageStatus();
 
-        // If Colab backend offload is configured in SQLite settings, sync remote Colab DB too
+        // If integrated or remote GPU engine URL is configured in SQLite settings, sync its DB too
         if (bootCfg.useColabBackend && bootCfg.colabBackendUrl) {
           void syncFromColabBackend(bootCfg.colabBackendUrl, bootOps).catch(() => undefined);
         }
@@ -1432,10 +1432,10 @@ export const AeroTowerProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
-    // Optional real Google Colab GPU FastAPI offload when enabled in Settings
+    // Integrated Google Colab GPU engine (/colab-gpu) or optional remote GPU endpoint
     const colabUrl = pipelineConfig.colabBackendUrl?.trim().replace(/\/+$/, '');
     if (pipelineConfig.useColabBackend && colabUrl && !customSplat) {
-      onStageProgress?.(0, `Uploading scan files to Colab GPU (${colabUrl})...`);
+      onStageProgress?.(0, `Uploading scan files to GPU engine (${colabUrl})...`);
       const fd = new FormData();
       if (videoFile) fd.append('video', videoFile);
       if (srtPoints.length > 0) {

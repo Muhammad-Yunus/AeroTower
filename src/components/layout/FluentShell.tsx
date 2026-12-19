@@ -158,7 +158,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     if (!base) {
       setHealthResult({
         status: 'error',
-        detail: 'Enter a Colab URL first (e.g. /colab-gpu or https://xxxx.trycloudflare.com).',
+        detail: 'Enter a GPU engine URL first (e.g. /colab-gpu for integrated Colab runtime).',
       });
       return;
     }
@@ -182,7 +182,7 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
     } catch (err) {
       setHealthResult({
         status: 'error',
-        detail: err instanceof Error ? err.message : 'Unable to reach Colab backend.',
+        detail: err instanceof Error ? err.message : 'Unable to reach GPU engine.',
       });
     }
   };
@@ -318,31 +318,36 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                   </button>
                 </div>
 
-                {/* Compute Engine & Colab GPU URL */}
+                {/* Integrated GPU Engine URL */}
                 <div className="p-3 rounded-xl bg-slate-50 border border-black/[0.06] space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
-                      <Cpu className="w-3.5 h-3.5 text-[#0078D4]" />
-                      Colab GPU Backend Offload
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(pipelineConfig.useColabBackend)}
-                      onClick={() =>
-                        setPipelineConfig((prev) => ({
-                          ...prev,
-                          useColabBackend: !prev.useColabBackend,
-                        }))
-                      }
-                      className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
-                        pipelineConfig.useColabBackend
-                          ? 'bg-[#D9F99D] text-slate-900 border border-[#84CC16]'
-                          : 'bg-white text-slate-600 border border-slate-200'
-                      }`}
-                    >
-                      {pipelineConfig.useColabBackend ? 'Colab GPU ON' : 'Browser WebGL'}
-                    </button>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                        <Cpu className="w-3.5 h-3.5 text-[#0078D4]" />
+                        Integrated GPU Engine
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(pipelineConfig.useColabBackend)}
+                        onClick={() =>
+                          setPipelineConfig((prev) => ({
+                            ...prev,
+                            useColabBackend: !prev.useColabBackend,
+                          }))
+                        }
+                        className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                          pipelineConfig.useColabBackend
+                            ? 'bg-[#D9F99D] text-slate-900 border border-[#84CC16]'
+                            : 'bg-white text-slate-600 border border-slate-200'
+                        }`}
+                      >
+                        {pipelineConfig.useColabBackend ? 'GPU Engine ON' : 'Browser WebGL'}
+                      </button>
+                    </div>
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Runs alongside the app in Colab via <span className="font-mono">/colab-gpu</span> (or optional remote GPU URL).
+                    </p>
                   </div>
 
                   <div className="flex gap-1.5">
@@ -356,8 +361,8 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                           colabBackendUrl: e.target.value,
                         }));
                       }}
-                      placeholder="/colab-gpu or https://xxxx.trycloudflare.com"
-                      aria-label="Colab Backend URL"
+                      placeholder="/colab-gpu (integrated) or remote URL"
+                      aria-label="GPU Engine URL"
                       className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
                     />
                     <button
@@ -373,14 +378,14 @@ export const FluentShell: React.FC<FluentShellProps> = ({ children }) => {
                   {pipelineConfig.colabBackendUrl?.trim() && (
                     <div className="space-y-1">
                       <label className="block text-[11px] font-medium text-slate-600">
-                        Colab Bearer Token (Session Only)
+                        GPU Engine Bearer Token (Session Only)
                       </label>
                       <input
                         type="password"
                         value={colabApiToken}
                         onChange={(e) => setColabApiToken(e.target.value)}
                         placeholder="Optional COLAB_API_TOKEN"
-                        aria-label="Colab Bearer Token"
+                        aria-label="GPU Engine Bearer Token"
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-[#0078D4]"
                       />
                     </div>

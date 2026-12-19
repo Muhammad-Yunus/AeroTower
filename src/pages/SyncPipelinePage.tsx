@@ -1294,18 +1294,18 @@ export const SyncPipelinePage: React.FC = () => {
                   }`}
                 >
                   {colabAuthError
-                    ? 'Colab 401 Auth Required'
+                    ? 'GPU 401 Auth Required'
                     : pipelineConfig.useColabBackend && pipelineConfig.colabBackendUrl
                     ? colabHealth?.cuda
-                      ? `Colab ${colabHealth.device || 'GPU'}`
-                      : 'Colab GPU'
+                      ? `GPU: ${colabHealth.device || 'CUDA'}`
+                      : 'Integrated GPU'
                     : 'Browser WebGL'}
                 </span>
               </div>
 
               {pipelineConfig.useColabBackend && colabAuthError && (
                 <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-700">
-                  Colab GPU worker requires <span className="font-mono font-semibold">COLAB_API_TOKEN</span> — configure the Bearer token via the top-right Settings menu.
+                  Integrated GPU engine requires <span className="font-mono font-semibold">COLAB_API_TOKEN</span> — configure the Bearer token via the top-right Settings menu.
                 </div>
               )}
 

@@ -15,7 +15,7 @@
 
 <br/>
 
-<a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
+<a href="https://colab.research.google.com/github/YOUR_USERNAME/YOUR_AEROTOWER_REPO/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
 </div>
 
@@ -23,7 +23,7 @@
 
 **Aero Tower** transforms raw drone inspection videos (`.MP4` / `.MOV` / `.WEBM` up to **1.5 GB**), flight subtitle telemetry (`.SRT`), and airborne RF scanner logs (`.CSV` / `.JSON`) into interactive **3D Gaussian Splatting (3DGS)** tower digital twins, **SAM 3 PCS / SAM 2.1** segmented antenna/RRU/MW inventories, and geospatial **RSRP/SINR/PCI** overlays on Google Maps.
 
-The application runs as a **full-stack TypeScript + SQLite platform** (`server.ts` + React 19 SPA) with **zero browser-storage dummy injection**, persistent **Node SQLite** & **RustFS (S3-compatible)** binary storage, HTTP `206` Byte-Range drone video streaming, and optional **Google Colab GPU (T4/L4/A100)** offloading via async SSE streaming and live job diagnostics.
+The application runs as a **full-stack TypeScript + SQLite platform** (`server.ts` + React 19 SPA) with **zero browser-storage dummy injection**, persistent **Node SQLite** & **RustFS (S3-compatible)** binary storage, HTTP `206` Byte-Range drone video streaming, and an **integrated Google Colab GPU (T4/L4/A100) full-stack runtime** with `/colab-gpu` same-origin proxying, async SSE streaming, and live job diagnostics.
 
 ---
 
@@ -45,7 +45,7 @@ The application runs as a **full-stack TypeScript + SQLite platform** (`server.t
 
 ![RF Sync & Data-Fusion Pipeline](docs/05-sync-fusion-pipeline.png)
 
-*Interactive **pan-and-zoom DAG flow canvas** (mouse drag-to-pan, cursor-anchored wheel zoom `45%–200%`, Fit/Reset layout, draggable stage nodes) paired with chunked Video (up to `1.5 GB`) / `.SRT` / RF `.CSV` upload (`0–100%` XHR progress), `Δt` drift & MSL-to-AGL calibration, cooperative cancellation, and optional Colab GPU async SSE execution with collapsible job diagnostics.*
+*Interactive **pan-and-zoom DAG flow canvas** (mouse drag-to-pan, cursor-anchored wheel zoom `45%–200%`, Fit/Reset layout, draggable stage nodes) paired with chunked Video (up to `1.5 GB`) / `.SRT` / RF `.CSV` upload (`0–100%` XHR progress), `Δt` drift & MSL-to-AGL calibration, cooperative cancellation, and integrated GPU async SSE execution with collapsible job diagnostics.*
 
 </div>
 
@@ -64,12 +64,12 @@ The application runs as a **full-stack TypeScript + SQLite platform** (`server.t
   - Strict filename sanitization, root-confined media resolution, SSRF validation for remote Colab URLs, built-in `/colab-gpu` proxy support, and CORS allowlist (`CORS_ALLOW_ORIGINS`).
 - **True 3D Gaussian Splatting (3DGS) & Hardened RF + Video Fusion**:
   - Supports **32-byte `.splat`** and **`.ply`** files carrying trained quaternions (`aQuat`), per-splat opacity (`aOpacity`), anisotropic scale vectors, **2D view-space covariance eigendecomposition**, **back-to-front depth sorting**, and **48,000-point uniform strided sampling** (`fusionEngine.ts`) across full tower height.
-  - **Hardened Ingestion & RF Calibration**: Strips UTF-8 BOM headers, filters `(0, 0)` GPS-loss & impossible RSRP values (`< -165` or `> 0 dBm`), preserves `bandHint` across Colab JSON offload, separates `PCI-ARFCN` multi-band clusters, enforces monotonic `Δt` time-drift weighting + spatio-temporal lock gating, uses VFR-safe sequential OpenCV frame extraction with time-based Video-to-SRT matching, infers `relAltM` heights on `NEW_FROM_SCAN`, and synthesizes chronological poses for RF-only / Video-only browser scans without `.SRT`.
+  - **Hardened Ingestion & RF Calibration**: Strips UTF-8 BOM headers, filters `(0, 0)` GPS-loss & impossible RSRP values (`< -165` or `> 0 dBm`), preserves `bandHint` across GPU engine JSON sync, separates `PCI-ARFCN` multi-band clusters, enforces monotonic `Δt` time-drift weighting + spatio-temporal lock gating, uses VFR-safe sequential OpenCV frame extraction with time-based Video-to-SRT matching, infers `relAltM` heights on `NEW_FROM_SCAN`, and synthesizes chronological poses for RF-only / Video-only browser scans without `.SRT`.
   - Articulated 3D quadcopter + slung handheld RF scanner (`createDronePayloadModel.ts`), real-time video projection frustum, RF sector radiation lobes, **Multi-Survey Audit Snapshots & Diff** (`auditDiff.ts`), and **Audit CSV / Printable PDF** export (`reportGenerator.ts`).
 - **Interactive Pan & Zoom Flow Orchestrator (`SyncPipelinePage.tsx`)**:
   - Infinite-style dotted grid DAG flow canvas supporting **left-click / middle-click background drag-to-pan**, **cursor-anchored mouse wheel zoom (`45%–200%`)**, **Fit / Reset** view controls, zoom-calibrated node dragging, **0–100% XHR multipart upload tracking**, and cooperative **`AbortController` + backend job cancellation**.
-- **Google Colab GPU Pipeline (`colab_backend/`): SAM 3 PCS + SAM 2.1 + Diagnostics**:
-  - Offloads heavy compute to FastAPI + PyTorch CUDA / `gsplat` (with NaN/Inf guards, short-tower `max_rad` bounds, and `torch.cuda.empty_cache()`), VFR-safe OpenCV optical flow (`calcOpticalFlowPyrLK`), and **`facebook/sam3` Promptable Concept Segmentation** (with automatic **`facebook/sam2.1-hiera-large`** fallback + 3DGS spatial clustering, promoting unmatched visual hardware to `Pending RF` while preserving `No RF Lock` on telemetry-only gaps).
+- **Integrated Colab GPU Engine (`colab_backend/`): SAM 3 PCS + SAM 2.1 + Diagnostics**:
+  - Runs alongside `server.ts` inside a single Colab runtime (proxied via `/colab-gpu` → `http://127.0.0.1:8000`) using FastAPI + PyTorch CUDA / `gsplat` (with NaN/Inf guards, short-tower `max_rad` bounds, and `torch.cuda.empty_cache()`), VFR-safe OpenCV optical flow (`calcOpticalFlowPyrLK`), and **`facebook/sam3` Promptable Concept Segmentation** (with automatic **`facebook/sam2.1-hiera-large`** fallback + 3DGS spatial clustering, promoting unmatched visual hardware to `Pending RF` while preserving `No RF Lock` on telemetry-only gaps).
   - Streams live progress via authenticated SSE (`GET /api/fusion/jobs/:id/events`) and provides ContextVar job-scoped rotating logs (`logging_utils.py`), `GET /api/logs`, `stageTimingsMs`, `samNotice` / `gsplatNotice` fallback banners, and a collapsible **"Colab Pipeline Diagnostics"** viewer in `SyncPipelinePage.tsx`.
 
 ---
@@ -85,16 +85,16 @@ aerotower/
 │   ├── 03-tower-management.png
 │   ├── 04-operators-bands.png
 │   └── 05-sync-fusion-pipeline.png
-├── colab_backend/                         # Standalone / Full-Stack Google Colab GPU FastAPI server
-│   ├── AeroTower_Colab_Backend.ipynb      # Ready-to-run Colab T4/L4/A100 full-stack + GPU notebook
-│   ├── README.md                          # Colab endpoint & secret setup guide
-│   ├── colab_launch.py                    # Uvicorn + automatic Cloudflare / ngrok HTTPS tunnel
+├── colab_backend/                         # Integrated Google Colab GPU FastAPI engine & full-stack notebook
+│   ├── AeroTower_Colab_Backend.ipynb      # All-in-one Colab T4/L4/A100 runtime with pre-flight checks & ngrok
+│   ├── README.md                          # Colab runtime & secret setup guide
+│   ├── colab_launch.py                    # Optional standalone Uvicorn + Cloudflare / ngrok launcher
 │   ├── fusion_pipeline.py                 # VFR OpenCV LK optical flow, CUDA gsplat 3DGS, SAM 3 PCS / SAM 2.1 & RF fusion
 │   ├── logging_utils.py                   # ContextVar job-scoped structured logger, rotating log file & ring buffer
 │   ├── main.py                            # FastAPI async queue, SSE /events, /api/logs, Bearer auth, 1.5GB spool & reports
 │   ├── storage_db.py                      # SQLite persistent job registry & RustFS boto3 S3 client
-│   ├── requirements.txt                   # Colab Python dependencies
-│   └── .env.example                       # Colab backend env template
+│   ├── requirements.txt                   # Core Python GPU engine dependencies
+│   └── .env.example                       # GPU engine env template
 ├── src/
 │   ├── assets/images/                     # Local UI graphic assets
 │   ├── components/
@@ -162,15 +162,15 @@ flowchart LR
         OBJ[("RustFS S3 / Local Disk\n.splat, 1.5GB Video 206 Range, Frames")]
     end
 
-    subgraph Colab["Optional Google Colab GPU Backend (FastAPI)"]
+    subgraph Colab["Integrated GPU Engine (FastAPI :8000 via /colab-gpu)"]
         CAPI["Async Job Queue + SSE /events\n& /api/logs (Bearer COLAB_API_TOKEN)"]
         CV["VFR OpenCV Optical Flow +\nCUDA gsplat 3DGS + SAM 3 PCS / 2.1"]
-        CDB[("Colab SQLite + RustFS S3\n.splat / .ply + Rotating Logs + Reports")]
+        CDB[("SQLite + RustFS S3\n.splat / .ply + Rotating Logs + Reports")]
     end
 
     V & S & R --> UI
     UI -->|Browser WebGL Mode| FE --> API
-    UI -->|Colab GPU Mode + SSE| CAPI --> CV --> CDB
+    UI -->|Same-Origin /colab-gpu + SSE| CAPI --> CV --> CDB
     CDB -->|JSON + .splat + Diagnostics| UI
     UI -->|Hydrate & Mutate| API
     API --> DB & OBJ
@@ -290,13 +290,16 @@ NODE_ENV=production PORT=3000 npm start
 - Mount persistent storage at `AEROTOWER_DATA_DIR` (defaults to `./data`, holding `aerotower.db` and media) or connect **RustFS** (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`) for stateless container deployments.
 - Set `GMAPS_API_KEY` at build time (`npm run build`), plus `SESSION_SECRET`, `AEROTOWER_API_KEY` (optional), and `CORS_ALLOW_ORIGINS` at runtime.
 
-### Option B: Run Full-Stack App + GPU Backend on Google Colab
+### Option B: Run the Whole Aero Tower App on Google Colab (All-in-One)
 
-<a href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
+<a href="https://colab.research.google.com/github/YOUR_USERNAME/YOUR_AEROTOWER_REPO/blob/main/colab_backend/AeroTower_Colab_Backend.ipynb" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Launch_in-Google_Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Launch in Google Colab" /></a>
 
-1. Open `colab_backend/AeroTower_Colab_Backend.ipynb` in **Google Colab** and set **Runtime → Change runtime type → T4 GPU**.
-2. Run the notebook cells to **clone the repository**, install **Node.js 22 + `npm install`**, install **Python GPU dependencies** (`colab_backend/requirements.txt` + `pyngrok`), configure `.env` / **Colab Secrets** (`GMAPS_API_KEY`, `NGROK_AUTHTOKEN`, optional `HF_TOKEN` & `RUSTFS_*`), and build (`npm run build`).
-3. Execute the final launch cell to start both the **FastAPI GPU worker (`127.0.0.1:8000`)** and the **Express full-stack server (`0.0.0.0:3000`, with `/colab-gpu` pre-wired)** exposed behind a single **ngrok HTTPS URL**.
+> Replace `YOUR_USERNAME/YOUR_AEROTOWER_REPO` (and branch `main`, if different) in the badge links above and in the notebook's `REPO_URL` cell with your GitHub repository path.
 
-*(If you prefer hosting the Node.js server separately and running only the Python GPU worker in Colab, run `python colab_launch.py` inside `colab_backend/`. See [`colab_backend/README.md`](colab_backend/README.md) for details.)*
+Everything runs inside **one Google Colab T4/L4/A100 runtime** — the React frontend, Express + SQLite backend (`:3000`), and the FastAPI PyTorch/CUDA GPU engine (`127.0.0.1:8000`) connected internally via the same-origin `/colab-gpu` proxy and exposed through a single **ngrok HTTPS URL**:
 
+1. Click **Launch in Google Colab** (or open `colab_backend/AeroTower_Colab_Backend.ipynb` in Google Colab) and set **Runtime → Change runtime type → T4 GPU**.
+2. Run **Cells 1–5** to verify hardware/Python/Node 22 + `ffmpeg`, clone the repo, install all npm and Python GPU dependencies (preserving Colab's CUDA `torch`), verify imports and a smoke test of `node:sqlite`, load `.env` / **Colab Secrets** (`GMAPS_API_KEY`, `NGROK_AUTHTOKEN`, optional `HF_TOKEN` & `RUSTFS_*`), run type-checking, build `dist/`, and execute unit tests.
+3. Run the final **Pre-Flight Gate & Launch** cell — it validates `dist/`, dependencies, disk space, and token readiness, starts both services, confirms `/health`, `/api/health`, **and the internal `/colab-gpu/health` proxy** are all healthy, and **only then** opens the single `ngrok` HTTPS URL.
+
+*(Optional: For split hosting where only the Python GPU worker runs on Colab, run `python colab_launch.py` inside `colab_backend/`. See [`colab_backend/README.md`](colab_backend/README.md) for details.)*
