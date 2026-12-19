@@ -513,6 +513,24 @@ class TestColabFusionAndStorage(unittest.TestCase):
                 bands=[],
             )
 
+    @unittest.skipUnless(HAS_FP, "Requires Colab OpenCV/NumPy packages")
+    def test_analyze_video_frame_optical_flow_numpy2_scalars(self):
+        import numpy as np
+
+        assert fp is not None
+        frame1 = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame1[40:140, 120:200] = 220
+        frame1[60:120, 140:180] = 80
+
+        frame2 = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame2[40:140, 126:206] = 220
+        frame2[60:120, 146:186] = 80
+
+        _, prev_gray, prev_pts, _ = fp._analyze_video_frame(frame1, None, None, 0, 0.0)
+        rec2, _, _, mean_flow = fp._analyze_video_frame(frame2, prev_gray, prev_pts, 1, 0.5)
+        self.assertGreater(mean_flow, 1.0)
+        self.assertGreater(len(rec2["features"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

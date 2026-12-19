@@ -668,13 +668,18 @@ def _analyze_video_frame(
             maxLevel=2,
         )
         if next_pts is not None and status is not None:
-            good_new = next_pts[status.flatten() == 1]
-            good_old = prev_pts[status.flatten() == 1]
+            valid = status.ravel() == 1
+            good_new = next_pts[valid].reshape(-1, 2)
+            good_old = prev_pts[valid].reshape(-1, 2)
             if len(good_new) > 0:
                 disp = np.linalg.norm(good_new - good_old, axis=1)
-                mean_flow_px = float(np.median(disp))
-                for p, d in zip(good_new, disp):
-                    tracked_flow_map.append((float(p[0]), float(p[1]), float(d)))
+                finite = np.isfinite(disp) & np.all(np.isfinite(good_new), axis=1)
+                good_new = good_new[finite]
+                disp = disp[finite]
+                if len(good_new) > 0:
+                    mean_flow_px = float(np.median(disp))
+                    for p, d in zip(good_new, disp):
+                        tracked_flow_map.append((float(p[0]), float(p[1]), float(d)))
 
     roi_mask = np.zeros_like(gray)
     roi_mask[8 : work_h - 8, int(work_w * 0.18) : int(work_w * 0.82)] = 255
