@@ -19,13 +19,14 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
     'AEROTOWER_API_KEY',
     'COLAB_API_TOKEN',
     'COLAB_BACKEND_URL',
+    'AEROTOWER_SKIP_DOTENV',
   ] as const;
   const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
 
   beforeAll(async () => {
     for (const key of isolatedEnvKeys) {
       savedEnv[key] = process.env[key];
-      delete process.env[key];
+      process.env[key] = key === 'AEROTOWER_SKIP_DOTENV' ? '1' : '';
     }
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aerotower-api-test-'));
@@ -84,7 +85,7 @@ describe('Aero Tower Express SQLite & Media API Integration', () => {
 
     expect(storageRes.status).toBe(200);
     const storage = (await storageRes.json()) as { backend: string };
-    expect(['local-disk', 'rustfs-s3']).toContain(storage.backend);
+    expect(storage.backend).toBe('local-disk');
   });
 
   it('claims workspace passcode, blocks unauthenticated mutations, enforces login rate limiting, and issues Bearer session', async () => {

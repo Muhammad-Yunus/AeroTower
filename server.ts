@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -19,6 +19,10 @@ import {
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
+
+if (process.env.AEROTOWER_SKIP_DOTENV !== '1') {
+  dotenv.config();
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
